@@ -8,6 +8,7 @@
 
 #include "vrad.h"
 #include "lightmap.h"
+#include "vrad_cuda.h"
 #include "radial.h"
 #include "mathlib/bumpvects.h"
 #include "tier1/utlvector.h"
@@ -2509,7 +2510,46 @@ static void GatherSampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIdx, i
 		if ( skipLight )
 			continue;
 
-		GatherSampleLightSSE( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread );
+		if ( g_bUseCUDA && dl->light.type == emit_skylight )
+		{
+			// GPU Path for Sky Light
+			out.m_flFalloff = Four_Ones;
+			
+			// Calculate Dot Product (Face Normal)
+			fltx4 dot;
+			dot = NegSIMD( info.m_PointNormals[0] * dl->light.normal );
+			dot = MaxSIMD( dot, Four_Zeros );
+			
+			// Fetch Visibility from GPU Cache
+			fltx4 seeAmount;
+			float vis[4];
+			for ( int i = 0; i < numSamples; ++i )
+			{
+				vis[i] = GetGPUSkyVisibility( info.m_FaceNum, sampleIdx + i );
+			}
+			// Load into SIMD (assuming numSamples <= 4, unused slots don't matter)
+			// seeAmount = LoadGatherSIMD( vis[0], vis[1], vis[2], vis[3] );
+			SubFloat( seeAmount, 0 ) = vis[0];
+			SubFloat( seeAmount, 1 ) = vis[1];
+			SubFloat( seeAmount, 2 ) = vis[2];
+			SubFloat( seeAmount, 3 ) = vis[3];
+			
+			// Apply Visibility
+			out.m_flDot[0] = MulSIMD( dot, seeAmount );
+			out.m_flSunAmount = MulSIMD( seeAmount, ReplicateX4( 10000.0f ) ); // Match GatherSampleSkyLightSSE
+			
+			// Bump Maps
+			for ( int i = 1; i < info.m_NormalCount; i++ )
+			{
+				out.m_flDot[i] = NegSIMD( info.m_PointNormals[i] * dl->light.normal );
+				out.m_flDot[i] = MulSIMD( out.m_flDot[i], seeAmount );
+			}
+		}
+		else
+		{
+			// Original CPU Path
+			GatherSampleLightSSE( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread );
+		}
 		
 		// Apply the PVS check filter and compute falloff x dot
 		fltx4 fxdot[NUM_BUMP_VECTS + 1];

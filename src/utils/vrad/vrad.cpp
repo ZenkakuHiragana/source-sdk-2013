@@ -19,6 +19,7 @@
 #include "tools_minidump.h"
 #include "loadcmdline.h"
 #include "byteswap.h"
+#include "vrad_cuda.h"
 
 #define ALLOWDEBUGOPTIONS (0 || _DEBUG)
 
@@ -119,6 +120,7 @@ bool		g_bStaticPropLighting = false;
 bool        g_bStaticPropPolys = false;
 bool        g_bTextureShadows = false;
 bool        g_bDisablePropSelfShadowing = false;
+bool        g_bUseCUDA = false;
 
 
 CUtlVector<byte> g_FacesVisibleToLights;
@@ -2029,7 +2031,26 @@ bool RadWorld_Go()
 	else 
 #endif
 	{
-		RunThreadsOnIndividual (numfaces, true, BuildFacelights);
+		if ( g_bUseCUDA )
+		{
+			if ( InitGPURaytracing( g_RtEnv ) )
+			{
+				PrecomputeGPULighting();
+				// CleanupGPURaytracing(); // Moved to RunVRAD to keep context for leaf ambient
+				
+				// Run standard CPU threads, which will now use the precomputed GPU visibility
+				RunThreadsOnIndividual (numfaces, true, BuildFacelights);
+			}
+			else
+			{
+				Warning("CUDA initialization failed. Falling back to CPU.\n");
+				RunThreadsOnIndividual (numfaces, true, BuildFacelights);
+			}
+		}
+		else
+		{
+			RunThreadsOnIndividual (numfaces, true, BuildFacelights);
+		}
 	}
 
 	// Was the process interrupted?
@@ -2499,6 +2520,10 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 		{
 			debug_extra = true;
 		}
+		else if (!Q_stricmp(argv[i],"-cuda"))
+		{
+			g_bUseCUDA = true;
+		}
 		else if ( !Q_stricmp(argv[i], "-fastambient") )
 		{
 			g_bFastAmbient = true;
@@ -2941,6 +2966,11 @@ int RunVRAD( int argc, char **argv )
 	}
 
 	VRAD_ComputeOtherLighting();
+
+	if ( g_bUseCUDA )
+	{
+		CleanupGPURaytracing();
+	}
 
 	VRAD_Finish();
 

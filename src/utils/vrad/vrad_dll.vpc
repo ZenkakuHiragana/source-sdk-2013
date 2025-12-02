@@ -59,6 +59,7 @@ $Project "VRAD"
 		$File	"VRadDisps.cpp"
 		$File	"vraddll.cpp"
 		$File	"VRadStaticProps.cpp"
+		$File	"vrad_cuda.cu"
 		$File	"$SRCDIR\public\zip_utils.cpp"
 
 		$Folder	"Common Files"
@@ -103,6 +104,7 @@ $Project "VRAD"
 		$File	"VRAD_DispColl.h"
 		$File	"vraddetailprops.h"
 		$File	"vraddll.h"
+		$File	"vrad_cuda.h"
 
 		$Folder	"Common Header Files"
 		{

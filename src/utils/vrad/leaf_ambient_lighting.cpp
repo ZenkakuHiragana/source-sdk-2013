@@ -5,6 +5,7 @@
 //=============================================================================//
 
 #include "vrad.h"
+#include "vrad_cuda.h"
 #include "leaf_ambient_lighting.h"
 #include "bsplib.h"
 #include "vraddetailprops.h"
@@ -26,6 +27,8 @@ static TableVector g_BoxDirections[6] =
 	{  0,  0,  1 }, 
 	{  0,  0, -1 }, 
 };
+
+void GenerateAllLeafAmbientSamples( CUtlVector<CUDA_AmbientSample> &outSamples, CUtlVector<int> &outSampleCounts, CUtlVector<int> &outSampleOffsets );
 
 
 
@@ -653,7 +656,52 @@ void ComputePerLeafAmbientLighting()
 	else
 #endif
 	{
-		RunThreadsOn(numleafs, true, ThreadComputeLeafAmbient);
+        if ( g_bUseCUDA )
+        {
+            CUtlVector<CUDA_AmbientSample> samples;
+            CUtlVector<CUDA_AmbientResult> results;
+            CUtlVector<int> counts;
+            CUtlVector<int> offsets;
+            
+            GenerateAllLeafAmbientSamples(samples, counts, offsets);
+            
+            PrecomputeGPULeafAmbient(samples, results);
+            
+            // Process results
+            for (int leafID = 0; leafID < numleafs; ++leafID)
+            {
+                CUtlVector<ambientsample_t> list;
+                int count = counts[leafID];
+                int offset = offsets[leafID];
+                
+                for (int i=0; i<count; ++i)
+                {
+                    CUDA_AmbientSample& s = samples[offset+i];
+                    CUDA_AmbientResult& r = results[offset+i];
+                    
+                    Vector pos(s.pos[0], s.pos[1], s.pos[2]);
+                    Vector cube[6];
+                    for(int k=0; k<6; ++k)
+                    {
+                        cube[k].Init(r.cube[k][0], r.cube[k][1], r.cube[k][2]);
+                    }
+                    
+                    AddSampleToList(list, pos, cube);
+                }
+                
+                CompressAmbientSampleList(list);
+                
+                g_LeafAmbientSamples[leafID].SetCount( list.Count() );
+                for ( int i = 0; i < list.Count(); i++ )
+                {
+                    g_LeafAmbientSamples[leafID].Element(i) = list.Element(i);
+                }
+            }
+        }
+        else
+        {
+		    RunThreadsOn(numleafs, true, ThreadComputeLeafAmbient);
+        }
 	}
 
 	// now write out the data
@@ -709,3 +757,54 @@ void ComputePerLeafAmbientLighting()
 	Msg("done\n");
 }
 
+
+#include "vrad_cuda.h"
+
+void GenerateAllLeafAmbientSamples( CUtlVector<CUDA_AmbientSample> &outSamples, CUtlVector<int> &outSampleCounts, CUtlVector<int> &outSampleOffsets )
+{
+    outSamples.RemoveAll();
+    outSampleCounts.SetCount(numleafs);
+    outSampleOffsets.SetCount(numleafs);
+
+    Msg("Generating leaf ambient samples for GPU...\n");
+
+    for ( int leafID = 0; leafID < numleafs; leafID++ )
+    {
+        outSampleOffsets[leafID] = outSamples.Count();
+        int count = 0;
+
+        if ( !(dleafs[leafID].contents & CONTENTS_SOLID) )
+        {
+            CUtlVector<dplane_t> leafPlanes;
+            GetLeafBoundaryPlanes( leafPlanes, leafID );
+            
+            CLeafSampler sampler( 0 ); // Thread 0 for generation
+
+            int xSize = (dleafs[leafID].maxs[0] - dleafs[leafID].mins[0]) / 32;
+            int ySize = (dleafs[leafID].maxs[1] - dleafs[leafID].mins[1]) / 32;
+            int zSize = (dleafs[leafID].maxs[2] - dleafs[leafID].mins[2]) / 64;
+            xSize = max(xSize,1);
+            ySize = max(xSize,1);
+            zSize = max(xSize,1);
+            int volumeCount = xSize * ySize * zSize;
+            if ( g_bFastAmbient ) volumeCount = 1;
+            int sampleCount = clamp( volumeCount, 1, 128 );
+
+            for ( int i = 0; i < sampleCount; i++ )
+            {
+                Vector samplePosition;
+                sampler.GenerateLeafSamplePosition( leafID, leafPlanes, samplePosition );
+                
+                CUDA_AmbientSample s;
+                s.pos[0] = samplePosition.x;
+                s.pos[1] = samplePosition.y;
+                s.pos[2] = samplePosition.z;
+                s.leafID = leafID;
+                outSamples.AddToTail(s);
+                count++;
+            }
+        }
+        outSampleCounts[leafID] = count;
+    }
+    Msg("Generated %d samples.\n", outSamples.Count());
+}

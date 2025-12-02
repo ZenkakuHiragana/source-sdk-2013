@@ -295,6 +295,8 @@ extern CUtlVector<char const *> g_NonShadowCastingMaterialStrings;
 extern void ForceTextureShadowsOnModel( const char *pModelName );
 extern bool IsModelTextureShadowsForced( const char *pModelName );
 
+extern bool g_bUseCUDA;
+
 // Raytracing
 
 #define TRACE_ID_SKY           0x01000000  // sky face ray blocker
