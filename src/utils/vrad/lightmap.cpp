@@ -2496,6 +2496,15 @@ static void GatherSampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIdx, i
 	// Iterate over all direct lights and add them to the particular sample
 	for (directlight_t *dl = activelights; dl != NULL; dl = dl->next)
 	{	    
+		// If using CUDA, skip lights that are handled by the GPU
+		if ( g_bUseCUDA && dl->light.style == 0 && 
+			 dl->light.type != emit_skylight && dl->light.type != emit_skyambient )
+			continue;
+
+		// If using CUDA, skip ambient sky light (handled by BuildFaceAmbientKernel)
+		if ( g_bUseCUDA && dl->light.style == 0 && dl->light.type == emit_skyambient )
+			continue;
+
 		// is this lights cluster visible?
 		fltx4 dotMask = Four_Zeros;
 		bool skipLight = true;
@@ -3152,6 +3161,54 @@ void BuildFacelights (int iThread, int facenum)
 	// always allocate style 0 lightmap
 	f->styles[0] = 0;
 	AllocateLightstyleSamples( fl, 0, sampleInfo.m_NormalCount );
+
+	if ( g_bUseCUDA )
+	{
+		for ( int i = 0; i < fl->numsamples; ++i )
+		{
+			float3 gpuColors[4];
+			GetGPUDirectLight( facenum, i, gpuColors, sampleInfo.m_NormalCount );
+			for ( int n = 0; n < sampleInfo.m_NormalCount; ++n )
+			{
+				fl->light[0][n][i].m_vecLighting.x += gpuColors[n].x;
+				fl->light[0][n][i].m_vecLighting.y += gpuColors[n].y;
+				fl->light[0][n][i].m_vecLighting.z += gpuColors[n].z;
+			}
+			
+			// Apply Ambient Sky
+			float3 gpuAmbient[4];
+			GetGPUAmbientSky( facenum, i, gpuAmbient, sampleInfo.m_NormalCount );
+			
+			// Find ambient sky light intensity
+			Vector ambientIntensity(0,0,0);
+			for (directlight_t *dl = activelights; dl != NULL; dl = dl->next)
+			{
+				if (dl->light.type == emit_skyambient && dl->light.style == 0)
+				{
+					ambientIntensity = dl->light.intensity;
+					// Divide by 255.0f?
+					// In GatherSampleAmbientSkySSE, we compute geometric term.
+					// In GatherSampleLightSSE, it returns out.m_flDot.
+					// In GatherSampleLightAt4Points:
+					// VectorScale( dl->light.intensity, out.m_flDot[i].Vec(n), color );
+					// So we just multiply by intensity.
+					break;
+				}
+			}
+			
+			if (ambientIntensity.LengthSqr() > 0)
+			{
+				for ( int n = 0; n < sampleInfo.m_NormalCount; ++n )
+				{
+					// gpuAmbient[n].x contains the geometric factor (0..1 approx)
+					// Multiply by intensity
+					fl->light[0][n][i].m_vecLighting.x += gpuAmbient[n].x * ambientIntensity.x;
+					fl->light[0][n][i].m_vecLighting.y += gpuAmbient[n].x * ambientIntensity.y;
+					fl->light[0][n][i].m_vecLighting.z += gpuAmbient[n].x * ambientIntensity.z;
+				}
+			}
+		}
+	}
 
 	// sample the lights at each sample location
 	for ( int grp = 0; grp < numGroups; ++grp )

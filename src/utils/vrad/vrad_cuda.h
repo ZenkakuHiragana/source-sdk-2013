@@ -5,6 +5,12 @@
 #pragma once
 #endif
 
+#ifdef __CUDACC__
+#include <vector_types.h>
+#else
+struct float3 { float x, y, z; };
+#endif
+
 class RayTracingEnvironment;
 
 struct CUDA_TriIntersectData
@@ -62,6 +68,11 @@ struct CUDA_WorldLight
     float exponent;
 };
 
+struct CUDA_DirectLightResult
+{
+    float3 color[4];
+};
+
 struct CUDA_AmbientSample
 {
     float pos[3];
@@ -71,6 +82,14 @@ struct CUDA_AmbientSample
 struct CUDA_AmbientResult
 {
     float cube[6][3]; // 6 faces, RGB
+};
+
+struct CUDA_Sample
+{
+    float3 pos;
+    float3 normal[4];
+    int numNormals; // 1 or 4
+    int cluster;
 };
 
 // Initialize CUDA device and upload static geometry (KD-tree, triangles)
@@ -87,6 +106,12 @@ void CleanupGPURaytracing();
 
 // Get cached visibility
 float GetGPUSkyVisibility( int facenum, int sampleIdx );
+
+// Get cached direct light
+void GetGPUDirectLight( int facenum, int sampleIdx, float3* outColors, int numNormals );
+
+// Get cached ambient sky
+void GetGPUAmbientSky( int facenum, int sampleIdx, float3* outColors, int numNormals );
 
 #define TRACE_ID_SKY           0x01000000
 #define TRACE_ID_STATICPROP    0x04000000

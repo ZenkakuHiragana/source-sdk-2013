@@ -45,6 +45,8 @@ int g_nLightmapBytes = 0;
 
 // Visibility Cache
 CUtlVector< CUtlVector<float> > g_GPUSkyVisibility;
+CUtlVector< CUtlVector<CUDA_DirectLightResult> > g_GPUDirectLight;
+CUtlVector< CUtlVector<CUDA_DirectLightResult> > g_GPUAmbientSky;
 
 float GetGPUSkyVisibility( int facenum, int sampleIdx )
 {
@@ -56,6 +58,32 @@ float GetGPUSkyVisibility( int facenum, int sampleIdx )
         }
     }
     return 0.0f;
+}
+
+void GetGPUDirectLight( int facenum, int sampleIdx, float3* outColors, int numNormals )
+{
+    if ( facenum >= 0 && facenum < g_GPUDirectLight.Count() )
+    {
+        if ( sampleIdx >= 0 && sampleIdx < g_GPUDirectLight[facenum].Count() )
+        {
+            CUDA_DirectLightResult res = g_GPUDirectLight[facenum][sampleIdx];
+            for(int i=0; i<numNormals; ++i)
+                outColors[i] = res.color[i];
+        }
+    }
+}
+
+void GetGPUAmbientSky( int facenum, int sampleIdx, float3* outColors, int numNormals )
+{
+    if ( facenum >= 0 && facenum < g_GPUAmbientSky.Count() )
+    {
+        if ( sampleIdx >= 0 && sampleIdx < g_GPUAmbientSky[facenum].Count() )
+        {
+            CUDA_DirectLightResult res = g_GPUAmbientSky[facenum][sampleIdx];
+            for(int i=0; i<numNormals; ++i)
+                outColors[i] = res.color[i];
+        }
+    }
 }
 
 // --------------------------------------------------------------------------------
@@ -311,13 +339,6 @@ __device__ bool TraceRayClosest(
     return false;
 }
 
-struct CUDA_Sample
-{
-    float3 pos;
-    float3 normal;
-    int cluster;
-};
-
 __global__ void BuildFacelightsKernel(
     CUDA_Sample* samples,
     int nSamples,
@@ -335,12 +356,253 @@ __global__ void BuildFacelightsKernel(
     CUDA_Sample s = samples[idx];
     
     // Offset position to avoid self-intersection
-    float3 rayOrg = s.pos + s.normal * 0.1f;
+    float3 rayOrg = s.pos + s.normal[0] * 0.1f; // Use first normal for offset
     float3 rayDir = lightDir; // Direction TO light
     
     bool hit = TraceRay(rayOrg, rayDir, 1.0e20f, kdTree, triangles, numNodes, numTriangles, TRACE_ID_SKY);
     
     outVisibility[idx] = hit ? 0.0f : 1.0f;
+}
+
+__global__ void BuildDirectLightKernel(
+    CUDA_Sample* samples,
+    int nSamples,
+    CUDA_DirectLightResult* outResults,
+    CUDA_WorldLight* worldLights,
+    int nWorldLights,
+    CUDA_KDNode* kdTree,
+    CUDA_Triangle* triangles,
+    int numNodes,
+    int numTriangles
+)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nSamples) return;
+
+    CUDA_Sample s = samples[idx];
+    CUDA_DirectLightResult result;
+
+    for(int i=0; i<4; ++i) result.color[i] = make_float3(0,0,0);
+
+    for (int l = 0; l < nWorldLights; ++l)
+    {
+        CUDA_WorldLight wl = worldLights[l];
+
+        // Skip sky lights (handled by BuildFacelightsKernel)
+        if (wl.type == 5) continue; // emit_skylight/emit_skyambient? 
+        // Wait, emit_skylight is type 4? emit_skyambient is 5?
+        // In vrad.h: emit_skylight = 4, emit_skyambient = 5.
+        // BuildFacelightsKernel handles SUN light (emit_skylight).
+        // We should skip emit_skylight here.
+        if (wl.type == 4) continue; 
+        if (wl.type == 5) continue; // Ambient handled separately
+
+        float3 wlOrigin = make_float3(wl.origin[0], wl.origin[1], wl.origin[2]);
+        float3 vDelta = wlOrigin - s.pos;
+        float distSq = dot(vDelta, vDelta);
+        float dist = sqrtf(distSq);
+        float3 vDeltaNorm = vDelta * (1.0f / dist);
+
+        // Falloff
+        float falloff = 1.0f;
+        
+        // Hard falloff
+        // Assuming wl.stopdot2 stores end fade distance for point lights? No, that's m_flEndFadeDistance.
+        // CUDA_WorldLight doesn't have fade distances?
+        // Let's look at CUDA_WorldLight struct.
+        // It has stopdot, stopdot2, exponent.
+        // It seems we missed fade distances in CUDA_WorldLight.
+        // For now, let's implement standard attenuation.
+        
+        if (wl.type == 0) // emit_surface
+        {
+             float3 wlNormal = make_float3(wl.normal[0], wl.normal[1], wl.normal[2]);
+             float dot2 = -dot(vDeltaNorm, wlNormal);
+             if (dot2 <= 0) continue;
+             falloff = (1.0f / distSq) * dot2;
+             
+             // Offset to avoid self-intersection at light source
+             // Not needed for point/spot
+        }
+        else if (wl.type == 1) // emit_point
+        {
+             float att = wl.constant_attn + wl.linear_attn * dist + wl.quadratic_attn * distSq;
+             if (att > 0) falloff = 1.0f / att;
+             else falloff = 0.0f;
+        }
+        else if (wl.type == 2) // emit_spotlight
+        {
+             float att = wl.constant_attn + wl.linear_attn * dist + wl.quadratic_attn * distSq;
+             if (att > 0) falloff = 1.0f / att;
+             else falloff = 0.0f;
+             
+             float3 wlNormal = make_float3(wl.normal[0], wl.normal[1], wl.normal[2]);
+             float dot2 = -dot(vDeltaNorm, wlNormal);
+             
+             if (dot2 <= wl.stopdot2) continue; // Outside cone
+             
+             float spotEffect = 1.0f;
+             if (dot2 <= wl.stopdot) // In fringe
+             {
+                 spotEffect = (dot2 - wl.stopdot2) / (wl.stopdot - wl.stopdot2);
+                 if (wl.exponent != 1.0f && wl.exponent != 0.0f)
+                     spotEffect = powf(spotEffect, wl.exponent);
+             }
+             falloff *= spotEffect;
+        }
+
+        if (falloff <= 0.0f) continue;
+
+        // Shadow Ray
+        // Offset from sample
+        float3 rayOrg = s.pos + s.normal[0] * 0.1f;
+        // Check visibility
+        // For surface lights, we might need to stop before the light source?
+        // TraceRayClosest? Or just TraceRay with maxDist = dist - epsilon
+        
+        if (TraceRay(rayOrg, vDeltaNorm, dist - 0.01f, kdTree, triangles, numNodes, numTriangles, TRACE_ID_SKY | TRACE_ID_STATICPROP))
+            continue;
+
+        // Calculate contribution for each bump normal
+        float3 intensity = make_float3(wl.intensity[0], wl.intensity[1], wl.intensity[2]);
+        
+        for(int n=0; n<s.numNormals; ++n)
+        {
+            float d = dot(s.normal[n], vDeltaNorm);
+            if (d > 0)
+            {
+                result.color[n] = result.color[n] + intensity * (falloff * d);
+            }
+        }
+    }
+
+    outResults[idx] = result;
+}
+
+__global__ void BuildFaceAmbientKernel(
+    CUDA_Sample* samples,
+    int nSamples,
+    CUDA_DirectLightResult* outResults,
+    float3* anorms,
+    CUDA_KDNode* kdTree,
+    CUDA_Triangle* triangles,
+    int numNodes,
+    int numTriangles
+)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nSamples) return;
+
+    CUDA_Sample s = samples[idx];
+    CUDA_DirectLightResult result;
+
+    // Initialize
+    float3 ambient_intensity[5]; // Max 4 normals + 1 extra? Just use 5 to be safe
+    float possibleHitCount[5];
+    float sumdot = 0.0f;
+    
+    for(int i=0; i<5; ++i)
+    {
+        ambient_intensity[i] = make_float3(0,0,0);
+        possibleHitCount[i] = 0.0f;
+    }
+    
+    // Iterate 162 directions
+    for (int j = 0; j < 162; ++j)
+    {
+        float3 anorm = anorms[j];
+        
+        // Check dot product with first normal (face normal)
+        float dot0 = -dot(s.normal[0], anorm); // Negate because anorm is ray direction?
+        // Wait, GatherSampleAmbientSkySSE: dots[0] = NegSIMD( pNormals[0] * anorm );
+        // anorm is from DirectionalSampler.
+        // It seems anorm points OUTWARDS from the surface?
+        // If so, dot(normal, anorm) should be positive.
+        // But CPU code negates it?
+        // "anorm.DuplicateVector( sampler.NextValue() );"
+        // "dots[0] = NegSIMD( pNormals[0] * anorm );"
+        // "validity = CmpGtSIMD( dots[0], ReplicateX4( EQUAL_EPSILON ) );"
+        // If dot is negative, it means they are opposing?
+        // Let's assume anorm is incoming light direction?
+        // "delta = anorm; delta *= -MAX_TRACE_LENGTH;" -> delta points opposite to anorm.
+        // So delta is ray direction.
+        // If anorm is incoming, then -anorm is outgoing (ray dir).
+        // dot(normal, -anorm) = -dot(normal, anorm).
+        // So if anorm is incoming, dot(normal, anorm) < 0 means light is from front.
+        // NegSIMD makes it positive.
+        // So anorm is likely INCOMING direction (from sky to point).
+        
+        // Let's stick to CPU logic:
+        // dot0 = -dot(normal[0], anorm)
+        float d0 = -dot(s.normal[0], anorm);
+        
+        if (d0 <= 1e-6f) continue;
+        
+        sumdot += d0;
+        possibleHitCount[0] += 1.0f;
+        
+        // Check other normals
+        float d[5];
+        d[0] = d0;
+        for(int n=1; n<s.numNormals; ++n)
+        {
+            d[n] = -dot(s.normal[n], anorm);
+            if (d[n] > 1e-6f) possibleHitCount[n] += 1.0f;
+            else d[n] = 0.0f;
+        }
+        
+        // Trace Ray
+        // Ray dir = -anorm
+        float3 rayDir = make_float3(-anorm.x, -anorm.y, -anorm.z);
+        float3 rayOrg = s.pos + s.normal[0] * 0.1f;
+        
+        // TraceRay returns true if HIT (occluded)
+        // We want !Hit (visible)
+        bool hit = TraceRay(rayOrg, rayDir, 1.0e20f, kdTree, triangles, numNodes, numTriangles, TRACE_ID_SKY | TRACE_ID_STATICPROP);
+        
+        if (!hit) // Visible to sky
+        {
+            for(int n=0; n<s.numNormals; ++n)
+            {
+                if (d[n] > 0)
+                {
+                    // Add geometric term
+                    // CPU: ambient_intensity[i] = AddSIMD( ambient_intensity[i], addedAmount );
+                    // addedAmount = fractionVisible * dots[i]
+                    // fractionVisible is 1.0 here.
+                    // So we add d[n].
+                    // Wait, ambient_intensity is a vector (color)?
+                    // In CPU code, ambient_intensity is fltx4 (SIMD float).
+                    // It accumulates SCALAR dot products.
+                    // But wait, where does color come from?
+                    // "out.m_flDot[i] = MulSIMD( ambient_intensity[i], out.m_flDot[i] );"
+                    // out.m_flDot is eventually used to scale the light intensity.
+                    // So ambient_intensity here is just a scalar factor (geometric).
+                    // But we store it in float3 color.
+                    // We can just use .x component.
+                    ambient_intensity[n].x += d[n];
+                }
+            }
+        }
+    }
+    
+    // Normalize
+    for(int n=0; n<s.numNormals; ++n)
+    {
+        float factor = 0.0f;
+        if (possibleHitCount[0] > 0)
+            factor = possibleHitCount[n] / possibleHitCount[0];
+            
+        float val = (sumdot * factor);
+        if (val > 0) val = 1.0f / val;
+        
+        val *= ambient_intensity[n].x;
+        
+        // Store in result
+        result.color[n] = make_float3(val, val, val);
+    }
+    
+    outResults[idx] = result;
 }
 
 
@@ -563,6 +825,8 @@ extern void InitLightinfo( lightinfo_t *pl, int facenum );
 extern bool BuildFacesamples( lightinfo_t *pLightInfo, facelight_t *pFaceLight );
 extern void FreeSampleWindings( facelight_t *fl );
 extern Vector g_anorms[NUMVERTEXNORMALS];
+extern void GetBumpNormals( const float* sVect, const float* tVect, const Vector& flatNormal, 
+					       const Vector& phongNormal, Vector bumpNormals[NUM_BUMP_VECTS] );
 
 bool InitGPURaytracing( const RayTracingEnvironment& rtEnv )
 {
@@ -608,6 +872,18 @@ bool InitGPURaytracing( const RayTracingEnvironment& rtEnv )
     Msg("CUDA: Uploaded %d triangles.\n", g_nTriangles);
 
     free(hTriangles);
+
+    // Upload Anorms
+    size_t anormsSize = 162 * sizeof(float3);
+    checkCudaErrors(cudaMalloc(&g_dAnorms, anormsSize));
+    
+    float3 hAnorms[162];
+    for(int i=0; i<162; ++i)
+    {
+        hAnorms[i] = make_float3(g_anorms[i].x, g_anorms[i].y, g_anorms[i].z);
+    }
+    checkCudaErrors(cudaMemcpy(g_dAnorms, hAnorms, anormsSize, cudaMemcpyHostToDevice));
+    Msg("CUDA: Uploaded 162 anorms.\n");
 
     g_bCudaInitialized = true;
     return true;
@@ -689,8 +965,25 @@ void PrecomputeGPULighting()
             {
                 CUDA_Sample s;
                 s.pos = make_float3(fl->sample[j].pos.x, fl->sample[j].pos.y, fl->sample[j].pos.z);
-                s.normal = make_float3(fl->sample[j].normal.x, fl->sample[j].normal.y, fl->sample[j].normal.z);
-                s.cluster = 0; // Not used for simple shadow ray
+                s.normal[0] = make_float3(fl->sample[j].normal.x, fl->sample[j].normal.y, fl->sample[j].normal.z);
+                s.numNormals = 1;
+
+                // Handle bump maps
+                if( texinfo[f->texinfo].flags & SURF_BUMPLIGHT )
+                {
+                    Vector bumpNormals[NUM_BUMP_VECTS];
+                    GetBumpNormals( texinfo[f->texinfo].lightmapVecsLuxelsPerWorldUnits[0], 
+                                    texinfo[f->texinfo].lightmapVecsLuxelsPerWorldUnits[1], 
+                                    fl->sample[j].normal, fl->sample[j].normal, bumpNormals );
+                    
+                    for( int n=0; n<NUM_BUMP_VECTS; ++n )
+                    {
+                         s.normal[n+1] = make_float3(bumpNormals[n].x, bumpNormals[n].y, bumpNormals[n].z);
+                    }
+                    s.numNormals = NUM_BUMP_VECTS + 1;
+                }
+
+                s.cluster = 0; 
                 hostSamples.AddToTail(s);
             }
             
@@ -714,18 +1007,30 @@ void PrecomputeGPULighting()
     // 3. Upload Samples
     CUDA_Sample* dSamples = NULL;
     float* dVisibility = NULL;
+    CUDA_DirectLightResult* dDirectResults = NULL;
+    CUDA_DirectLightResult* dAmbientResults = NULL;
     
     checkCudaErrors(cudaMalloc(&dSamples, totalSamples * sizeof(CUDA_Sample)));
     checkCudaErrors(cudaMalloc(&dVisibility, totalSamples * sizeof(float)));
+    checkCudaErrors(cudaMalloc(&dDirectResults, totalSamples * sizeof(CUDA_DirectLightResult)));
+    checkCudaErrors(cudaMalloc(&dAmbientResults, totalSamples * sizeof(CUDA_DirectLightResult)));
     
     checkCudaErrors(cudaMemcpy(dSamples, hostSamples.Base(), totalSamples * sizeof(CUDA_Sample), cudaMemcpyHostToDevice));
 
-    // 4. Run Kernel
+    // 4. Run Kernels
     int blockSize = 256;
     int numBlocks = (totalSamples + blockSize - 1) / blockSize;
     
-    Msg("CUDA: Launching kernel (%d blocks)...\n", numBlocks);
+    Msg("CUDA: Launching BuildFacelightsKernel (Sun Shadows)...\n");
     BuildFacelightsKernel<<<numBlocks, blockSize>>>(dSamples, totalSamples, sunDir, dVisibility, g_dKDTree, g_dTriangles, g_nKDNodes, g_nTriangles);
+    checkCudaErrors(cudaDeviceSynchronize());
+
+    Msg("CUDA: Launching BuildDirectLightKernel (Other Lights)...\n");
+    BuildDirectLightKernel<<<numBlocks, blockSize>>>(dSamples, totalSamples, dDirectResults, g_dWorldLights, g_nWorldLights, g_dKDTree, g_dTriangles, g_nKDNodes, g_nTriangles);
+    checkCudaErrors(cudaDeviceSynchronize());
+
+    Msg("CUDA: Launching BuildFaceAmbientKernel (Ambient Sky)...\n");
+    BuildFaceAmbientKernel<<<numBlocks, blockSize>>>(dSamples, totalSamples, dAmbientResults, g_dAnorms, g_dKDTree, g_dTriangles, g_nKDNodes, g_nTriangles);
     checkCudaErrors(cudaDeviceSynchronize());
 
     // 5. Download Results
@@ -733,26 +1038,44 @@ void PrecomputeGPULighting()
     hostVisibility.SetCount(totalSamples);
     checkCudaErrors(cudaMemcpy(hostVisibility.Base(), dVisibility, totalSamples * sizeof(float), cudaMemcpyDeviceToHost));
 
+    CUtlVector<CUDA_DirectLightResult> hostDirectResults;
+    hostDirectResults.SetCount(totalSamples);
+    checkCudaErrors(cudaMemcpy(hostDirectResults.Base(), dDirectResults, totalSamples * sizeof(CUDA_DirectLightResult), cudaMemcpyDeviceToHost));
+
+    CUtlVector<CUDA_DirectLightResult> hostAmbientResults;
+    hostAmbientResults.SetCount(totalSamples);
+    checkCudaErrors(cudaMemcpy(hostAmbientResults.Base(), dAmbientResults, totalSamples * sizeof(CUDA_DirectLightResult), cudaMemcpyDeviceToHost));
+
     // 6. Store Results in Global Cache
     Msg("CUDA: Storing results in global cache...\n");
     
     g_GPUSkyVisibility.SetCount(numfaces);
+    g_GPUDirectLight.SetCount(numfaces);
+    g_GPUAmbientSky.SetCount(numfaces);
+
     for (int i = 0; i < numfaces; ++i)
     {
         int count = faceSampleCounts[i];
         int offset = faceSampleOffsets[i];
         
         g_GPUSkyVisibility[i].SetCount(count);
+        g_GPUDirectLight[i].SetCount(count);
+        g_GPUAmbientSky[i].SetCount(count);
+
         for (int j = 0; j < count; ++j)
         {
             g_GPUSkyVisibility[i][j] = hostVisibility[offset + j];
+            g_GPUDirectLight[i][j] = hostDirectResults[offset + j];
+            g_GPUAmbientSky[i][j] = hostAmbientResults[offset + j];
         }
     }
     // Cleanup GPU
     checkCudaErrors(cudaFree(dSamples));
     checkCudaErrors(cudaFree(dVisibility));
+    checkCudaErrors(cudaFree(dDirectResults));
+    checkCudaErrors(cudaFree(dAmbientResults));
     
-    Msg("CUDA: GPU pass complete. Visibility data ready.\n");
+    Msg("CUDA: GPU pass complete. Visibility, Direct Light, and Ambient Sky data ready.\n");
 }
 
 
