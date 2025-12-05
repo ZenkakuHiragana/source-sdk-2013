@@ -133,6 +133,9 @@ struct SSE_SampleInfo_t
 
 extern void InitLightinfo( lightinfo_t *l, int facenum );
 
+// Sample setup only (for GPU lighting path)
+void BuildFacelightSamples(int iThread, int facenum);
+
 void FreeDLights();
 
 void ExportDirectLightsToWorldLights();

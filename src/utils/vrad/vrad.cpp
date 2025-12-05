@@ -19,6 +19,7 @@
 #include "tools_minidump.h"
 #include "loadcmdline.h"
 #include "byteswap.h"
+#include "vrad_cuda.h"
 
 #define ALLOWDEBUGOPTIONS (0 || _DEBUG)
 
@@ -2020,6 +2021,26 @@ bool RadWorld_Go()
 	}
 
 	// build initial facelights
+	// CUDA GPU acceleration path
+	if (g_bUseCUDA && CUDA_IsAvailable())
+	{
+		// Upload geometry from RtEnv
+		CUDA_BuildGeometryFromRtEnv();
+		
+		// Upload lights from activelights
+		CUDA_BuildLightsFromDirectLights();
+		
+		// Phase 1: Sample setup only (no lighting calculation)
+		Msg("CUDA: Phase 1 - Building samples on CPU...\n");
+		RunThreadsOnIndividual(numfaces, true, BuildFacelightSamples);
+		
+		// Phase 2: GPU lighting computation
+		Msg("CUDA: Phase 2 - Computing lighting on GPU...\n");
+		CUDA_BuildAllFacelights();
+		
+		Msg("CUDA: BuildFacelights complete (CPU samples + GPU lighting)\n");
+	}
+	else
 #ifdef MPI
 	if (g_bUseMPI) 
 	{
@@ -2507,6 +2528,11 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 		{
 			do_fast = true;
 		}
+		else if (!Q_stricmp(argv[i],"-cuda"))
+		{
+			g_bUseCUDA = true;
+			Msg("CUDA acceleration enabled\n");
+		}
 		else if (!Q_stricmp(argv[i],"-noskyboxrecurse"))
 		{
 			g_bNoSkyRecurse = true;
@@ -2935,6 +2961,16 @@ int RunVRAD( int argc, char **argv )
 
 	VRAD_LoadBSP( argv[i] );
 
+	// Initialize CUDA if requested
+	if (g_bUseCUDA)
+	{
+		if (!CUDA_Init())
+		{
+			Warning("CUDA initialization failed, falling back to CPU\n");
+			g_bUseCUDA = false;
+		}
+	}
+
 	if ( (! onlydetail) && (! g_bOnlyStaticProps ) )
 	{
 		RadWorld_Go();
@@ -2943,6 +2979,12 @@ int RunVRAD( int argc, char **argv )
 	VRAD_ComputeOtherLighting();
 
 	VRAD_Finish();
+
+	// Shutdown CUDA if it was initialized
+	if (g_bUseCUDA)
+	{
+		CUDA_Shutdown();
+	}
 
 #ifdef MPI
 	VMPI_SetCurrentStage( "master done" );

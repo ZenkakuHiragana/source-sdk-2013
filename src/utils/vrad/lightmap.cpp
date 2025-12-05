@@ -3056,6 +3056,94 @@ static void InitSampleInfo( lightinfo_t const& l, int iThread, SSE_SampleInfo_t&
 	}
 }
 
+//-----------------------------------------------------------------------------
+// BuildFacelightSamples - Sample setup only, no lighting calculation
+// Used for GPU path where lighting is computed in batch on GPU
+//-----------------------------------------------------------------------------
+void BuildFacelightSamples(int iThread, int facenum)
+{
+	int j;
+
+	lightinfo_t	l;
+	dface_t *f;
+	facelight_t	*fl;
+	SSE_SampleInfo_t sampleInfo;
+	Vector v[4], n[4];
+
+	if( g_bInterrupt )
+		return;
+
+	if (g_pIncremental)
+	{
+		ThreadLock();
+		++g_iCurFace;
+		ThreadUnlock();
+	}
+
+	// some surfaces don't need lightmaps
+	f = &g_pFaces[facenum];
+	f->lightofs = -1;
+	for (j=0 ; j<MAXLIGHTMAPS ; j++)
+		f->styles[j] = 255;
+
+	// Trivial-reject the whole face?	
+	if( !( g_FacesVisibleToLights[facenum>>3] & (1 << (facenum & 7)) ) )
+		return;
+
+	if ( texinfo[f->texinfo].flags & TEX_SPECIAL)
+		return;		// non-lit texture
+
+	// check for patches for this face.  If none it must be degenerate.  Ignore.
+	if( g_FacePatches.Element( facenum ) == g_FacePatches.InvalidIndex() )
+		return;
+
+	fl = &facelight[facenum];
+
+	// Phase 1: Sample setup
+	InitLightinfo( &l, facenum );
+	CalcPoints( &l, fl, facenum );
+	InitSampleInfo( l, iThread, sampleInfo );
+
+	// Allocate sample positions/normals to SSE
+	int numGroups = ( fl->numsamples & 0x3) ? ( fl->numsamples / 4 ) + 1 : ( fl->numsamples / 4 );
+
+	// always allocate style 0 lightmap
+	f->styles[0] = 0;
+	AllocateLightstyleSamples( fl, 0, sampleInfo.m_NormalCount );
+
+	// Compute illumination points for smooth faces
+	for ( int grp = 0; grp < numGroups; ++grp )
+	{
+		int nSample = 4 * grp;
+
+		sample_t *sample = sampleInfo.m_pFaceLight->sample + nSample;
+		int numSamples = min ( 4, sampleInfo.m_pFaceLight->numsamples - nSample );
+
+		FourVectors positions;
+		FourVectors normals;
+
+		for ( int i = 0; i < 4; i++ )
+		{
+			v[i] = ( i < numSamples ) ? sample[i].pos : sample[numSamples - 1].pos;
+			n[i] = ( i < numSamples ) ? sample[i].normal : sample[numSamples - 1].normal;
+		}
+		positions.LoadAndSwizzle( v[0], v[1], v[2], v[3] );
+		normals.LoadAndSwizzle( n[0], n[1], n[2], n[3] );
+
+		ComputeIlluminationPointAndNormalsSSE( l, positions, normals, &sampleInfo, numSamples );
+
+		// Fixup sample normals in case of smooth faces
+		if ( !l.isflat )
+		{
+			for ( int i = 0; i < numSamples; i++ )
+				sample[i].normal = sampleInfo.m_PointNormals[0].Vec( i );
+		}
+	}
+
+	// NOTE: Lighting calculation (GatherSampleLightAt4Points) is NOT done here
+	// It will be done by CUDA_BuildAllFacelights() on GPU
+}
+
 void BuildFacelights (int iThread, int facenum)
 {
 	int	i, j;
