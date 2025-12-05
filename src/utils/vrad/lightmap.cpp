@@ -1978,8 +1978,13 @@ void GatherSampleStandardLightSSE( SSE_sampleLightOutput_t &out, directlight_t *
 	}
 
 	// Raytrace for visibility function
+	// First try GPU cached visibility (Phase 2 results), fall back to CPU if not available
 	fltx4 fractionVisible = Four_Ones;
-	TestLine( pos, src, &fractionVisible, static_prop_index_to_ignore);
+	if (!CUDA_GetCachedVisibility(&fractionVisible))
+	{
+		// Cache miss - use CPU ray tracing
+		TestLine( pos, src, &fractionVisible, static_prop_index_to_ignore);
+	}
 	dot = MulSIMD( fractionVisible, dot );
 	out.m_flDot[0] = dot;
 
@@ -2492,9 +2497,13 @@ static void ComputeIlluminationPointAndNormalsSSE( lightinfo_t const& l, FourVec
 static void GatherSampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIdx, int numSamples )
 {
 	SSE_sampleLightOutput_t out;
+	
+	// Calculate sample group index from sampleIdx (groups of 4)
+	int sampleGroupIdx = sampleIdx / 4;
 
 	// Iterate over all direct lights and add them to the particular sample
-	for (directlight_t *dl = activelights; dl != NULL; dl = dl->next)
+	int lightIdx = 0;  // Track light index for CUDA visibility lookup
+	for (directlight_t *dl = activelights; dl != NULL; dl = dl->next, lightIdx++)
 	{	    
 		// is this lights cluster visible?
 		fltx4 dotMask = Four_Zeros;
@@ -2510,6 +2519,13 @@ static void GatherSampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIdx, i
 		if ( skipLight )
 			continue;
 
+		// Set CUDA context for this face/sample/light combination
+		// This allows GatherSampleStandardLightSSE to look up cached visibility
+		if (CUDA_HasFacelightResults())
+		{
+			CUDA_SetFacelightContext(info.m_FaceNum, sampleGroupIdx, lightIdx);
+		}
+		
 		GatherSampleLightSSE( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread );
 		
 		// Apply the PVS check filter and compute falloff x dot

@@ -11,6 +11,7 @@
 #include <mutex>
 #include <atomic>
 #include <shared_mutex>
+#include <unordered_map>
 
 // Global flag for CUDA usage
 bool g_bUseCUDA = false;
@@ -847,13 +848,43 @@ void CUDA_ShutdownLeafAmbientMegaBatch()
 // Collects visibility rays from ALL faces, executes in single GPU batch
 //-----------------------------------------------------------------------------
 
+// Key for visibility lookup: combines face, sampleGroup, and light indices
+struct FacelightLookupKey
+{
+    int faceIdx;
+    int sampleGroupIdx;
+    int lightIdx;
+    
+    bool operator==(const FacelightLookupKey& other) const
+    {
+        return faceIdx == other.faceIdx && 
+               sampleGroupIdx == other.sampleGroupIdx && 
+               lightIdx == other.lightIdx;
+    }
+};
+
+// Hash function for lookup key
+struct FacelightKeyHash
+{
+    size_t operator()(const FacelightLookupKey& key) const
+    {
+        // Combine fields into a single hash
+        size_t h1 = std::hash<int>()(key.faceIdx);
+        size_t h2 = std::hash<int>()(key.sampleGroupIdx);
+        size_t h3 = std::hash<int>()(key.lightIdx);
+        return h1 ^ (h2 << 11) ^ (h3 << 22);
+    }
+};
+
 // Global state for facelights batch system
 static std::vector<CUDARay> g_facelightRays;
 static std::vector<CUDARayResult> g_facelightResults;
 static std::vector<FacelightRayWorkItem> g_facelightWorkItems;
+static std::unordered_map<FacelightLookupKey, int, FacelightKeyHash> g_facelightLookup;
 static std::mutex g_facelightMutex;
 static std::atomic<int> g_facelightNextWorkID{0};
 static bool g_facelightBatchInitialized = false;
+static bool g_facelightResultsReady = false;  // True after CUDA_FlushFacelightsRays
 
 void CUDA_InitFacelightsBatch(int numFaces, int estimatedRaysPerFace)
 {
@@ -953,6 +984,13 @@ int CUDA_QueueFacelightVisibilityRays(
     int workID = g_facelightNextWorkID++;
     g_facelightWorkItems.push_back(workItem);
     
+    // Add to lookup map for fast Phase 3 queries
+    FacelightLookupKey key;
+    key.faceIdx = faceIdx;
+    key.sampleGroupIdx = sampleGroupIdx;
+    key.lightIdx = lightIdx;
+    g_facelightLookup[key] = workID;
+    
     return workID;
 }
 
@@ -977,6 +1015,9 @@ void CUDA_FlushFacelightsRays()
     
     // Single GPU call for all rays!
     CUDA_TraceRays(g_facelightRays.data(), g_facelightResults.data(), numRays);
+    
+    // Mark results as ready for lookup
+    g_facelightResultsReady = true;
     
     Msg("CUDA Facelights: GPU batch complete. %d work items ready for result retrieval.\n", 
         (int)g_facelightWorkItems.size());
@@ -1028,6 +1069,66 @@ int CUDA_GetFacelightsWorkItemCount()
     return (int)g_facelightWorkItems.size();
 }
 
+bool CUDA_HasFacelightResults()
+{
+    return g_facelightResultsReady;
+}
+
+bool CUDA_LookupFacelightVisibility(
+    int faceIdx,
+    int sampleGroupIdx,
+    int lightIdx,
+    float pFractionVisible[4])
+{
+    // Default to fully visible
+    for (int i = 0; i < 4; i++)
+        pFractionVisible[i] = 1.0f;
+    
+    if (!g_facelightResultsReady)
+        return false;
+    
+    // Build lookup key
+    FacelightLookupKey key;
+    key.faceIdx = faceIdx;
+    key.sampleGroupIdx = sampleGroupIdx;
+    key.lightIdx = lightIdx;
+    
+    // Find in lookup map - no lock needed, read-only after flush
+    auto it = g_facelightLookup.find(key);
+    if (it == g_facelightLookup.end())
+        return false;  // Not found, fall back to CPU
+    
+    int workId = it->second;
+    
+    // Get visibility from results
+    if (workId < 0 || workId >= (int)g_facelightWorkItems.size())
+        return false;
+    
+    const FacelightRayWorkItem& work = g_facelightWorkItems[workId];
+    
+    for (int i = 0; i < work.numRays; i++)
+    {
+        int rayIdx = work.rayStartIdx + i;
+        if (rayIdx < (int)g_facelightResults.size())
+        {
+            const CUDARayResult& result = g_facelightResults[rayIdx];
+            const CUDARay& ray = g_facelightRays[rayIdx];
+            
+            // Check if ray hit something before reaching the light
+            if (result.hitId != -1 && result.hitDistance < ray.tMax)
+            {
+                pFractionVisible[i] = 0.0f;  // Occluded
+            }
+            else
+            {
+                pFractionVisible[i] = 1.0f;  // Visible
+            }
+        }
+    }
+    
+    return true;  // Cache hit
+}
+
 void CUDA_ShutdownFacelightsBatch()
 {
     std::lock_guard<std::mutex> lock(g_facelightMutex);
@@ -1038,9 +1139,61 @@ void CUDA_ShutdownFacelightsBatch()
     g_facelightRays.clear();
     g_facelightResults.clear();
     g_facelightWorkItems.clear();
+    g_facelightLookup.clear();
     g_facelightRays.shrink_to_fit();
     g_facelightResults.shrink_to_fit();
     g_facelightWorkItems.shrink_to_fit();
     g_facelightNextWorkID = 0;
     g_facelightBatchInitialized = false;
+    g_facelightResultsReady = false;
+}
+
+//-----------------------------------------------------------------------------
+// Thread-local context for Phase 3 visibility lookups
+//-----------------------------------------------------------------------------
+
+// Thread-local storage for current face/sample/light context
+static thread_local int tls_currentFaceIdx = -1;
+static thread_local int tls_currentSampleGroupIdx = -1;
+static thread_local int tls_currentLightIdx = -1;
+
+void CUDA_SetFacelightContext(int faceIdx, int sampleGroupIdx, int lightIdx)
+{
+    tls_currentFaceIdx = faceIdx;
+    tls_currentSampleGroupIdx = sampleGroupIdx;
+    tls_currentLightIdx = lightIdx;
+}
+
+void CUDA_ClearFacelightContext()
+{
+    tls_currentFaceIdx = -1;
+    tls_currentSampleGroupIdx = -1;
+    tls_currentLightIdx = -1;
+}
+
+bool CUDA_GetCachedVisibility(fltx4* pFractionVisible)
+{
+    // Default to fully visible
+    *pFractionVisible = Four_Ones;
+    
+    if (!g_facelightResultsReady)
+        return false;
+    
+    if (tls_currentFaceIdx < 0 || tls_currentSampleGroupIdx < 0 || tls_currentLightIdx < 0)
+        return false;  // Context not set
+    
+    // Look up visibility in cache
+    float visibility[4];
+    if (!CUDA_LookupFacelightVisibility(
+            tls_currentFaceIdx,
+            tls_currentSampleGroupIdx,
+            tls_currentLightIdx,
+            visibility))
+    {
+        return false;  // Not in cache, fall back to CPU
+    }
+    
+    // Convert to SIMD
+    *pFractionVisible = LoadUnalignedSIMD(visibility);
+    return true;
 }

@@ -279,6 +279,27 @@ void CUDA_FlushFacelightsRays();
 // pFractionVisible: output array of 4 floats (0.0 = occluded, 1.0 = visible)
 void CUDA_GetFacelightVisibility(int workId, float pFractionVisible[4]);
 
+// Look up pre-computed visibility by face/sampleGroup/light index
+// Returns true if visibility cache hit, false if should fall back to CPU
+// This is the key function for Phase 3 to use GPU results
+bool CUDA_LookupFacelightVisibility(
+    int faceIdx,
+    int sampleGroupIdx,
+    int lightIdx,
+    float pFractionVisible[4]);
+
+// Check if facelights batch results are available for lookup
+bool CUDA_HasFacelightResults();
+
+// Thread-local context for Phase 3 visibility lookups
+// Set before calling GatherSampleLightSSE, used by TestLine to look up cached visibility
+void CUDA_SetFacelightContext(int faceIdx, int sampleGroupIdx, int lightIdx);
+void CUDA_ClearFacelightContext();
+
+// Get cached visibility for TestLine replacement (uses thread-local context)
+// Returns true if visibility was found in cache, false to fall back to CPU
+bool CUDA_GetCachedVisibility(fltx4* pFractionVisible);
+
 // Get statistics about the batch
 int CUDA_GetFacelightsTotalRayCount();
 int CUDA_GetFacelightsWorkItemCount();
