@@ -152,15 +152,13 @@ public:
 void TestLine( const FourVectors& start, const FourVectors& stop,
                fltx4 *pFractionVisible, int static_prop_index_to_ignore )
 {
-	// CUDA accelerated path - uses batching for efficiency
-	if (g_bUseCUDA)
-	{
-		// Queue rays for batch processing (auto-flushes when batch is full)
-		CUDA_QueueTestLine(start, stop, pFractionVisible, static_prop_index_to_ignore);
-		return;
-	}
+	// NOTE: CUDA path disabled for TestLine because:
+	// 1. Batching approach breaks expected immediate-result semantics
+	// 2. Synchronous 4-ray calls have too much GPU overhead
+	// 3. CPU SSE ray tracing is actually faster for small batches
+	// CUDA is used for leaf ambient mega-batch where we can aggregate many rays
 	
-	// Original CPU path
+	// Original CPU path - uses SSE SIMD and is very efficient for 4 rays
 	FourRays myrays;
 	myrays.origin = start;
 	myrays.direction = stop;
@@ -362,6 +360,12 @@ void DM_ClipBoxToBrush( CToolTrace *trace, const Vector& mins, const Vector& max
 void TestLine_DoesHitSky( FourVectors const& start, FourVectors const& stop,
 	fltx4 *pFractionVisible, bool canRecurse, int static_prop_to_skip, bool bDoDebug )
 {
+	// CUDA accelerated path - uses batching for efficiency
+	// Note: Sky detection still needs CPU path because we need to check triangle IDs
+	// The CUDA path just does occlusion and doesn't differentiate sky hits
+	// So for sky lights, we use CPU path for now
+	// TODO: Add CUDA path that returns triangle IDs for sky detection
+	
 	FourRays myrays;
 	myrays.origin = start;
 	myrays.direction = stop;

@@ -205,6 +205,87 @@ void CUDA_BatchComputeAmbientLighting(
     float tanTheta,
     Vector radcolor[NUMVERTEXNORMALS]);
 
+//-----------------------------------------------------------------------------
+// Mega-batch system for leaf ambient lighting
+// Aggregates rays across multiple leaves before flushing to GPU
+//-----------------------------------------------------------------------------
+
+// Initialize the mega-batch system (call before threaded computation)
+void CUDA_InitLeafAmbientMegaBatch(int numLeaves);
+
+// Queue a leaf's ambient rays to the mega-batch (called from worker threads)
+// Returns a work ID for later result retrieval
+int CUDA_QueueLeafAmbientWork(
+    int iThread,
+    int leafID,
+    const Vector& vStart,
+    float extent,
+    float tanTheta);
+
+// Execute all queued rays on GPU and compute lighting (call after all work is queued)
+void CUDA_FlushLeafAmbientMegaBatch();
+
+// Get the computed radcolor results for a work ID
+void CUDA_GetLeafAmbientResult(int workID, Vector radcolor[NUMVERTEXNORMALS]);
+
+// Shutdown the mega-batch system
+void CUDA_ShutdownLeafAmbientMegaBatch();
+
+//-----------------------------------------------------------------------------
+// BuildFacelights GPU batch system
+// Collects visibility rays from ALL faces, executes in single GPU batch,
+// then distributes results for lighting computation
+//-----------------------------------------------------------------------------
+
+// Work item structure for tracking visibility ray context
+struct FacelightRayWorkItem
+{
+    int faceIdx;           // Face this ray belongs to
+    int sampleGroupIdx;    // Sample group within face (0-based, groups of 4)
+    int lightIdx;          // Index in activelights linked list (for result lookup)
+    int rayStartIdx;       // Starting index in mega-batch rays array
+    int numRays;           // Number of rays (1-4, last group may have fewer)
+};
+
+// Initialize facelights batch system (call before ray collection)
+// numFaces: total number of faces to process
+// estimatedRaysPerFace: rough estimate for memory pre-allocation
+void CUDA_InitFacelightsBatch(int numFaces, int estimatedRaysPerFace);
+
+// Queue visibility rays for a light-sample-group pair
+// Returns work ID for result retrieval
+// samplePositions: 4 sample positions (packed FourVectors style)
+// lightOrigin: light source position
+// rayLengths: distance from sample to light (4 floats)
+int CUDA_QueueFacelightVisibilityRays(
+    int faceIdx,
+    int sampleGroupIdx,
+    int lightIdx,
+    const float samplePosX[4],
+    const float samplePosY[4],
+    const float samplePosZ[4],
+    const float lightOriginX,
+    const float lightOriginY,
+    const float lightOriginZ,
+    const float rayLengths[4],
+    int numValidRays,
+    int skipId);
+
+// Execute all queued visibility rays on GPU
+// This is the main GPU call - all rays traced in one batch
+void CUDA_FlushFacelightsRays();
+
+// Get visibility results for a work item
+// pFractionVisible: output array of 4 floats (0.0 = occluded, 1.0 = visible)
+void CUDA_GetFacelightVisibility(int workId, float pFractionVisible[4]);
+
+// Get statistics about the batch
+int CUDA_GetFacelightsTotalRayCount();
+int CUDA_GetFacelightsWorkItemCount();
+
+// Shutdown facelights batch system
+void CUDA_ShutdownFacelightsBatch();
+
 #endif // __CUDACC__
 
 //-----------------------------------------------------------------------------

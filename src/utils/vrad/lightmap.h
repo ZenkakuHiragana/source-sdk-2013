@@ -132,6 +132,7 @@ struct SSE_SampleInfo_t
 };
 
 extern void InitLightinfo( lightinfo_t *l, int facenum );
+extern void CalcPoints( lightinfo_t *pLightInfo, facelight_t *pFaceLight, int ndxFace );
 
 void FreeDLights();
 

@@ -8,10 +8,38 @@
 #include "vrad.h"
 #include "vrad_cuda.h"
 #include <vector>
+#include <mutex>
+#include <atomic>
+#include <shared_mutex>
 
 // Global flag for CUDA usage
 bool g_bUseCUDA = false;
 static bool g_bCUDAInitialized = false;
+
+//-----------------------------------------------------------------------------
+// Mega-batch system for leaf ambient lighting
+// C++17 thread-safe implementation
+//-----------------------------------------------------------------------------
+
+// Work item for a single leaf's ambient computation
+struct LeafAmbientWorkItem
+{
+    int leafID;
+    Vector vStart;
+    float extent;
+    float tanTheta;
+    int rayStartIndex;      // Starting index in the mega ray buffer
+    Vector radcolor[NUMVERTEXNORMALS];  // Output storage
+    bool completed;
+};
+
+// Global mega-batch state
+static std::vector<CUDARay> g_megaBatchRays;
+static std::vector<CUDARayResult> g_megaBatchResults;
+static std::vector<LeafAmbientWorkItem> g_leafWorkItems;
+static std::mutex g_megaBatchMutex;
+static std::atomic<int> g_nextWorkID{0};
+static bool g_megaBatchInitialized = false;
 
 //-----------------------------------------------------------------------------
 // Convert RayTracingEnvironment to CUDA structures and initialize
@@ -133,13 +161,16 @@ void CUDA_QueueTestLine(
     if (!g_bCUDAInitialized)
         return;
     
-    // Queue 4 rays
+    // Build 4 rays for immediate execution
+    CUDARay rays[4];
+    CUDARayResult results[4];
+    float rayLengths[4];
+    
     for (int i = 0; i < 4; i++)
     {
-        CUDARay ray;
-        ray.origin.x = start.X(i);
-        ray.origin.y = start.Y(i);
-        ray.origin.z = start.Z(i);
+        rays[i].origin.x = start.X(i);
+        rays[i].origin.y = start.Y(i);
+        rays[i].origin.z = start.Z(i);
         
         float3 dir;
         dir.x = stop.X(i) - start.X(i);
@@ -147,77 +178,53 @@ void CUDA_QueueTestLine(
         dir.z = stop.Z(i) - start.Z(i);
         
         float len = sqrtf(dir.x*dir.x + dir.y*dir.y + dir.z*dir.z);
+        rayLengths[i] = len;
+        
         if (len > 0.0f)
         {
             float invLen = 1.0f / len;
-            ray.direction.x = dir.x * invLen;
-            ray.direction.y = dir.y * invLen;
-            ray.direction.z = dir.z * invLen;
+            rays[i].direction.x = dir.x * invLen;
+            rays[i].direction.y = dir.y * invLen;
+            rays[i].direction.z = dir.z * invLen;
         }
         else
         {
-            ray.direction.x = 0;
-            ray.direction.y = 0;
-            ray.direction.z = 1;
-            len = 0;
+            rays[i].direction.x = 0;
+            rays[i].direction.y = 0;
+            rays[i].direction.z = 1;
         }
         
-        ray.tMin = 0.0f;
-        ray.tMax = len;
-        ray.skipId = (staticPropIndexToIgnore >= 0) ? 
+        rays[i].tMin = 0.0f;
+        rays[i].tMax = len;
+        rays[i].skipId = (staticPropIndexToIgnore >= 0) ? 
                      (TRACE_ID_STATICPROP | staticPropIndexToIgnore) : -1;
-        ray.padding = 0;
-        
-        tls_rayBuffer.push_back(ray);
+        rays[i].padding = 0;
     }
     
-    tls_outputPointers.push_back(pFractionVisible);
+    // Execute immediately on GPU (synchronous)
+    CUDA_TraceRays(rays, results, 4);
     
-    // Auto-flush when batch is full to maintain efficiency
-    if ((int)tls_rayBuffer.size() >= MAX_BATCH_SIZE)
+    // Process results immediately
+    float visibility[4];
+    for (int i = 0; i < 4; i++)
     {
-        CUDA_FlushTestLines();
+        if (results[i].hitId == -1 || results[i].hitDistance >= rayLengths[i])
+        {
+            visibility[i] = 1.0f;  // No occlusion
+        }
+        else
+        {
+            visibility[i] = 0.0f;  // Occluded
+        }
     }
+    
+    *pFractionVisible = LoadUnalignedSIMD(visibility);
 }
 
 void CUDA_FlushTestLines()
 {
-    if (!g_bCUDAInitialized || tls_rayBuffer.empty())
-        return;
-    
-    int numRays = (int)tls_rayBuffer.size();
-    tls_resultBuffer.resize(numRays);
-    
-    // Execute batch
-    CUDA_TraceRays(tls_rayBuffer.data(), tls_resultBuffer.data(), numRays);
-    
-    // Process results back to FourVectors format
-    int resultIdx = 0;
-    for (size_t i = 0; i < tls_outputPointers.size(); i++)
-    {
-        fltx4* pOutput = tls_outputPointers[i];
-        float visibility[4];
-        
-        for (int j = 0; j < 4; j++)
-        {
-            const CUDARayResult& result = tls_resultBuffer[resultIdx++];
-            if (result.hitId == -1 || result.hitDistance >= tls_rayBuffer[resultIdx - 1].tMax)
-            {
-                visibility[j] = 1.0f;  // No occlusion
-            }
-            else
-            {
-                visibility[j] = 0.0f;  // Occluded
-            }
-        }
-        
-        *pOutput = LoadUnalignedSIMD(visibility);
-    }
-    
-    // Clear buffers for next batch
-    tls_rayBuffer.clear();
-    tls_resultBuffer.clear();
-    tls_outputPointers.clear();
+    // No longer needed - CUDA_QueueTestLine now executes synchronously
+    // Kept for API compatibility
 }
 
 int CUDA_GetQueuedRayCount()
@@ -624,4 +631,416 @@ void CUDA_BatchComputeAmbientLighting(
         }
         // For TRACE_ID_OPAQUE or other types, no contribution (shadow)
     }
+}
+
+//-----------------------------------------------------------------------------
+// Mega-batch system implementation
+// Aggregates rays across multiple leaves before flushing to GPU in one operation
+//-----------------------------------------------------------------------------
+
+void CUDA_InitLeafAmbientMegaBatch(int numLeaves)
+{
+    std::lock_guard<std::mutex> lock(g_megaBatchMutex);
+    
+    // Pre-allocate for expected workload
+    // Each leaf = NUMVERTEXNORMALS (162) rays
+    int expectedRays = numLeaves * NUMVERTEXNORMALS;
+    g_megaBatchRays.clear();
+    g_megaBatchRays.reserve(expectedRays);
+    g_megaBatchResults.clear();
+    g_megaBatchResults.reserve(expectedRays);
+    
+    g_leafWorkItems.clear();
+    g_leafWorkItems.reserve(numLeaves);
+    
+    g_nextWorkID.store(0);
+    g_megaBatchInitialized = true;
+    
+    Msg("CUDA mega-batch initialized for %d leaves (%d expected rays)\n", numLeaves, expectedRays);
+}
+
+int CUDA_QueueLeafAmbientWork(
+    int iThread,
+    int leafID,
+    const Vector& vStart,
+    float extent,
+    float tanTheta)
+{
+    if (!g_bCUDAInitialized || !g_megaBatchInitialized)
+        return -1;
+    
+    std::lock_guard<std::mutex> lock(g_megaBatchMutex);
+    
+    // Allocate work item
+    int workID = g_nextWorkID.fetch_add(1);
+    
+    LeafAmbientWorkItem work;
+    work.leafID = leafID;
+    work.vStart = vStart;
+    work.extent = extent;
+    work.tanTheta = tanTheta;
+    work.rayStartIndex = (int)g_megaBatchRays.size();
+    work.completed = false;
+    
+    // Initialize output colors to zero
+    for (int i = 0; i < NUMVERTEXNORMALS; i++)
+    {
+        work.radcolor[i].Init();
+    }
+    
+    // Build rays for this leaf
+    for (int i = 0; i < NUMVERTEXNORMALS; i++)
+    {
+        Vector vEnd = vStart + g_anorms[i] * extent;
+        Vector dir = vEnd - vStart;
+        float len = dir.Length();
+        
+        CUDARay ray;
+        ray.origin.x = vStart.x;
+        ray.origin.y = vStart.y;
+        ray.origin.z = vStart.z;
+        
+        if (len > 0.0f)
+        {
+            float invLen = 1.0f / len;
+            ray.direction.x = dir.x * invLen;
+            ray.direction.y = dir.y * invLen;
+            ray.direction.z = dir.z * invLen;
+        }
+        else
+        {
+            ray.direction.x = 0;
+            ray.direction.y = 0;
+            ray.direction.z = 1;
+        }
+        
+        ray.tMin = 0.0f;
+        ray.tMax = len;
+        ray.skipId = -1;
+        ray.padding = 0;
+        
+        g_megaBatchRays.push_back(ray);
+    }
+    
+    g_leafWorkItems.push_back(work);
+    
+    return workID;
+}
+
+void CUDA_FlushLeafAmbientMegaBatch()
+{
+    if (!g_bCUDAInitialized || !g_megaBatchInitialized)
+        return;
+    
+    std::lock_guard<std::mutex> lock(g_megaBatchMutex);
+    
+    int totalRays = (int)g_megaBatchRays.size();
+    int numWorkItems = (int)g_leafWorkItems.size();
+    
+    if (totalRays == 0)
+    {
+        Msg("CUDA mega-batch: No rays to trace\n");
+        return;
+    }
+    
+    Msg("CUDA mega-batch: Tracing %d rays for %d leaves in single GPU operation...\n", totalRays, numWorkItems);
+    
+    // Resize results buffer
+    g_megaBatchResults.resize(totalRays);
+    
+    // SINGLE GPU call for all rays
+    CUDA_TraceRays(g_megaBatchRays.data(), g_megaBatchResults.data(), totalRays);
+    
+    // Get skylight for ambient contribution
+    directlight_t* pSkyLight = FindAmbientSkyLight();
+    
+    // Process results for each work item
+    for (int w = 0; w < numWorkItems; w++)
+    {
+        LeafAmbientWorkItem& work = g_leafWorkItems[w];
+        int rayBase = work.rayStartIndex;
+        
+        for (int i = 0; i < NUMVERTEXNORMALS; i++)
+        {
+            const CUDARayResult& result = g_megaBatchResults[rayBase + i];
+            const CUDARay& ray = g_megaBatchRays[rayBase + i];
+            float rayLen = ray.tMax;
+            
+            if (result.hitId == -1 || result.hitDistance >= rayLen)
+            {
+                // No hit - no contribution
+                continue;
+            }
+            
+            // Get the triangle ID from the hit
+            int triangleIndex = result.hitId;
+            int triangleID = g_RtEnv.OptimizedTriangleList[triangleIndex].m_Data.m_IntersectData.m_nTriangleID;
+            
+            // Check if this is a face with lightmap (TRACE_ID_FACE)
+            if (triangleID & TRACE_ID_FACE)
+            {
+                int faceIndex = triangleID & TRACE_ID_FACE_MASK;
+                
+                if (faceIndex >= 0 && faceIndex < numfaces)
+                {
+                    dface_t* pFace = &g_pFaces[faceIndex];
+                    
+                    // For GPU path, always use average (no luxel coords available)
+                    float scaleAvg = 1.0f;
+                    
+                    ComputeLightmapColorForFace(pFace, pSkyLight, scaleAvg, work.radcolor[i]);
+                }
+            }
+            else if (triangleID & TRACE_ID_SKY)
+            {
+                // Hit sky surface - add sky ambient
+                if (pSkyLight)
+                {
+                    Vector amb = pSkyLight->light.intensity / 255.0f;
+                    work.radcolor[i] += amb;
+                }
+            }
+        }
+        
+        work.completed = true;
+    }
+    
+    Msg("CUDA mega-batch: Completed processing %d work items\n", numWorkItems);
+}
+
+void CUDA_GetLeafAmbientResult(int workID, Vector radcolor[NUMVERTEXNORMALS])
+{
+    std::lock_guard<std::mutex> lock(g_megaBatchMutex);
+    
+    if (workID >= 0 && workID < (int)g_leafWorkItems.size())
+    {
+        const LeafAmbientWorkItem& work = g_leafWorkItems[workID];
+        for (int i = 0; i < NUMVERTEXNORMALS; i++)
+        {
+            radcolor[i] = work.radcolor[i];
+        }
+    }
+    else
+    {
+        // Invalid work ID - return zeros
+        for (int i = 0; i < NUMVERTEXNORMALS; i++)
+        {
+            radcolor[i].Init();
+        }
+    }
+}
+
+void CUDA_ShutdownLeafAmbientMegaBatch()
+{
+    std::lock_guard<std::mutex> lock(g_megaBatchMutex);
+    
+    g_megaBatchRays.clear();
+    g_megaBatchResults.clear();
+    g_leafWorkItems.clear();
+    g_megaBatchInitialized = false;
+    
+    Msg("CUDA mega-batch shutdown\n");
+}
+
+//-----------------------------------------------------------------------------
+// BuildFacelights GPU batch system implementation
+// Collects visibility rays from ALL faces, executes in single GPU batch
+//-----------------------------------------------------------------------------
+
+// Global state for facelights batch system
+static std::vector<CUDARay> g_facelightRays;
+static std::vector<CUDARayResult> g_facelightResults;
+static std::vector<FacelightRayWorkItem> g_facelightWorkItems;
+static std::mutex g_facelightMutex;
+static std::atomic<int> g_facelightNextWorkID{0};
+static bool g_facelightBatchInitialized = false;
+
+void CUDA_InitFacelightsBatch(int numFaces, int estimatedRaysPerFace)
+{
+    std::lock_guard<std::mutex> lock(g_facelightMutex);
+    
+    // Estimate total rays: faces × samples × lights
+    // Each face has ~16 samples average, each sample needs rays for ~35 lights
+    // So ~numFaces × 16 × 35 × 4 rays = numFaces × 2240 rays
+    int estimatedTotalRays = numFaces * estimatedRaysPerFace;
+    
+    g_facelightRays.clear();
+    g_facelightResults.clear();
+    g_facelightWorkItems.clear();
+    
+    // Pre-allocate with generous estimate (can use up to 2GB per user)
+    // Each ray is ~48 bytes, result is ~24 bytes, workitem is ~24 bytes
+    // 2GB / 96 bytes = ~22 million rays max
+    int maxRays = min(estimatedTotalRays * 2, 20000000);  // Cap at 20M rays
+    
+    g_facelightRays.reserve(maxRays);
+    g_facelightResults.reserve(maxRays);
+    g_facelightWorkItems.reserve(numFaces * 50);  // ~50 work items per face
+    
+    g_facelightNextWorkID = 0;
+    g_facelightBatchInitialized = true;
+    
+    Msg("CUDA Facelights batch initialized: expecting ~%d rays from %d faces\n", 
+        estimatedTotalRays, numFaces);
+}
+
+int CUDA_QueueFacelightVisibilityRays(
+    int faceIdx,
+    int sampleGroupIdx,
+    int lightIdx,
+    const float samplePosX[4],
+    const float samplePosY[4],
+    const float samplePosZ[4],
+    const float lightOriginX,
+    const float lightOriginY,
+    const float lightOriginZ,
+    const float rayLengths[4],
+    int numValidRays,
+    int skipId)
+{
+    if (!g_facelightBatchInitialized || !g_bCUDAInitialized)
+        return -1;
+    
+    std::lock_guard<std::mutex> lock(g_facelightMutex);
+    
+    // Create work item
+    FacelightRayWorkItem workItem;
+    workItem.faceIdx = faceIdx;
+    workItem.sampleGroupIdx = sampleGroupIdx;
+    workItem.lightIdx = lightIdx;
+    workItem.rayStartIdx = (int)g_facelightRays.size();
+    workItem.numRays = numValidRays;
+    
+    // Add rays to batch
+    for (int i = 0; i < numValidRays; i++)
+    {
+        CUDARay ray;
+        
+        ray.origin.x = samplePosX[i];
+        ray.origin.y = samplePosY[i];
+        ray.origin.z = samplePosZ[i];
+        
+        // Direction from sample to light
+        float dx = lightOriginX - samplePosX[i];
+        float dy = lightOriginY - samplePosY[i];
+        float dz = lightOriginZ - samplePosZ[i];
+        
+        float len = rayLengths[i];
+        if (len > 0.0f)
+        {
+            float invLen = 1.0f / len;
+            ray.direction.x = dx * invLen;
+            ray.direction.y = dy * invLen;
+            ray.direction.z = dz * invLen;
+        }
+        else
+        {
+            ray.direction.x = 0;
+            ray.direction.y = 0;
+            ray.direction.z = 1;
+            len = 0;
+        }
+        
+        ray.tMin = 0.0f;
+        ray.tMax = len;
+        ray.skipId = skipId;
+        ray.padding = 0;
+        
+        g_facelightRays.push_back(ray);
+    }
+    
+    // Store work item and return ID
+    int workID = g_facelightNextWorkID++;
+    g_facelightWorkItems.push_back(workItem);
+    
+    return workID;
+}
+
+void CUDA_FlushFacelightsRays()
+{
+    if (!g_facelightBatchInitialized || !g_bCUDAInitialized)
+        return;
+    
+    std::lock_guard<std::mutex> lock(g_facelightMutex);
+    
+    int numRays = (int)g_facelightRays.size();
+    if (numRays == 0)
+    {
+        Msg("CUDA Facelights: No rays to trace\n");
+        return;
+    }
+    
+    Msg("CUDA Facelights: Tracing %d visibility rays in single GPU batch...\n", numRays);
+    
+    // Resize results buffer
+    g_facelightResults.resize(numRays);
+    
+    // Single GPU call for all rays!
+    CUDA_TraceRays(g_facelightRays.data(), g_facelightResults.data(), numRays);
+    
+    Msg("CUDA Facelights: GPU batch complete. %d work items ready for result retrieval.\n", 
+        (int)g_facelightWorkItems.size());
+}
+
+void CUDA_GetFacelightVisibility(int workId, float pFractionVisible[4])
+{
+    // Default to fully visible
+    for (int i = 0; i < 4; i++)
+        pFractionVisible[i] = 1.0f;
+    
+    if (!g_facelightBatchInitialized)
+        return;
+    
+    // No lock needed for read access after flush is complete
+    if (workId < 0 || workId >= (int)g_facelightWorkItems.size())
+        return;
+    
+    const FacelightRayWorkItem& work = g_facelightWorkItems[workId];
+    
+    for (int i = 0; i < work.numRays; i++)
+    {
+        int rayIdx = work.rayStartIdx + i;
+        if (rayIdx < (int)g_facelightResults.size())
+        {
+            const CUDARayResult& result = g_facelightResults[rayIdx];
+            const CUDARay& ray = g_facelightRays[rayIdx];
+            
+            // Check if ray hit something before reaching the light
+            if (result.hitId != -1 && result.hitDistance < ray.tMax)
+            {
+                pFractionVisible[i] = 0.0f;  // Occluded
+            }
+            else
+            {
+                pFractionVisible[i] = 1.0f;  // Visible
+            }
+        }
+    }
+}
+
+int CUDA_GetFacelightsTotalRayCount()
+{
+    return (int)g_facelightRays.size();
+}
+
+int CUDA_GetFacelightsWorkItemCount()
+{
+    return (int)g_facelightWorkItems.size();
+}
+
+void CUDA_ShutdownFacelightsBatch()
+{
+    std::lock_guard<std::mutex> lock(g_facelightMutex);
+    
+    Msg("CUDA Facelights batch shutdown: traced %d rays, %d work items\n",
+        (int)g_facelightRays.size(), (int)g_facelightWorkItems.size());
+    
+    g_facelightRays.clear();
+    g_facelightResults.clear();
+    g_facelightWorkItems.clear();
+    g_facelightRays.shrink_to_fit();
+    g_facelightResults.shrink_to_fit();
+    g_facelightWorkItems.shrink_to_fit();
+    g_facelightNextWorkID = 0;
+    g_facelightBatchInitialized = false;
 }

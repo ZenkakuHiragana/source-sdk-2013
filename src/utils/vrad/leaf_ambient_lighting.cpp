@@ -17,6 +17,8 @@
 #include "vmpi.h"
 #include "vmpi_distribute_work.h"
 #include "vrad_cuda.h"
+#include <vector>
+#include <cmath>
 
 static TableVector g_BoxDirections[6] = 
 {
@@ -673,17 +675,188 @@ void ComputePerLeafAmbientLighting()
 
 	g_LeafAmbientSamples.SetCount(numleafs);
 
-#ifdef MPI
-	if ( g_bUseMPI )
+	// CUDA mega-batch two-pass approach for maximum GPU efficiency
+	if (g_bUseCUDA)
 	{
-		// Distribute the work among the workers.
-		VMPI_SetCurrentStage( "ComputeLeafAmbientLighting" );
-		DistributeWork( numleafs, VMPI_ProcessLeafAmbient, VMPI_ReceiveLeafAmbientResults );
+		Msg("Using CUDA mega-batch for leaf ambient lighting...\n");
+		
+		const float tanTheta = tan(VERTEXNORMAL_CONE_INNER_ANGLE);
+		const float extent = COORD_EXTENT * 1.74f;
+		
+		//---------------------------------------------------------------------
+		// PHASE 1: Collect all sample positions for all leaves (single-threaded)
+		//---------------------------------------------------------------------
+		
+		struct SampleWorkItem
+		{
+			int leafID;
+			Vector samplePosition;
+			int workID;  // Index in mega-batch results
+		};
+		
+		std::vector<SampleWorkItem> allSamples;
+		allSamples.reserve(numleafs * 16);  // Estimate average samples per leaf
+		
+		// Pre-scan to estimate total work
+		int totalExpectedSamples = 0;
+		for (int leafID = 0; leafID < numleafs; leafID++)
+		{
+			if (dleafs[leafID].contents & CONTENTS_SOLID)
+				continue;
+				
+			int xSize = (dleafs[leafID].maxs[0] - dleafs[leafID].mins[0]) / 32;
+			int ySize = (dleafs[leafID].maxs[1] - dleafs[leafID].mins[1]) / 32;
+			int zSize = (dleafs[leafID].maxs[2] - dleafs[leafID].mins[2]) / 64;
+			xSize = max(xSize, 1);
+			ySize = max(xSize, 1);
+			zSize = max(xSize, 1);
+			int volumeCount = xSize * ySize * zSize;
+			if (g_bFastAmbient)
+				volumeCount = 1;
+			int sampleCount = clamp(volumeCount, 1, 128);
+			totalExpectedSamples += sampleCount;
+		}
+		
+		Msg("Estimated %d total samples for mega-batch\n", totalExpectedSamples);
+		CUDA_InitLeafAmbientMegaBatch(totalExpectedSamples);
+		
+		CLeafSampler sampler(0);  // Thread 0 for sample generation
+		
+		for (int leafID = 0; leafID < numleafs; leafID++)
+		{
+			if (dleafs[leafID].contents & CONTENTS_SOLID)
+				continue;
+				
+			CUtlVector<dplane_t> leafPlanes;
+			GetLeafBoundaryPlanes(leafPlanes, leafID);
+			
+			int xSize = (dleafs[leafID].maxs[0] - dleafs[leafID].mins[0]) / 32;
+			int ySize = (dleafs[leafID].maxs[1] - dleafs[leafID].mins[1]) / 32;
+			int zSize = (dleafs[leafID].maxs[2] - dleafs[leafID].mins[2]) / 64;
+			xSize = max(xSize, 1);
+			ySize = max(xSize, 1);
+			zSize = max(xSize, 1);
+			int volumeCount = xSize * ySize * zSize;
+			if (g_bFastAmbient)
+				volumeCount = 1;
+			int sampleCount = clamp(volumeCount, 1, 128);
+			
+			for (int s = 0; s < sampleCount; s++)
+			{
+				Vector samplePosition;
+				sampler.GenerateLeafSamplePosition(leafID, leafPlanes, samplePosition);
+				
+				// Queue work to mega-batch
+				int workID = CUDA_QueueLeafAmbientWork(0, leafID, samplePosition, extent, tanTheta);
+				
+				SampleWorkItem item;
+				item.leafID = leafID;
+				item.samplePosition = samplePosition;
+				item.workID = workID;
+				allSamples.push_back(item);
+			}
+		}
+		
+		Msg("Queued %d samples to CUDA mega-batch\n", (int)allSamples.size());
+		
+		//---------------------------------------------------------------------
+		// PHASE 2: Execute all rays on GPU in one operation
+		//---------------------------------------------------------------------
+		
+		CUDA_FlushLeafAmbientMegaBatch();
+		
+		//---------------------------------------------------------------------
+		// PHASE 3: Process results and add emit_surface lights
+		//---------------------------------------------------------------------
+		
+		Msg("Processing mega-batch results and adding emit_surface lights...\n");
+		
+		// Group samples by leaf for processing
+		std::vector<std::vector<int>> leafSampleIndices(numleafs);
+		for (int i = 0; i < (int)allSamples.size(); i++)
+		{
+			leafSampleIndices[allSamples[i].leafID].push_back(i);
+		}
+		
+		// Process each leaf's samples
+		for (int leafID = 0; leafID < numleafs; leafID++)
+		{
+			const auto& sampleIndices = leafSampleIndices[leafID];
+			
+			if (sampleIndices.empty())
+			{
+				// Solid or no samples - handled later
+				continue;
+			}
+			
+			CUtlVector<ambientsample_t> list;
+			
+			for (int idx : sampleIndices)
+			{
+				const SampleWorkItem& item = allSamples[idx];
+				
+				// Get the radcolor results from mega-batch
+				Vector radcolor[NUMVERTEXNORMALS];
+				CUDA_GetLeafAmbientResult(item.workID, radcolor);
+				
+				// Accumulate into light box (same as ComputeAmbientFromSphericalSamples)
+				Vector cube[6];
+				for (int j = 6; --j >= 0; )
+				{
+					float t = 0;
+					cube[j].Init();
+					
+					for (int i = 0; i < NUMVERTEXNORMALS; i++)
+					{
+						float c = DotProduct(g_anorms[i], g_BoxDirections[j]);
+						if (c > 0)
+						{
+							t += c;
+							cube[j] += radcolor[i] * c;
+						}
+					}
+					
+					cube[j] *= 1/t;
+				}
+				
+				// Add emit_surface lights (still needs individual TestLine calls but those are batched)
+				AddEmitSurfaceLights(item.samplePosition, cube);
+				
+				// Flush any TestLine rays from emit_surface
+				CUDA_FlushTestLines();
+				
+				// Add to list
+				AddSampleToList(list, item.samplePosition, cube);
+			}
+			
+			// Compress and store
+			CompressAmbientSampleList(list);
+			
+			g_LeafAmbientSamples[leafID].SetCount(list.Count());
+			for (int i = 0; i < list.Count(); i++)
+			{
+				g_LeafAmbientSamples[leafID].Element(i) = list.Element(i);
+			}
+		}
+		
+		CUDA_ShutdownLeafAmbientMegaBatch();
+		Msg("CUDA mega-batch leaf ambient computation complete\n");
 	}
 	else
-#endif
 	{
-		RunThreadsOn(numleafs, true, ThreadComputeLeafAmbient);
+		// Original CPU path (multi-threaded)
+#ifdef MPI
+		if ( g_bUseMPI )
+		{
+			// Distribute the work among the workers.
+			VMPI_SetCurrentStage( "ComputeLeafAmbientLighting" );
+			DistributeWork( numleafs, VMPI_ProcessLeafAmbient, VMPI_ReceiveLeafAmbientResults );
+		}
+		else
+#endif
+		{
+			RunThreadsOn(numleafs, true, ThreadComputeLeafAmbient);
+		}
 	}
 
 	// now write out the data
