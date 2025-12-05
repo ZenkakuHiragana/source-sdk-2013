@@ -278,6 +278,82 @@ bool CUDA_TraceSingleRay(
 }
 
 //-----------------------------------------------------------------------------
+// Batched spherical sampling for ComputeAmbientFromSphericalSamples
+// Traces NUMVERTEXNORMALS (162) rays in one GPU batch
+//-----------------------------------------------------------------------------
+#include "mathlib/anorms.h"
+
+void CUDA_BatchTraceSphericalSamples(
+    const Vector& vStart,
+    float extent,
+    float* hitFractions,    // Output: array of NUMVERTEXNORMALS floats
+    int* hitTriangles)      // Output: array of NUMVERTEXNORMALS ints (triangle IDs, -1 if no hit)
+{
+    if (!g_bCUDAInitialized)
+    {
+        // Fill with "no hit" values
+        for (int i = 0; i < NUMVERTEXNORMALS; i++)
+        {
+            hitFractions[i] = 1.0f;
+            if (hitTriangles) hitTriangles[i] = -1;
+        }
+        return;
+    }
+    
+    // Build ray batch
+    std::vector<CUDARay> rays(NUMVERTEXNORMALS);
+    std::vector<CUDARayResult> results(NUMVERTEXNORMALS);
+    
+    for (int i = 0; i < NUMVERTEXNORMALS; i++)
+    {
+        Vector vEnd = vStart + g_anorms[i] * extent;
+        Vector dir = vEnd - vStart;
+        float len = dir.Length();
+        
+        rays[i].origin.x = vStart.x;
+        rays[i].origin.y = vStart.y;
+        rays[i].origin.z = vStart.z;
+        
+        if (len > 0.0f)
+        {
+            float invLen = 1.0f / len;
+            rays[i].direction.x = dir.x * invLen;
+            rays[i].direction.y = dir.y * invLen;
+            rays[i].direction.z = dir.z * invLen;
+        }
+        else
+        {
+            rays[i].direction.x = 0;
+            rays[i].direction.y = 0;
+            rays[i].direction.z = 1;
+        }
+        
+        rays[i].tMin = 0.0f;
+        rays[i].tMax = len;
+        rays[i].skipId = -1;
+        rays[i].padding = 0;
+    }
+    
+    // Execute batch on GPU
+    CUDA_TraceRays(rays.data(), results.data(), NUMVERTEXNORMALS);
+    
+    // Extract results
+    for (int i = 0; i < NUMVERTEXNORMALS; i++)
+    {
+        if (results[i].hitId != -1 && results[i].hitDistance < rays[i].tMax)
+        {
+            hitFractions[i] = results[i].hitDistance / rays[i].tMax;
+            if (hitTriangles) hitTriangles[i] = results[i].hitId;
+        }
+        else
+        {
+            hitFractions[i] = 1.0f;
+            if (hitTriangles) hitTriangles[i] = -1;
+        }
+    }
+}
+
+//-----------------------------------------------------------------------------
 // Batch interface for leaf ambient lighting
 //-----------------------------------------------------------------------------
 class CUDALeafAmbientBatch
@@ -378,4 +454,174 @@ CUDALeafAmbientBatch* CUDA_CreateLeafAmbientBatch()
 void CUDA_DestroyLeafAmbientBatch(CUDALeafAmbientBatch* batch)
 {
     delete batch;
+}
+
+//-----------------------------------------------------------------------------
+// Helper to find the skylight for ambient computation
+//-----------------------------------------------------------------------------
+static directlight_t* FindAmbientSkyLight()
+{
+    // Search for the skylight
+    for (directlight_t* dl = activelights; dl; dl = dl->next)
+    {
+        if (dl->light.type == emit_skyambient)
+            return dl;
+    }
+    return nullptr;
+}
+
+//-----------------------------------------------------------------------------
+// Compute lightmap color contribution from a face
+// This replicates ComputeLightmapColorFromAverage from vraddetailprops.cpp
+//-----------------------------------------------------------------------------
+static void ComputeLightmapColorForFace(dface_t* pFace, directlight_t* pSkylight, float scale, Vector& outColor)
+{
+    if (!pFace)
+        return;
+        
+    texinfo_t* pTex = &texinfo[pFace->texinfo];
+    
+    // If we hit the sky, use the sky ambient
+    if (pTex->flags & SURF_SKY)
+    {
+        if (pSkylight)
+        {
+            // Add in sky ambient
+            Vector amb = pSkylight->light.intensity / 255.0f;
+            outColor += amb * scale;
+        }
+        return;
+    }
+    
+    // Only process style 0 for leaf ambient (same as CalcRayAmbientLighting)
+    if (pFace->styles[0] == 255)
+        return;
+        
+    ColorRGBExp32* pAvgColor = dface_AvgLightColor(pFace, 0);
+    
+    // Convert from ColorRGBExp32 to linear float
+    Vector color;
+    color[0] = TexLightToLinear(pAvgColor->r, pAvgColor->exponent);
+    color[1] = TexLightToLinear(pAvgColor->g, pAvgColor->exponent);
+    color[2] = TexLightToLinear(pAvgColor->b, pAvgColor->exponent);
+    
+    // Apply surface reflectivity
+    VectorMultiply(color, dtexdata[pTex->texdata].reflectivity, color);
+    
+    outColor += color * scale;
+}
+
+//-----------------------------------------------------------------------------
+// Full batch ambient lighting computation
+// Traces NUMVERTEXNORMALS rays on GPU and computes lightmap colors from hits
+//-----------------------------------------------------------------------------
+void CUDA_BatchComputeAmbientLighting(
+    int iThread,
+    const Vector& vStart,
+    float extent,
+    float tanTheta,
+    Vector radcolor[NUMVERTEXNORMALS])
+{
+    // Initialize output colors to zero
+    for (int i = 0; i < NUMVERTEXNORMALS; i++)
+    {
+        radcolor[i].Init();
+    }
+    
+    if (!g_bCUDAInitialized)
+        return;
+    
+    // Build ray batch
+    std::vector<CUDARay> rays(NUMVERTEXNORMALS);
+    std::vector<CUDARayResult> results(NUMVERTEXNORMALS);
+    std::vector<float> rayLengths(NUMVERTEXNORMALS);
+    
+    for (int i = 0; i < NUMVERTEXNORMALS; i++)
+    {
+        Vector vEnd = vStart + g_anorms[i] * extent;
+        Vector dir = vEnd - vStart;
+        float len = dir.Length();
+        
+        rays[i].origin.x = vStart.x;
+        rays[i].origin.y = vStart.y;
+        rays[i].origin.z = vStart.z;
+        
+        if (len > 0.0f)
+        {
+            float invLen = 1.0f / len;
+            rays[i].direction.x = dir.x * invLen;
+            rays[i].direction.y = dir.y * invLen;
+            rays[i].direction.z = dir.z * invLen;
+        }
+        else
+        {
+            rays[i].direction.x = 0;
+            rays[i].direction.y = 0;
+            rays[i].direction.z = 1;
+        }
+        
+        rays[i].tMin = 0.0f;
+        rays[i].tMax = len;
+        rays[i].skipId = -1;
+        rays[i].padding = 0;
+        rayLengths[i] = len;
+    }
+    
+    // Execute batch on GPU
+    CUDA_TraceRays(rays.data(), results.data(), NUMVERTEXNORMALS);
+    
+    // Get skylight for ambient contribution
+    directlight_t* pSkyLight = FindAmbientSkyLight();
+    
+    // Process results and compute lighting
+    for (int i = 0; i < NUMVERTEXNORMALS; i++)
+    {
+        if (results[i].hitId == -1 || results[i].hitDistance >= rayLengths[i])
+        {
+            // No hit - no contribution
+            continue;
+        }
+        
+        // Get the triangle ID from the hit
+        int triangleIndex = results[i].hitId;
+        
+        // Look up the triangle to get the face index
+        int triangleID = g_RtEnv.OptimizedTriangleList[triangleIndex].m_Data.m_IntersectData.m_nTriangleID;
+        
+        // Check if this is a face with lightmap (TRACE_ID_FACE)
+        if (triangleID & TRACE_ID_FACE)
+        {
+            int faceIndex = triangleID & TRACE_ID_FACE_MASK;
+            
+            if (faceIndex >= 0 && faceIndex < numfaces)
+            {
+                dface_t* pFace = &g_pFaces[faceIndex];
+                
+                // Compute the approximate radius of a circle centered around the intersection point
+                // This is used to blend between point sample and average
+                float dist = rayLengths[i] * tanTheta * (results[i].hitDistance / rayLengths[i]);
+                
+                // Until 20" we use point sample weight, then blend in average until 40"
+                // Since we don't have luxel coords from GPU, we just use face average
+                // with appropriate blending
+                float scaleAvg = RemapValClamped(dist, 20.0f, 40.0f, 0.0f, 1.0f);
+                
+                // For GPU path, always use average (no luxel coords available)
+                // This matches the fallback in CalcRayAmbientLighting when m_bHasLuxel is false
+                scaleAvg = 1.0f;
+                
+                ComputeLightmapColorForFace(pFace, pSkyLight, scaleAvg, radcolor[i]);
+            }
+        }
+        else if (triangleID & TRACE_ID_SKY)
+        {
+            // Hit sky surface - add sky ambient
+            if (pSkyLight)
+            {
+                Vector amb = pSkyLight->light.intensity / 255.0f;
+                radcolor[i] += amb;
+            }
+        }
+        // For TRACE_ID_OPAQUE or other types, no contribution (shadow)
+    }
 }

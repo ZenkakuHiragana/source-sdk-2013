@@ -12,6 +12,7 @@
 #endif
 
 #include <stdint.h>
+#include "mathlib/anorms.h"
 
 // Forward declarations for CUDA types when not in CUDA compilation
 #ifndef __CUDACC__
@@ -184,16 +185,31 @@ void CUDA_FlushTestLines();
 // Get the current number of queued rays (thread-local)
 int CUDA_GetQueuedRayCount();
 
-#endif // __CUDACC__
+// Batched spherical sampling for ComputeAmbientFromSphericalSamples
+// Traces NUMVERTEXNORMALS (162) rays in one GPU batch
+// hitFractions: output array of NUMVERTEXNORMALS floats (0.0-1.0, 1.0 = no hit)
+// hitTriangles: optional output array of triangle IDs (-1 if no hit)
+void CUDA_BatchTraceSphericalSamples(
+    const Vector& vStart,
+    float extent,
+    float* hitFractions,
+    int* hitTriangles = nullptr);
 
-#endif // __cplusplus
+// Full batch ambient lighting computation - traces rays and computes lightmap colors
+// This is the optimized replacement for calling CalcRayAmbientLighting per-ray
+// radcolor: output array of NUMVERTEXNORMALS vectors with final lighting colors
+void CUDA_BatchComputeAmbientLighting(
+    int iThread,
+    const Vector& vStart,
+    float extent,
+    float tanTheta,
+    Vector radcolor[NUMVERTEXNORMALS]);
+
+#endif // __CUDACC__
 
 //-----------------------------------------------------------------------------
 // Helper class for batch ray accumulation (C++ only)
 //-----------------------------------------------------------------------------
-
-#ifdef __cplusplus
-
 class CRayBatch
 {
 public:
@@ -227,13 +243,9 @@ private:
     int m_numRays;
 };
 
-#endif // __cplusplus
-
 //-----------------------------------------------------------------------------
 // Thread-local ray batch for VRAD integration
 //-----------------------------------------------------------------------------
-
-#ifdef __cplusplus
 
 // Get thread-local ray batch
 CRayBatch* CUDA_GetThreadRayBatch(int threadId);

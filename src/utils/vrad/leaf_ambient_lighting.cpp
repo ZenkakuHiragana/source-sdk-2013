@@ -133,7 +133,13 @@ void AddEmitSurfaceLights( const Vector &vStart, Vector lightBoxColor[6] )
 				lightBoxColor[i] += wl->intensity * (t * ratio);
 			}
 		}
-	}	
+	}
+	
+	// Flush any queued CUDA rays after processing all emit_surface lights
+	if (g_bUseCUDA)
+	{
+		CUDA_FlushTestLines();
+	}
 }
 
 
@@ -142,31 +148,20 @@ void ComputeAmbientFromSphericalSamples( int iThread, const Vector &vStart, Vect
 	// Figure out the color that rays hit when shot out from this position.
 	Vector radcolor[NUMVERTEXNORMALS];
 	float tanTheta = tan(VERTEXNORMAL_CONE_INNER_ANGLE);
+	const float extent = COORD_EXTENT * 1.74f;
 
-	// CUDA batch processing path
+	// CUDA batch processing path - trace all 162 rays on GPU and compute lighting
 	if (g_bUseCUDA)
 	{
-		// For CUDA, we still use the CPU path for CalcRayAmbientLighting
-		// because it involves complex surface lookups
-		// The actual ray intersection is already handled by CUDA in the lower level
-		for ( int i = 0; i < NUMVERTEXNORMALS; i++ )
-		{
-			Vector vEnd = vStart + g_anorms[i] * (COORD_EXTENT * 1.74);
-
-			// Now that we've got a ray, see what surface we've hit
-			Vector lightStyleColors[MAX_LIGHTSTYLES];
-			lightStyleColors[0].Init();	// We only care about light style 0 here.
-			CalcRayAmbientLighting( iThread, vStart, vEnd, tanTheta, lightStyleColors );
-		
-			radcolor[i] = lightStyleColors[0];
-		}
+		// Full batch processing: GPU traces rays, CPU samples lightmaps based on hit faces
+		CUDA_BatchComputeAmbientLighting(iThread, vStart, extent, tanTheta, radcolor);
 	}
 	else
 	{
 		// Original CPU path
 		for ( int i = 0; i < NUMVERTEXNORMALS; i++ )
 		{
-			Vector vEnd = vStart + g_anorms[i] * (COORD_EXTENT * 1.74);
+			Vector vEnd = vStart + g_anorms[i] * extent;
 
 			// Now that we've got a ray, see what surface we've hit
 			Vector lightStyleColors[MAX_LIGHTSTYLES];
@@ -195,6 +190,12 @@ void ComputeAmbientFromSphericalSamples( int iThread, const Vector &vStart, Vect
 		}
 		
 		lightBoxColor[j] *= 1/t;
+	}
+
+	// Flush CUDA rays before using results for emit_surface lights
+	if (g_bUseCUDA)
+	{
+		CUDA_FlushTestLines();
 	}
 
 	// Now add direct light from the emit_surface lights. These go in the ambient cube because
@@ -582,6 +583,12 @@ void ComputeAmbientForLeaf( int iThread, int leafID, CUtlVector<ambientsample_t>
 		ComputeAmbientFromSphericalSamples( iThread, samplePosition, cube );
 		// note this will remove the least valuable sample once the limit is reached
 		AddSampleToList( list, samplePosition, cube );
+	}
+
+	// Flush any remaining CUDA rays at leaf boundary
+	if (g_bUseCUDA)
+	{
+		CUDA_FlushTestLines();
 	}
 
 	// remove any samples that can be reconstructed with the remaining data

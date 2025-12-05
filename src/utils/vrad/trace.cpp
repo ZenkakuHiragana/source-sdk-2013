@@ -661,3 +661,68 @@ void AddBrushesForRayTrace( void )
 		}
 	}
 }
+
+//-----------------------------------------------------------------------------
+// Add faces with lightmaps to ray tracing environment for CUDA ambient sampling.
+// Uses TRACE_ID_FACE | faceIndex so CUDA can look up lightmap data after tracing.
+//-----------------------------------------------------------------------------
+void AddFacesWithLightmapsForRayTrace( void )
+{
+	if ( !nummodels )
+		return;
+
+	Msg("Adding faces with lightmaps for CUDA ray tracing...\n");
+	int facesAdded = 0;
+
+	// Add all world model faces that have lightmaps
+	for ( int i = 0; i < dmodels[0].numfaces; i++ )
+	{
+		int ndxFace = dmodels[0].firstface + i;
+		dface_t *face = &g_pFaces[ndxFace];
+
+		texinfo_t *tx = &texinfo[face->texinfo];
+		
+		// Skip sky faces (already handled separately)
+		if ( tx->flags & SURF_SKY )
+			continue;
+		
+		// Skip faces without lightmaps
+		if ( tx->flags & SURF_NOLIGHT )
+			continue;
+		
+		// Skip displacement faces (handled separately by displacement system)
+		if ( face->dispinfo != -1 )
+			continue;
+		
+		// Get face vertices
+		Vector points[MAX_POINTS_ON_WINDING];
+		int numPoints = min(face->numedges, MAX_POINTS_ON_WINDING);
+		
+		for ( int j = 0; j < numPoints; j++ )
+		{
+			int surfEdge = dsurfedges[face->firstedge + j];
+			unsigned short v;
+			
+			if (surfEdge < 0)
+				v = dedges[-surfEdge].v[1];
+			else
+				v = dedges[surfEdge].v[0];
+			
+			points[j] = dvertexes[v].point;
+		}
+		
+		// Triangulate and add to ray tracing environment with face index
+		int traceId = TRACE_ID_FACE | (ndxFace & TRACE_ID_FACE_MASK);
+		Vector fullCoverage;
+		fullCoverage.x = 1.0f;
+		
+		for ( int j = 2; j < numPoints; j++ )
+		{
+			g_RtEnv.AddTriangle( traceId, points[0], points[j - 1], points[j], fullCoverage );
+		}
+		
+		facesAdded++;
+	}
+	
+	Msg("Added %d faces with lightmaps for CUDA ray tracing\n", facesAdded);
+}

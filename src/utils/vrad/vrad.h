@@ -300,6 +300,8 @@ extern bool IsModelTextureShadowsForced( const char *pModelName );
 #define TRACE_ID_SKY           0x01000000  // sky face ray blocker
 #define TRACE_ID_OPAQUE        0x02000000  // everyday light blocking face
 #define TRACE_ID_STATICPROP    0x04000000  // static prop - lower bits are prop ID
+#define TRACE_ID_FACE          0x08000000  // face with lightmap - lower bits are face index
+#define TRACE_ID_FACE_MASK     0x00FFFFFF  // mask to extract face/prop index
 extern RayTracingEnvironment g_RtEnv;
 
 #include "mpivrad.h"
@@ -393,6 +395,7 @@ void TestLine_DoesHitSky( FourVectors const& start, FourVectors const& stop,
 // converts any marked brush entities to triangles for shadow casting
 void ExtractBrushEntityShadowCasters ( void );
 void AddBrushesForRayTrace ( void );
+void AddFacesWithLightmapsForRayTrace ( void );  // For CUDA ambient sampling
 
 void BaseLightForFace( dface_t *f, Vector& light, float *parea, Vector& reflectivity );
 void CreateDirectLights (void);
