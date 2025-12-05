@@ -16,6 +16,7 @@
 #include "messbuf.h"
 #include "vmpi.h"
 #include "vmpi_distribute_work.h"
+#include "vrad_cuda.h"
 
 static TableVector g_BoxDirections[6] = 
 {
@@ -142,16 +143,38 @@ void ComputeAmbientFromSphericalSamples( int iThread, const Vector &vStart, Vect
 	Vector radcolor[NUMVERTEXNORMALS];
 	float tanTheta = tan(VERTEXNORMAL_CONE_INNER_ANGLE);
 
-	for ( int i = 0; i < NUMVERTEXNORMALS; i++ )
+	// CUDA batch processing path
+	if (g_bUseCUDA)
 	{
-		Vector vEnd = vStart + g_anorms[i] * (COORD_EXTENT * 1.74);
+		// For CUDA, we still use the CPU path for CalcRayAmbientLighting
+		// because it involves complex surface lookups
+		// The actual ray intersection is already handled by CUDA in the lower level
+		for ( int i = 0; i < NUMVERTEXNORMALS; i++ )
+		{
+			Vector vEnd = vStart + g_anorms[i] * (COORD_EXTENT * 1.74);
 
-		// Now that we've got a ray, see what surface we've hit
-		Vector lightStyleColors[MAX_LIGHTSTYLES];
-		lightStyleColors[0].Init();	// We only care about light style 0 here.
-		CalcRayAmbientLighting( iThread, vStart, vEnd, tanTheta, lightStyleColors );
-	
-		radcolor[i] = lightStyleColors[0];
+			// Now that we've got a ray, see what surface we've hit
+			Vector lightStyleColors[MAX_LIGHTSTYLES];
+			lightStyleColors[0].Init();	// We only care about light style 0 here.
+			CalcRayAmbientLighting( iThread, vStart, vEnd, tanTheta, lightStyleColors );
+		
+			radcolor[i] = lightStyleColors[0];
+		}
+	}
+	else
+	{
+		// Original CPU path
+		for ( int i = 0; i < NUMVERTEXNORMALS; i++ )
+		{
+			Vector vEnd = vStart + g_anorms[i] * (COORD_EXTENT * 1.74);
+
+			// Now that we've got a ray, see what surface we've hit
+			Vector lightStyleColors[MAX_LIGHTSTYLES];
+			lightStyleColors[0].Init();	// We only care about light style 0 here.
+			CalcRayAmbientLighting( iThread, vStart, vEnd, tanTheta, lightStyleColors );
+		
+			radcolor[i] = lightStyleColors[0];
+		}
 	}
 
 	// accumulate samples into radiant box

@@ -19,6 +19,7 @@
 #include "tools_minidump.h"
 #include "loadcmdline.h"
 #include "byteswap.h"
+#include "vrad_cuda.h"
 
 #define ALLOWDEBUGOPTIONS (0 || _DEBUG)
 
@@ -2289,6 +2290,21 @@ void VRAD_LoadBSP( char const *pFilename )
 	float end = Plat_FloatTime();
 	printf ( "Done (%.2f seconds)\n", end-start );
 
+	// Initialize CUDA ray tracing if available
+	if (g_bUseCUDA)
+	{
+		printf("Initializing CUDA ray tracing...\n");
+		if (CUDA_InitFromRayTracingEnvironment(g_RtEnv))
+		{
+			printf("CUDA ray tracing enabled\n");
+		}
+		else
+		{
+			printf("CUDA ray tracing not available, using CPU\n");
+			g_bUseCUDA = false;
+		}
+	}
+
 #if 0  // To test only k-d build
 	exit(0);
 #endif
@@ -2628,6 +2644,10 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 		else if ( !Q_stricmp( argv[i], "-ldr" ) )
 		{
 			SetHDRMode( false );
+		}
+		else if ( !Q_stricmp( argv[i], "-cuda" ) )
+		{
+			g_bUseCUDA = true;
 		}
 		else if (!Q_stricmp(argv[i],"-maxchop"))
 		{

@@ -22,6 +22,7 @@
 #include "mathlib/quantize.h"
 #include "bitmap/imageformat.h"
 #include "coordsize.h"
+#include "vrad_cuda.h"
 
 enum
 {
@@ -3143,6 +3144,12 @@ void BuildFacelights (int iThread, int facenum)
 
 		// Iterate over all the lights and add their contribution to this group of spots
 		GatherSampleLightAt4Points( sampleInfo, nSample, numSamples );
+	}
+	
+	// Flush any queued CUDA rays to ensure results are available
+	if (g_bUseCUDA)
+	{
+		CUDA_FlushTestLines();
 	}
 	
 	// Tell the incremental light manager that we're done with this face.

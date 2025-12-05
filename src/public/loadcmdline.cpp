@@ -76,9 +76,10 @@ void LoadCmdLineFromFile( int &argc, char **&argv, const char *keyname, const ch
 {
 	sFoundConfigArgs = false;
 
-	assert( g_pFileSystem );
-	if( !g_pFileSystem )
+	if( !g_pFileSystem ) {
+		Msg( "LoadCmdLineFromFile: g_pFileSystem is NULL\n" );
 		return;
+	}
 
 	// Load the cfg file, and find the keyname
 	KeyValues *kv = new KeyValues( "CommandLine" );

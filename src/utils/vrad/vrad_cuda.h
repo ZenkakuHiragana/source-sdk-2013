@@ -1,0 +1,246 @@
+//========= Copyright Valve Corporation, All rights reserved. ============//
+//
+// Purpose: CUDA-accelerated ray tracing for VRAD
+//
+//=============================================================================//
+
+#ifndef VRAD_CUDA_H
+#define VRAD_CUDA_H
+
+#ifdef _WIN32
+#pragma once
+#endif
+
+#include <stdint.h>
+
+// Forward declarations for CUDA types when not in CUDA compilation
+#ifndef __CUDACC__
+struct float3 { float x, y, z; };
+struct float4 { float x, y, z, w; };
+#endif
+
+//-----------------------------------------------------------------------------
+// GPU-side data structures (must match CPU structures for data transfer)
+//-----------------------------------------------------------------------------
+
+// Matches TriIntersectData_t layout from raytrace.h
+struct CUDATriangle
+{
+    // Plane equation (16 bytes)
+    float nx, ny, nz;
+    float d;
+    
+    // Triangle ID (4 bytes)
+    int32_t triangleID;
+    
+    // Projected edge equations for barycentric coords (24 bytes)
+    float projectedEdgeEquations[6];
+    
+    // Coordinate selection for 2D projection (2 bytes)
+    uint8_t coordSelect0;
+    uint8_t coordSelect1;
+    
+    // Flags (2 bytes)
+    uint8_t flags;
+    uint8_t padding;
+};
+
+// Matches CacheOptimizedKDNode layout from raytrace.h
+struct CUDAKDNode
+{
+    int32_t children;           // Child index or leaf data
+    float splittingPlaneValue;  // Split plane position
+};
+
+// Ray for batch processing
+struct CUDARay
+{
+    float3 origin;
+    float3 direction;
+    float tMin;
+    float tMax;
+    int32_t skipId;             // Triangle ID to skip (-1 for none)
+    int32_t padding;
+};
+
+// Result of ray trace
+struct CUDARayResult
+{
+    int32_t hitId;              // -1 = no hit, otherwise triangle index
+    float hitDistance;
+    float3 surfaceNormal;
+    float padding;
+};
+
+// Bounding box for scene
+struct CUDABounds
+{
+    float3 minBound;
+    float3 maxBound;
+};
+
+//-----------------------------------------------------------------------------
+// CUDA ray tracing API
+//-----------------------------------------------------------------------------
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Check if CUDA is available
+bool CUDA_IsAvailable();
+
+// Initialize CUDA ray tracing with scene data
+// Returns true on success
+bool CUDA_Init(
+    const CUDATriangle* triangles,
+    int numTriangles,
+    const CUDAKDNode* kdNodes,
+    int numNodes,
+    const int32_t* triangleIndexList,
+    int numTriangleIndices,
+    const CUDABounds* bounds
+);
+
+// Shutdown CUDA and free GPU memory
+void CUDA_Shutdown();
+
+// Trace a batch of rays
+// rays: input array of rays
+// results: output array of results (must be pre-allocated)
+// numRays: number of rays to trace
+void CUDA_TraceRays(
+    const CUDARay* rays,
+    CUDARayResult* results,
+    int numRays
+);
+
+// Asynchronous ray tracing (returns immediately)
+// Call CUDA_SyncRays() to wait for completion
+void CUDA_TraceRaysAsync(
+    const CUDARay* rays,
+    CUDARayResult* results,
+    int numRays
+);
+
+// Wait for async ray tracing to complete
+void CUDA_SyncRays();
+
+// Get performance statistics
+struct CUDAStats
+{
+    uint64_t totalRaysTraced;
+    uint64_t totalKernelTimeMs;
+    uint64_t totalTransferTimeMs;
+};
+
+void CUDA_GetStats(CUDAStats* stats);
+void CUDA_ResetStats();
+
+#ifdef __cplusplus
+}
+#endif
+
+//-----------------------------------------------------------------------------
+// Global flag for CUDA usage (defined in vrad_cuda_bridge.cpp)
+//-----------------------------------------------------------------------------
+extern bool g_bUseCUDA;
+
+//-----------------------------------------------------------------------------
+// Bridge functions (C++ only)
+//-----------------------------------------------------------------------------
+#ifdef __cplusplus
+
+// Forward declaration
+class RayTracingEnvironment;
+
+// Initialize CUDA from VRAD's RayTracingEnvironment
+bool CUDA_InitFromRayTracingEnvironment(const RayTracingEnvironment& env);
+
+// Shutdown the CUDA bridge
+void CUDA_ShutdownBridge();
+
+//-----------------------------------------------------------------------------
+// Ray batching functions for TestLine optimization
+// These queue rays for batch processing instead of immediate execution
+// NOTE: Only available in C++ mode, not in CUDA kernel code
+//-----------------------------------------------------------------------------
+
+#ifndef __CUDACC__
+// Forward declarations for SIMD types (only valid outside CUDA compilation)
+class FourVectors;
+
+// Queue 4 rays for batch processing (does NOT execute immediately)
+// Call CUDA_FlushTestLines() to execute the queued rays
+void CUDA_QueueTestLine(
+    const FourVectors& start,
+    const FourVectors& stop,
+    fltx4* pFractionVisible,
+    int staticPropIndexToIgnore);
+
+// Execute all queued rays and write results to output pointers
+void CUDA_FlushTestLines();
+
+// Get the current number of queued rays (thread-local)
+int CUDA_GetQueuedRayCount();
+
+#endif // __CUDACC__
+
+#endif // __cplusplus
+
+//-----------------------------------------------------------------------------
+// Helper class for batch ray accumulation (C++ only)
+//-----------------------------------------------------------------------------
+
+#ifdef __cplusplus
+
+class CRayBatch
+{
+public:
+    CRayBatch(int maxRays = 65536);
+    ~CRayBatch();
+    
+    // Add a ray to the batch
+    // Returns the index where results will be stored
+    int AddRay(const float3& origin, const float3& direction, 
+               float tMin, float tMax, int skipId = -1);
+    
+    // Execute all queued rays on GPU
+    void Execute();
+    
+    // Get result for a specific ray index
+    const CUDARayResult& GetResult(int index) const;
+    
+    // Clear the batch for reuse
+    void Clear();
+    
+    // Get current ray count
+    int GetRayCount() const { return m_numRays; }
+    
+    // Check if batch is full
+    bool IsFull() const { return m_numRays >= m_maxRays; }
+
+private:
+    CUDARay* m_rays;
+    CUDARayResult* m_results;
+    int m_maxRays;
+    int m_numRays;
+};
+
+#endif // __cplusplus
+
+//-----------------------------------------------------------------------------
+// Thread-local ray batch for VRAD integration
+//-----------------------------------------------------------------------------
+
+#ifdef __cplusplus
+
+// Get thread-local ray batch
+CRayBatch* CUDA_GetThreadRayBatch(int threadId);
+
+// Flush all thread batches (call at sync points)
+void CUDA_FlushAllBatches();
+
+#endif // __cplusplus
+
+#endif // VRAD_CUDA_H

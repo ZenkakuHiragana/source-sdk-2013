@@ -13,6 +13,7 @@
 #include "trace.h"
 #include "Cmodel.h"
 #include "mathlib/vmatrix.h"
+#include "vrad_cuda.h"
 
 
 //=============================================================================
@@ -151,6 +152,15 @@ public:
 void TestLine( const FourVectors& start, const FourVectors& stop,
                fltx4 *pFractionVisible, int static_prop_index_to_ignore )
 {
+	// CUDA accelerated path - uses batching for efficiency
+	if (g_bUseCUDA)
+	{
+		// Queue rays for batch processing (auto-flushes when batch is full)
+		CUDA_QueueTestLine(start, stop, pFractionVisible, static_prop_index_to_ignore);
+		return;
+	}
+	
+	// Original CPU path
 	FourRays myrays;
 	myrays.origin = start;
 	myrays.direction = stop;
