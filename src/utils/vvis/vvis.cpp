@@ -23,6 +23,10 @@
 #include "loadcmdline.h"
 #include "byteswap.h"
 
+#ifdef VVIS_CUDA
+#include "vvis_cuda.h"
+#endif
+
 
 int			g_numportals;
 int			portalclusters;
@@ -301,6 +305,17 @@ void CalcPortalVis (void)
 		return;
 	}
 
+#ifdef VVIS_CUDA
+	if (g_bUseCUDA && CUDA_VVIS_IsAvailable())
+	{
+		Msg("Using CUDA for PortalFlow...\n");
+		if (CUDA_VVIS_ProcessAllPortals())
+		{
+			return;  // GPU path succeeded
+		}
+		Warning("CUDA processing failed, falling back to CPU\n");
+	}
+#endif
 
 #ifdef MPI
     if (g_bUseMPI) 
@@ -313,6 +328,7 @@ void CalcPortalVis (void)
 		RunThreadsOnIndividual (g_numportals*2, true, PortalFlow);
 	}
 }
+
 
 
 void CalcVisTrace (void)
@@ -955,6 +971,13 @@ int ParseCommandLine( int argc, char **argv )
 		}
 		else if (!Q_stricmp (argv[i],"-tmpin"))
 			strcpy (inbase, "/tmp");
+#ifdef VVIS_CUDA
+		else if ( !Q_stricmp( argv[i], "-cuda" ) )
+		{
+			Msg( "CUDA acceleration enabled\n" );
+			g_bUseCUDA = true;
+		}
+#endif
 		else if( !Q_stricmp( argv[i], "-low" ) )
 		{
 			g_bLowPriority = true;
@@ -1175,6 +1198,18 @@ int RunVVis( int argc, char **argv )
 	Msg ("reading %s\n", portalfile);
 	LoadPortals (portalfile);
 
+#ifdef VVIS_CUDA
+	// Initialize CUDA if requested
+	if (g_bUseCUDA)
+	{
+		if (!CUDA_VVIS_Init())
+		{
+			Warning("CUDA initialization failed, will use CPU path\n");
+			g_bUseCUDA = false;
+		}
+	}
+#endif
+
 	// don't write out results when simply doing a trace
 	if ( g_TraceClusterStart < 0 )
 	{
@@ -1215,6 +1250,14 @@ int RunVVis( int argc, char **argv )
 	char str[512];
 	GetHourMinuteSecondsString( (int)( end - start ), str, sizeof( str ) );
 	Msg( "%s elapsed\n", str );
+
+#ifdef VVIS_CUDA
+	// Shutdown CUDA
+	if (g_bUseCUDA)
+	{
+		CUDA_VVIS_Shutdown();
+	}
+#endif
 
 	ReleasePakFileLumps();
 	DeleteCmdLine( argc, argv );
