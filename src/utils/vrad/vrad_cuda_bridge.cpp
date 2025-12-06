@@ -22,6 +22,11 @@ extern "C" {
     bool CUDA_GPU_UploadTriangles(const void* triangles, int numTriangles);
     bool CUDA_GPU_UploadLights(const void* lights, int numLights);
     void CUDA_GPU_ComputeLighting(const void* samples, void* results, int numSamples);
+    
+    // Ambient ray tracing functions
+    bool CUDA_GPU_UploadLightmapData(const void* lightdata, int lightdataSize,
+                                      const void* faceInfo, int numFaces);
+    void CUDA_GPU_TraceAmbientRays(const void* rays, void* results, int numRays);
 }
 
 //-----------------------------------------------------------------------------
@@ -481,11 +486,21 @@ bool CUDA_BuildGeometryFromRtEnv()
     // Upload to GPU
     if (g_bGPUAvailable)
     {
+        Msg("CUDA: CPU CacheOptimizedTriangle size = %zu bytes\n", sizeof(CacheOptimizedTriangle));
         Msg("CUDA: Attempting to upload KD-tree to GPU (g_bGPUAvailable=%d)...\n", g_bGPUAvailable ? 1 : 0);
+        
+        // CUtlBlockVector doesn't have contiguous memory, so we need to copy triangles to a buffer
+        std::vector<CacheOptimizedTriangle> triangleBuffer(numTris);
+        for (int i = 0; i < numTris; i++)
+        {
+            triangleBuffer[i] = g_RtEnv.OptimizedTriangleList[i];
+        }
+        Msg("CUDA: Copied %d triangles to contiguous buffer\n", numTris);
+        
         // Upload KD-tree, triangles, and index list to GPU
         bool uploadResult = CUDA_GPU_UploadKDTree(
             g_RtEnv.OptimizedKDTree.Base(), numKDNodes,
-            g_RtEnv.OptimizedTriangleList.Base(), numTris,
+            triangleBuffer.data(), numTris,
             g_RtEnv.TriangleIndexList.Base(), numTriIndices,
             minBound, maxBound);
         
@@ -676,3 +691,174 @@ bool CUDA_BuildAllFacelights()
     return true;
 }
 
+//=============================================================================
+// GPU Leaf Ambient Lighting
+//=============================================================================
+
+// GPU-compatible structures (must match vrad_cuda.cu)
+struct GPUFaceInfoAmbient {
+    int lightofs;
+    int smax, tmax;
+    int triangleID;
+};
+
+struct AmbientRayGPU {
+    float origin[3];
+    float direction[3];
+    int sampleIdx;
+    int rayIdx;
+};
+
+struct AmbientRayResultGPU {
+    float color[3];
+    float hitDist;
+};
+
+bool CUDA_UploadLightmapForAmbient()
+{
+    if (!g_bCUDAInitialized || !g_bGPUAvailable)
+        return false;
+    
+    // Prepare face info for GPU
+    std::vector<GPUFaceInfoAmbient> faceInfos(numfaces);
+    
+    for (int i = 0; i < numfaces; i++)
+    {
+        const dface_t& face = g_pFaces[i];
+        GPUFaceInfoAmbient& info = faceInfos[i];
+        
+        info.lightofs = face.lightofs / sizeof(ColorRGBExp32);  // Convert byte offset to element offset
+        info.smax = face.m_LightmapTextureSizeInLuxels[0] + 1;
+        info.tmax = face.m_LightmapTextureSizeInLuxels[1] + 1;
+        info.triangleID = i;  // Direct mapping for now
+    }
+    
+    // Upload lightmap data and face info
+    int lightdataSize = pdlightdata->Count();
+    if (lightdataSize == 0)
+    {
+        Msg("CUDA: No lightmap data available\n");
+        return false;
+    }
+    
+    if (!CUDA_GPU_UploadLightmapData(pdlightdata->Base(), lightdataSize,
+                                      faceInfos.data(), numfaces))
+    {
+        Msg("CUDA: Failed to upload lightmap data\n");
+        return false;
+    }
+    
+    return true;
+}
+
+// External declarations for anorms
+extern Vector g_anorms[162];  // NUMVERTEXNORMALS
+
+bool CUDA_ComputeLeafAmbient(
+    int numSamples,
+    const Vector* samplePositions,  // Array of sample positions
+    const int* sampleLeafIDs,       // Which leaf each sample belongs to
+    Vector* outLightBoxColors)      // Output: 6 colors per sample (ambient cube)
+{
+    if (!g_bCUDAInitialized || !g_bGPUAvailable)
+        return false;
+    
+    Msg("CUDA: Computing ambient lighting for %d samples...\n", numSamples);
+    double startTime = Plat_FloatTime();
+    
+    // Generate all rays (numSamples * 162 rays per sample)
+    const int NUMVERTEXNORMALS = 162;
+    int totalRays = numSamples * NUMVERTEXNORMALS;
+    
+    std::vector<AmbientRayGPU> rays(totalRays);
+    
+    for (int s = 0; s < numSamples; s++)
+    {
+        const Vector& pos = samplePositions[s];
+        
+        for (int r = 0; r < NUMVERTEXNORMALS; r++)
+        {
+            AmbientRayGPU& ray = rays[s * NUMVERTEXNORMALS + r];
+            
+            ray.origin[0] = pos.x;
+            ray.origin[1] = pos.y;
+            ray.origin[2] = pos.z;
+            
+            // Direction = g_anorms[r] (normalized direction on sphere)
+            ray.direction[0] = g_anorms[r].x;
+            ray.direction[1] = g_anorms[r].y;
+            ray.direction[2] = g_anorms[r].z;
+            
+            ray.sampleIdx = s;
+            ray.rayIdx = r;
+        }
+    }
+    
+    Msg("CUDA: Tracing %d ambient rays on GPU...\n", totalRays);
+    
+    // Trace all rays on GPU
+    std::vector<AmbientRayResultGPU> results(totalRays);
+    CUDA_GPU_TraceAmbientRays(rays.data(), results.data(), totalRays);
+    
+    // Accumulate results into ambient cubes
+    // Box directions for 6 faces of ambient cube
+    static const Vector g_BoxDirections[6] = {
+        Vector(1, 0, 0), Vector(-1, 0, 0),
+        Vector(0, 1, 0), Vector(0, -1, 0),
+        Vector(0, 0, 1), Vector(0, 0, -1)
+    };
+    
+    // Initialize output to zero
+    for (int s = 0; s < numSamples; s++)
+    {
+        for (int box = 0; box < 6; box++)
+        {
+            outLightBoxColors[s * 6 + box].Init(0, 0, 0);
+        }
+    }
+    
+    // Accumulate ray colors into ambient cube
+    std::vector<float> boxWeights(numSamples * 6, 0.0f);
+    
+    for (int rayIdx = 0; rayIdx < totalRays; rayIdx++)
+    {
+        const AmbientRayGPU& ray = rays[rayIdx];
+        const AmbientRayResultGPU& result = results[rayIdx];
+        
+        if (result.hitDist < 0)
+            continue;  // No hit
+        
+        int s = ray.sampleIdx;
+        Vector rayDir(ray.direction[0], ray.direction[1], ray.direction[2]);
+        Vector color(result.color[0], result.color[1], result.color[2]);
+        
+        // Add to each box face based on direction dot product
+        for (int box = 0; box < 6; box++)
+        {
+            float dot = DotProduct(rayDir, g_BoxDirections[box]);
+            if (dot > 0)
+            {
+                VectorMA(outLightBoxColors[s * 6 + box], dot, color, outLightBoxColors[s * 6 + box]);
+                boxWeights[s * 6 + box] += dot;
+            }
+        }
+    }
+    
+    // Normalize by accumulated weights
+    for (int s = 0; s < numSamples; s++)
+    {
+        for (int box = 0; box < 6; box++)
+        {
+            float weight = boxWeights[s * 6 + box];
+            if (weight > 0)
+            {
+                outLightBoxColors[s * 6 + box] /= weight;
+            }
+        }
+    }
+    
+    double endTime = Plat_FloatTime();
+    Msg("CUDA: Leaf ambient completed in %.2f seconds\n", endTime - startTime);
+    
+    return true;
+}

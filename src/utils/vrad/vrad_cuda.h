@@ -156,6 +156,20 @@ bool CUDA_BuildGeometryFromRtEnv();
 // Returns true if GPU path was used, false if CPU fallback needed
 bool CUDA_BuildAllFacelights();
 
+// Upload lightmap data for ambient sampling
+bool CUDA_UploadLightmapForAmbient();
+
+// GPU-accelerated leaf ambient lighting
+// numSamples: number of sample positions
+// samplePositions: array of Vector positions
+// sampleLeafIDs: which leaf each sample belongs to
+// outLightBoxColors: output array of 6 Vectors per sample (ambient cube)
+bool CUDA_ComputeLeafAmbient(
+    int numSamples,
+    const Vector* samplePositions,
+    const int* sampleLeafIDs,
+    Vector* outLightBoxColors);
+
 #ifdef __cplusplus
 }
 #endif

@@ -16,6 +16,7 @@
 #include "messbuf.h"
 #include "vmpi.h"
 #include "vmpi_distribute_work.h"
+#include "vrad_cuda.h"
 
 static TableVector g_BoxDirections[6] = 
 {
@@ -653,7 +654,98 @@ void ComputePerLeafAmbientLighting()
 	else
 #endif
 	{
-		RunThreadsOn(numleafs, true, ThreadComputeLeafAmbient);
+		// Try CUDA path first
+		bool usedCUDA = false;
+		if (g_bUseCUDA && CUDA_IsAvailable())
+		{
+			Msg("CUDA: Attempting GPU leaf ambient computation...\n");
+			
+			// Upload lightmap data
+			if (CUDA_UploadLightmapForAmbient())
+			{
+				// Collect all sample positions from all leaves
+				CUtlVector<Vector> allSamplePositions;
+				CUtlVector<int> sampleLeafIDs;
+				CUtlVector<int> sampleStartIndices;  // Start index in allSamplePositions for each leaf
+				
+				CLeafSampler sampler(0);  // Thread 0 for sample generation
+				
+				for (int leafID = 0; leafID < numleafs; leafID++)
+				{
+					sampleStartIndices.AddToTail((int)allSamplePositions.Count());
+					
+					if (dleafs[leafID].contents & CONTENTS_SOLID)
+						continue;
+					
+					CUtlVector<dplane_t> leafPlanes;
+					GetLeafBoundaryPlanes(leafPlanes, leafID);
+					
+					int xSize = (dleafs[leafID].maxs[0] - dleafs[leafID].mins[0]) / 32;
+					int ySize = (dleafs[leafID].maxs[1] - dleafs[leafID].mins[1]) / 32;
+					int zSize = (dleafs[leafID].maxs[2] - dleafs[leafID].mins[2]) / 64;
+					xSize = max(xSize, 1);
+					ySize = max(ySize, 1);
+					zSize = max(zSize, 1);
+					int volumeCount = xSize * ySize * zSize;
+					if (g_bFastAmbient) volumeCount = 1;
+					int sampleCount = clamp(volumeCount, 1, 128);
+					
+					for (int i = 0; i < sampleCount; i++)
+					{
+						Vector samplePos;
+						sampler.GenerateLeafSamplePosition(leafID, leafPlanes, samplePos);
+						allSamplePositions.AddToTail(samplePos);
+						sampleLeafIDs.AddToTail(leafID);
+					}
+				}
+				sampleStartIndices.AddToTail((int)allSamplePositions.Count());  // End marker
+				
+				if (!allSamplePositions.IsEmpty())
+				{
+					// Compute ambient on GPU
+					CUtlVector<Vector> lightBoxColors;
+					lightBoxColors.SetCount(allSamplePositions.Count() * 6);
+					
+					if (CUDA_ComputeLeafAmbient(
+						(int)allSamplePositions.Count(),
+						allSamplePositions.Base(),
+						sampleLeafIDs.Base(),
+						lightBoxColors.Base()))
+					{
+						// Convert GPU results to g_LeafAmbientSamples format
+						for (int leafID = 0; leafID < numleafs; leafID++)
+						{
+							g_LeafAmbientSamples[leafID].RemoveAll();
+							
+							int startIdx = sampleStartIndices[leafID];
+							int endIdx = sampleStartIndices[leafID + 1];
+							
+							for (int sIdx = startIdx; sIdx < endIdx; sIdx++)
+							{
+								ambientsample_t sample;
+								sample.pos = allSamplePositions[sIdx];
+								
+								for (int box = 0; box < 6; box++)
+								{
+									sample.cube[box] = lightBoxColors[sIdx * 6 + box];
+								}
+								
+								g_LeafAmbientSamples[leafID].AddToTail(sample);
+							}
+						}
+						
+						usedCUDA = true;
+						Msg("CUDA: GPU leaf ambient computation complete\n");
+					}
+				}
+			}
+		}
+		
+		if (!usedCUDA)
+		{
+			// CPU fallback
+			RunThreadsOn(numleafs, true, ThreadComputeLeafAmbient);
+		}
 	}
 
 	// now write out the data

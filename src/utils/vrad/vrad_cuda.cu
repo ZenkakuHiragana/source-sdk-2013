@@ -3,6 +3,7 @@
 // GPU kernels for ray tracing and lighting computation
 //=============================================================================
 
+#include <stdio.h>
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
 
@@ -27,15 +28,17 @@ __device__ inline int RightChild(const KDNodeGPU& node) { return (node.Children 
 __device__ inline int TriangleIndexStart(const KDNodeGPU& node) { return node.Children >> 2; }
 __device__ inline int NumberOfTrianglesInLeaf(const KDNodeGPU& node) { return *((int*)&node.SplittingPlaneValue); }
 
-// Triangle in intersection format (matches TriIntersectData_t, 64 bytes)
+// Triangle in intersection format (matches CacheOptimizedTriangle, 48 bytes)
+// CPU struct: Nx,Ny,Nz,D (16) + TriangleID (4) + EdgeEq[6] (24) + CoordSelect (2) + Flags (2) = 48 bytes
 struct TriIntersectGPU {
-    float Nx, Ny, Nz;       // Plane normal
-    float D;                // Plane distance
-    int TriangleID;         // Triangle ID
-    float EdgeEq[6];        // Projected edge equations (A,B,C for 2 edges)
-    unsigned char CoordSelect0, CoordSelect1;  // Which axes to use for 2D projection
-    unsigned char Flags;
-    unsigned char unused;
+    float Nx, Ny, Nz;       // 12 bytes - Plane normal
+    float D;                // 4 bytes  - Plane distance (16 total)
+    int TriangleID;         // 4 bytes  - Triangle ID (20 total)
+    float EdgeEq[6];        // 24 bytes - Projected edge equations (44 total)
+    unsigned char CoordSelect0, CoordSelect1;  // 2 bytes (46 total)
+    unsigned char Flags;    // 1 byte (47 total)
+    unsigned char unused;   // 1 byte (48 total)
+    // No padding - exactly 48 bytes to match CPU
 };
 
 // Light structure for GPU
@@ -139,12 +142,16 @@ __device__ bool TraceRay_KDTree(
     
     while (true)
     {
-        const KDNodeGPU& curNode = kdTree[curNodeIdx];
-        
         // Traverse until leaf
-        while (NodeType(curNode) != KDNODE_STATE_LEAF)
+        while (true)
         {
-            int splitPlane = NodeType(curNode);
+            const KDNodeGPU& curNode = kdTree[curNodeIdx];
+            int nodeType = NodeType(curNode);
+            
+            if (nodeType == KDNODE_STATE_LEAF)
+                break;  // Reached a leaf
+            
+            int splitPlane = nodeType;
             float splitValue = curNode.SplittingPlaneValue;
             
             float originCoord = (splitPlane == 0) ? origin.x : ((splitPlane == 1) ? origin.y : origin.z);
@@ -177,11 +184,6 @@ __device__ bool TraceRay_KDTree(
                 curNodeIdx = leftChildIdx + frontIdx[splitPlane];
                 curTMax = distToPlane;
             }
-            
-            // Re-fetch current node
-            const KDNodeGPU& newNode = kdTree[curNodeIdx];
-            if (NodeType(newNode) == KDNODE_STATE_LEAF)
-                break;
         }
         
         // Process leaf node - test triangles
@@ -356,18 +358,43 @@ bool CUDA_GPU_UploadKDTree(
     
     // Upload KD-tree nodes
     size_t kdSize = numNodes * sizeof(KDNodeGPU);
-    if (cudaMalloc(&g_d_kdTree, kdSize) != cudaSuccess) return false;
-    if (cudaMemcpy(g_d_kdTree, kdTree, kdSize, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    if (cudaMalloc(&g_d_kdTree, kdSize) != cudaSuccess) {
+        printf("CUDA: Failed to allocate memory for KD-tree nodes\n");
+        return false;
+    }
+    if (cudaMemcpy(g_d_kdTree, kdTree, kdSize, cudaMemcpyHostToDevice) != cudaSuccess) {
+        printf("CUDA: Failed to copy KD-tree nodes to GPU\n");
+        return false;
+    }
     
     // Upload triangles
     size_t triSize = numTriangles * sizeof(TriIntersectGPU);
-    if (cudaMalloc(&g_d_triangles, triSize) != cudaSuccess) return false;
-    if (cudaMemcpy(g_d_triangles, triangles, triSize, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    printf("CUDA: GPU TriIntersectGPU size = %zu bytes, total = %zu bytes\n", sizeof(TriIntersectGPU), triSize);
+    
+    cudaError_t allocErr = cudaMalloc(&g_d_triangles, triSize);
+    if (allocErr != cudaSuccess) {
+        printf("CUDA: Failed to allocate memory for triangles: %s\n", cudaGetErrorString(allocErr));
+        return false;
+    }
+    printf("CUDA: Triangle memory allocated at %p\n", g_d_triangles);
+    
+    cudaError_t copyErr = cudaMemcpy(g_d_triangles, triangles, triSize, cudaMemcpyHostToDevice);
+    if (copyErr != cudaSuccess) {
+        printf("CUDA: Failed to copy triangles to GPU: %s (error code %d)\n", cudaGetErrorString(copyErr), (int)copyErr);
+        printf("CUDA: Source ptr = %p, size = %zu\n", triangles, triSize);
+        return false;
+    }
     
     // Upload triangle index list
     size_t idxSize = numIndices * sizeof(int);
-    if (cudaMalloc(&g_d_triangleIndexList, idxSize) != cudaSuccess) return false;
-    if (cudaMemcpy(g_d_triangleIndexList, triangleIndexList, idxSize, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    if (cudaMalloc(&g_d_triangleIndexList, idxSize) != cudaSuccess) {
+        printf("CUDA: Failed to allocate memory for triangle index list\n");
+        return false;
+    }
+    if (cudaMemcpy(g_d_triangleIndexList, triangleIndexList, idxSize, cudaMemcpyHostToDevice) != cudaSuccess) {
+        printf("CUDA: Failed to copy triangle index list to GPU\n");
+        return false;
+    }
     
     g_numKDNodes = numNodes;
     g_numTriangles = numTriangles;
@@ -391,8 +418,14 @@ bool CUDA_GPU_UploadLights(const void* lights, int numLights)
     if (g_d_lights) cudaFree(g_d_lights);
     
     size_t size = numLights * sizeof(CUDALightGPU);
-    if (cudaMalloc(&g_d_lights, size) != cudaSuccess) return false;
-    if (cudaMemcpy(g_d_lights, lights, size, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    if (cudaMalloc(&g_d_lights, size) != cudaSuccess) {
+        printf("CUDA: Failed to allocate memory for lights\n");
+        return false;
+    }
+    if (cudaMemcpy(g_d_lights, lights, size, cudaMemcpyHostToDevice) != cudaSuccess) {
+        printf("CUDA: Failed to copy lights to GPU\n");
+        return false;
+    }
     
     g_numLights = numLights;
     return true;
@@ -434,4 +467,305 @@ void CUDA_GPU_ComputeLighting(const void* samples, void* results, int numSamples
     cudaFree(d_results);
 }
 
+//=============================================================================
+// AMBIENT RAY TRACING WITH LIGHTMAP SAMPLING
+//=============================================================================
+
+// ColorRGBExp32 format (matches Source Engine)
+struct ColorRGBExp32GPU {
+    unsigned char r, g, b;
+    signed char exponent;
+};
+
+// Face info for lightmap lookup
+struct GPUFaceInfoAmbient {
+    int lightofs;       // offset into lightdata
+    int smax, tmax;     // lightmap dimensions
+    int triangleID;     // maps from KD-tree triangle to face
+};
+
+// Ambient ray input
+struct AmbientRayGPU {
+    float3 origin;
+    float3 direction;
+    int sampleIdx;      // which ambient sample this belongs to
+    int rayIdx;         // which ray direction (0-161)
+};
+
+// Ambient ray result  
+struct AmbientRayResultGPU {
+    float3 color;       // sampled lightmap color (linear)
+    float hitDist;      // hit distance (-1 if no hit)
+};
+
+// Device pointers for ambient data
+static ColorRGBExp32GPU* g_d_lightdata = nullptr;
+static GPUFaceInfoAmbient* g_d_faceInfo = nullptr;
+static int g_numFaces = 0;
+static int g_lightdataSize = 0;
+
+// Convert ColorRGBExp32 to linear float3
+__device__ inline float3 ColorRGBExp32ToLinear(const ColorRGBExp32GPU& color)
+{
+    float scale = powf(2.0f, (float)color.exponent);
+    return make_float3(
+        (float)color.r * scale / 255.0f,
+        (float)color.g * scale / 255.0f,
+        (float)color.b * scale / 255.0f
+    );
+}
+
+// Extended ray trace that returns face ID and hit distance
+__device__ int TraceRay_KDTree_FaceID(
+    const float3& origin, const float3& dir, float tMin, float tMax,
+    const KDNodeGPU* kdTree, int numNodes,
+    const TriIntersectGPU* triangles,
+    const int* triangleIndexList,
+    const float3& minBound, const float3& maxBound,
+    float* outHitDist)
+{
+    *outHitDist = -1.0f;
+    
+    float invDirX = (fabsf(dir.x) > 1e-10f) ? (1.0f / dir.x) : 1e10f;
+    float invDirY = (fabsf(dir.y) > 1e-10f) ? (1.0f / dir.y) : 1e10f;
+    float invDirZ = (fabsf(dir.z) > 1e-10f) ? (1.0f / dir.z) : 1e10f;
+    
+    float t1 = (minBound.x - origin.x) * invDirX;
+    float t2 = (maxBound.x - origin.x) * invDirX;
+    tMin = fmaxf(tMin, fminf(t1, t2));
+    tMax = fminf(tMax, fmaxf(t1, t2));
+    
+    t1 = (minBound.y - origin.y) * invDirY;
+    t2 = (maxBound.y - origin.y) * invDirY;
+    tMin = fmaxf(tMin, fminf(t1, t2));
+    tMax = fminf(tMax, fmaxf(t1, t2));
+    
+    t1 = (minBound.z - origin.z) * invDirZ;
+    t2 = (maxBound.z - origin.z) * invDirZ;
+    tMin = fmaxf(tMin, fminf(t1, t2));
+    tMax = fminf(tMax, fmaxf(t1, t2));
+    
+    if (tMin > tMax)
+        return -1;
+    
+    int frontIdx[3], backIdx[3];
+    frontIdx[0] = (dir.x >= 0) ? 0 : 1; backIdx[0] = 1 - frontIdx[0];
+    frontIdx[1] = (dir.y >= 0) ? 0 : 1; backIdx[1] = 1 - frontIdx[1];
+    frontIdx[2] = (dir.z >= 0) ? 0 : 1; backIdx[2] = 1 - frontIdx[2];
+    
+    struct StackEntry { int nodeIdx; float tMin, tMax; };
+    StackEntry stack[MAX_STACK_DEPTH];
+    int stackPtr = 0;
+    
+    int curNodeIdx = 0;
+    float curTMin = tMin;
+    float curTMax = tMax;
+    
+    int bestTriID = -1;
+    float bestT = tMax;
+    
+    while (true)
+    {
+        while (true)
+        {
+            const KDNodeGPU& curNode = kdTree[curNodeIdx];
+            int nodeType = NodeType(curNode);
+            
+            if (nodeType == KDNODE_STATE_LEAF)
+                break;
+            
+            int splitPlane = nodeType;
+            float splitValue = curNode.SplittingPlaneValue;
+            float originCoord = (splitPlane == 0) ? origin.x : ((splitPlane == 1) ? origin.y : origin.z);
+            float invDirCoord = (splitPlane == 0) ? invDirX : ((splitPlane == 1) ? invDirY : invDirZ);
+            float distToPlane = (splitValue - originCoord) * invDirCoord;
+            
+            int leftChildIdx = LeftChild(curNode);
+            
+            if (distToPlane <= curTMin)
+                curNodeIdx = leftChildIdx + backIdx[splitPlane];
+            else if (distToPlane >= curTMax)
+                curNodeIdx = leftChildIdx + frontIdx[splitPlane];
+            else
+            {
+                if (stackPtr < MAX_STACK_DEPTH)
+                {
+                    stack[stackPtr].nodeIdx = leftChildIdx + backIdx[splitPlane];
+                    stack[stackPtr].tMin = distToPlane;
+                    stack[stackPtr].tMax = curTMax;
+                    stackPtr++;
+                }
+                curNodeIdx = leftChildIdx + frontIdx[splitPlane];
+                curTMax = distToPlane;
+            }
+        }
+        
+        const KDNodeGPU& leafNode = kdTree[curNodeIdx];
+        int numTris = NumberOfTrianglesInLeaf(leafNode);
+        int triStart = TriangleIndexStart(leafNode);
+        
+        for (int i = 0; i < numTris; i++)
+        {
+            int triIdx = triangleIndexList[triStart + i];
+            const TriIntersectGPU& tri = triangles[triIdx];
+            
+            float DDotN = dir.x * tri.Nx + dir.y * tri.Ny + dir.z * tri.Nz;
+            if (fabsf(DDotN) < 1e-10f)
+                continue;
+            
+            float ODotN = origin.x * tri.Nx + origin.y * tri.Ny + origin.z * tri.Nz;
+            float t = (tri.D - ODotN) / DDotN;
+            
+            if (t < 0.01f || t >= bestT)
+                continue;
+            
+            int c0 = tri.CoordSelect0;
+            int c1 = tri.CoordSelect1;
+            float hitC0 = ((c0 == 0) ? origin.x : ((c0 == 1) ? origin.y : origin.z)) + 
+                          t * ((c0 == 0) ? dir.x : ((c0 == 1) ? dir.y : dir.z));
+            float hitC1 = ((c1 == 0) ? origin.x : ((c1 == 1) ? origin.y : origin.z)) + 
+                          t * ((c1 == 0) ? dir.x : ((c1 == 1) ? dir.y : dir.z));
+            
+            float B0 = tri.EdgeEq[0] * hitC0 + tri.EdgeEq[1] * hitC1 + tri.EdgeEq[2];
+            if (B0 < 0) continue;
+            
+            float B1 = tri.EdgeEq[3] * hitC0 + tri.EdgeEq[4] * hitC1 + tri.EdgeEq[5];
+            if (B1 < 0) continue;
+            
+            if (B0 + B1 > 1.0f) continue;
+            
+            bestT = t;
+            bestTriID = tri.TriangleID;
+        }
+        
+        if (stackPtr == 0)
+            break;
+        stackPtr--;
+        curNodeIdx = stack[stackPtr].nodeIdx;
+        curTMin = stack[stackPtr].tMin;
+        curTMax = stack[stackPtr].tMax;
+    }
+    
+    *outHitDist = bestT;
+    return bestTriID;
+}
+
+// Ambient ray tracing kernel with lightmap sampling
+__global__ void TraceAmbientRaysKernel(
+    AmbientRayGPU* rays,
+    AmbientRayResultGPU* results,
+    int numRays,
+    KDNodeGPU* kdTree, int numKDNodes,
+    TriIntersectGPU* triangles,
+    int* triangleIndexList,
+    float3 minBound, float3 maxBound,
+    ColorRGBExp32GPU* lightdata,
+    GPUFaceInfoAmbient* faceInfo, int numFaces)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= numRays)
+        return;
+    
+    AmbientRayGPU ray = rays[idx];
+    AmbientRayResultGPU result;
+    result.color = make_float3(0.0f, 0.0f, 0.0f);
+    result.hitDist = -1.0f;
+    
+    float hitDist;
+    int triID = TraceRay_KDTree_FaceID(
+        ray.origin, ray.direction, 0.0f, 1e10f,
+        kdTree, numKDNodes, triangles, triangleIndexList,
+        minBound, maxBound, &hitDist
+    );
+    
+    if (triID >= 0 && triID < numFaces)
+    {
+        result.hitDist = hitDist;
+        
+        // Sample lightmap from face
+        GPUFaceInfoAmbient face = faceInfo[triID];
+        if (face.lightofs >= 0 && face.smax > 0 && face.tmax > 0)
+        {
+            // Sample center of lightmap for simplicity
+            // TODO: Could compute actual UV from hit point
+            int luxelIdx = (face.tmax / 2) * face.smax + (face.smax / 2);
+            ColorRGBExp32GPU color = lightdata[face.lightofs + luxelIdx];
+            result.color = ColorRGBExp32ToLinear(color);
+        }
+    }
+    
+    results[idx] = result;
+}
+
+// Upload lightmap data to GPU
+bool CUDA_GPU_UploadLightmapData(const void* lightdata, int lightdataSize,
+                                  const void* faceInfo, int numFaces)
+{
+    if (g_d_lightdata) cudaFree(g_d_lightdata);
+    if (g_d_faceInfo) cudaFree(g_d_faceInfo);
+    
+    // Upload lightdata
+    if (cudaMalloc(&g_d_lightdata, lightdataSize) != cudaSuccess) {
+        printf("CUDA: Failed to allocate lightdata\n");
+        return false;
+    }
+    if (cudaMemcpy(g_d_lightdata, lightdata, lightdataSize, cudaMemcpyHostToDevice) != cudaSuccess) {
+        printf("CUDA: Failed to copy lightdata\n");
+        return false;
+    }
+    
+    // Upload face info
+    size_t faceSize = numFaces * sizeof(GPUFaceInfoAmbient);
+    if (cudaMalloc(&g_d_faceInfo, faceSize) != cudaSuccess) {
+        printf("CUDA: Failed to allocate face info\n");
+        return false;
+    }
+    if (cudaMemcpy(g_d_faceInfo, faceInfo, faceSize, cudaMemcpyHostToDevice) != cudaSuccess) {
+        printf("CUDA: Failed to copy face info\n");
+        return false;
+    }
+    
+    g_lightdataSize = lightdataSize;
+    g_numFaces = numFaces;
+    
+    printf("CUDA: Uploaded lightmap data (%d bytes) and %d faces\n", lightdataSize, numFaces);
+    return true;
+}
+
+// Trace ambient rays on GPU
+void CUDA_GPU_TraceAmbientRays(const void* rays, void* results, int numRays)
+{
+    if (g_numKDNodes == 0 || numRays == 0)
+        return;
+    
+    AmbientRayGPU* d_rays = nullptr;
+    AmbientRayResultGPU* d_results = nullptr;
+    
+    size_t raySize = numRays * sizeof(AmbientRayGPU);
+    size_t resultSize = numRays * sizeof(AmbientRayResultGPU);
+    
+    cudaMalloc(&d_rays, raySize);
+    cudaMalloc(&d_results, resultSize);
+    cudaMemcpy(d_rays, rays, raySize, cudaMemcpyHostToDevice);
+    
+    int threadsPerBlock = 256;
+    int numBlocks = (numRays + threadsPerBlock - 1) / threadsPerBlock;
+    
+    TraceAmbientRaysKernel<<<numBlocks, threadsPerBlock>>>(
+        d_rays, d_results, numRays,
+        g_d_kdTree, g_numKDNodes,
+        g_d_triangles,
+        g_d_triangleIndexList,
+        g_minBound, g_maxBound,
+        g_d_lightdata, g_d_faceInfo, g_numFaces
+    );
+    
+    cudaDeviceSynchronize();
+    cudaMemcpy(results, d_results, resultSize, cudaMemcpyDeviceToHost);
+    
+    cudaFree(d_rays);
+    cudaFree(d_results);
+}
+
 } // extern "C"
+
