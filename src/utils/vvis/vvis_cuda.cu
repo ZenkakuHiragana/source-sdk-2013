@@ -1,20 +1,22 @@
 //=============================================================================
-// VVIS CUDA Kernel Implementation
-// GPU-accelerated portal visibility computation
+// VVIS CUDA Kernel Implementation V3
+// BFS-based parallel work queue for portal visibility computation
 //=============================================================================
 
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
 #include <cstdio>
 #include <cstring>
+#include <vector>
+#include <algorithm>
 
 //-----------------------------------------------------------------------------
-// Include GPU structures (CPU-compatible header)
+// Constants
 //-----------------------------------------------------------------------------
-// Re-define structures for CUDA compilation
-#define GPU_MAX_STACK_DEPTH 256
 #define GPU_MAX_WINDING_POINTS 12
 #define ON_VIS_EPSILON 0.015625f
+#define MAX_WORK_ITEMS 2000000      // Maximum work items in queue (increased for deep exploration)
+#define MAX_ITERATIONS 500          // Maximum BFS iterations (increased for complex maps)
 
 // Side classifications
 #define SIDE_FRONT 0
@@ -22,7 +24,7 @@
 #define SIDE_ON 2
 
 //-----------------------------------------------------------------------------
-// GPU Data Structures (must match vvis_cuda.h)
+// GPU Data Structures
 //-----------------------------------------------------------------------------
 struct GPUPortal {
     float3 origin;
@@ -54,27 +56,22 @@ struct GPUPlane {
     float dist;
 };
 
-struct GPUStackEntry {
-    int leafNum;
-    int portalIterator;
-    GPUPlane portalPlane;
-    GPUWinding source;
-    GPUWinding pass;
-    int hasPass;
+// Work item for BFS processing
+struct WorkItem {
+    int batchOutputIdx;    // Index in batch output (for portalvis write)
+    int actualPortalIdx;   // Actual portal index in global portals array
+    int currentLeaf;       // Current leaf being processed
+    int mightseeIdx;       // Index into mightsee pool
+    GPUPlane basePlane;    // Base portal's plane (constant)
+    GPUPlane portalPlane;  // Current entry portal's plane
+    int sourceWindingIdx;  // Index into winding pool
+    int passWindingIdx;    // Index into winding pool (-1 = no pass)
+    int hasPass;           // Whether pass winding is valid
 };
 
 //-----------------------------------------------------------------------------
-// GPU Global Memory Pointers
+// Host-side device pointers
 //-----------------------------------------------------------------------------
-__device__ GPUPortal* d_portals = nullptr;
-__device__ float3* d_windingPoints = nullptr;
-__device__ GPULeaf* d_leafs = nullptr;
-__device__ int* d_leafPortalIndices = nullptr;
-__device__ unsigned char* d_portalfront = nullptr;
-__device__ unsigned char* d_portalflood = nullptr;
-__device__ unsigned char* d_portalvis = nullptr;
-
-// Host-side pointers
 static GPUPortal* h_d_portals = nullptr;
 static float3* h_d_windingPoints = nullptr;
 static GPULeaf* h_d_leafs = nullptr;
@@ -83,10 +80,18 @@ static unsigned char* h_d_portalfront = nullptr;
 static unsigned char* h_d_portalflood = nullptr;
 static unsigned char* h_d_portalvis = nullptr;
 
+// BFS work queue pools
+static WorkItem* h_d_workQueue[2] = {nullptr, nullptr};
+static int* h_d_queueSize[2] = {nullptr, nullptr};
+static unsigned char* h_d_mightseePool = nullptr;
+static GPUWinding* h_d_windingPool = nullptr;
+static int* h_d_mightseeAllocator = nullptr;
+static int* h_d_windingAllocator = nullptr;
+
 static int g_numPortals = 0;
 static int g_numLeafs = 0;
 static int g_portalbytes = 0;
-static int g_portallongs = 0;
+static int g_maxWorkItems = 0;
 static bool g_cudaInitialized = false;
 static char g_lastError[512] = {0};
 
@@ -100,16 +105,6 @@ static char g_lastError[512] = {0};
             snprintf(g_lastError, sizeof(g_lastError), \
                 "CUDA error in %s: %s", #call, cudaGetErrorString(err)); \
             return false; \
-        } \
-    } while(0)
-
-#define CUDA_CHECK_VOID(call) \
-    do { \
-        cudaError_t err = call; \
-        if (err != cudaSuccess) { \
-            snprintf(g_lastError, sizeof(g_lastError), \
-                "CUDA error in %s: %s", #call, cudaGetErrorString(err)); \
-            return; \
         } \
     } while(0)
 
@@ -131,19 +126,6 @@ __device__ __forceinline__ float3 cross(float3 a, float3 b) {
         a.x * b.y - a.y * b.x);
 }
 
-__device__ __forceinline__ float3 normalize(float3 v) {
-    float len = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
-    if (len > 0.0f) {
-        float invLen = 1.0f / len;
-        return make_float3(v.x * invLen, v.y * invLen, v.z * invLen);
-    }
-    return v;
-}
-
-__device__ __forceinline__ float length(float3 v) {
-    return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
-}
-
 __device__ __forceinline__ float3 operator-(float3 a, float3 b) {
     return make_float3(a.x - b.x, a.y - b.y, a.z - b.z);
 }
@@ -160,19 +142,25 @@ __device__ __forceinline__ float3 operator-(float3 a) {
     return make_float3(-a.x, -a.y, -a.z);
 }
 
-//-----------------------------------------------------------------------------
-// Bit manipulation (device)
-//-----------------------------------------------------------------------------
 __device__ __forceinline__ bool CheckBitDevice(const unsigned char* bits, int bitNum) {
     return (bits[bitNum >> 3] & (1 << (bitNum & 7))) != 0;
 }
 
-__device__ __forceinline__ void SetBitDevice(unsigned char* bits, int bitNum) {
-    atomicOr((unsigned int*)&bits[bitNum >> 3], 1 << (bitNum & 7));
-}
-
-__device__ __forceinline__ void SetBitNonAtomic(unsigned char* bits, int bitNum) {
-    bits[bitNum >> 3] |= (1 << (bitNum & 7));
+// Atomic bit set using 32-bit atomicOr
+// Returns true if bit was already set
+__device__ __forceinline__ bool SetBitAtomic(unsigned char* bits, int bitNum) {
+    int byteIdx = bitNum >> 3;
+    int bitInByte = bitNum & 7;
+    
+    // Align to 32-bit boundary
+    int alignedIdx = byteIdx & ~3;
+    int byteOffset = byteIdx & 3;
+    
+    unsigned int* wordPtr = (unsigned int*)(bits + alignedIdx);
+    unsigned int mask = ((unsigned int)1) << (byteOffset * 8 + bitInByte);
+    
+    unsigned int oldVal = atomicOr(wordPtr, mask);
+    return (oldVal & mask) != 0;
 }
 
 //-----------------------------------------------------------------------------
@@ -187,43 +175,33 @@ __device__ void LoadWinding(GPUWinding* winding, const GPUPortal* portal,
 }
 
 //-----------------------------------------------------------------------------
-// ChopWinding - GPU version
-// Clips winding to the front side of the plane
-// Returns true if winding is valid after clipping
+// ChopWinding - clips winding to front side of plane
 //-----------------------------------------------------------------------------
-__device__ bool ChopWindingDevice(GPUWinding* in, const GPUPlane* split, GPUWinding* out) {
+__device__ bool ChopWindingDevice(const GPUWinding* in, const GPUPlane* split, GPUWinding* out) {
     float dists[GPU_MAX_WINDING_POINTS + 1];
     int sides[GPU_MAX_WINDING_POINTS + 1];
     int counts[3] = {0, 0, 0};
     
-    // Classify each point
     for (int i = 0; i < in->numPoints; i++) {
         float d = dot(in->points[i], split->normal) - split->dist;
         dists[i] = d;
         
-        if (d > ON_VIS_EPSILON) {
-            sides[i] = SIDE_FRONT;
-        } else if (d < -ON_VIS_EPSILON) {
-            sides[i] = SIDE_BACK;
-        } else {
-            sides[i] = SIDE_ON;
-        }
+        if (d > ON_VIS_EPSILON) sides[i] = SIDE_FRONT;
+        else if (d < -ON_VIS_EPSILON) sides[i] = SIDE_BACK;
+        else sides[i] = SIDE_ON;
         counts[sides[i]]++;
     }
     
-    // All on front or on the plane - keep original
     if (counts[SIDE_BACK] == 0) {
         *out = *in;
         return true;
     }
     
-    // All on back - completely clipped away
     if (counts[SIDE_FRONT] == 0) {
         out->numPoints = 0;
         return false;
     }
     
-    // Need to clip
     sides[in->numPoints] = sides[0];
     dists[in->numPoints] = dists[0];
     
@@ -233,7 +211,6 @@ __device__ bool ChopWindingDevice(GPUWinding* in, const GPUPlane* split, GPUWind
         float3 p1 = in->points[i];
         
         if (out->numPoints >= GPU_MAX_WINDING_POINTS) {
-            // Can't add more points, return original
             *out = *in;
             return true;
         }
@@ -256,25 +233,13 @@ __device__ bool ChopWindingDevice(GPUWinding* in, const GPUPlane* split, GPUWind
             return true;
         }
         
-        // Generate split point
         float3 p2 = in->points[(i + 1) % in->numPoints];
         float frac = dists[i] / (dists[i] - dists[i + 1]);
         
         float3 mid;
-        for (int j = 0; j < 3; j++) {
-            float* midPtr = (j == 0) ? &mid.x : (j == 1) ? &mid.y : &mid.z;
-            const float* normPtr = (j == 0) ? &split->normal.x : (j == 1) ? &split->normal.y : &split->normal.z;
-            float* p1Ptr = (j == 0) ? &p1.x : (j == 1) ? &p1.y : &p1.z;
-            float* p2Ptr = (j == 0) ? &p2.x : (j == 1) ? &p2.y : &p2.z;
-            
-            if (*normPtr == 1.0f) {
-                *midPtr = split->dist;
-            } else if (*normPtr == -1.0f) {
-                *midPtr = -split->dist;
-            } else {
-                *midPtr = *p1Ptr + frac * (*p2Ptr - *p1Ptr);
-            }
-        }
+        mid.x = p1.x + frac * (p2.x - p1.x);
+        mid.y = p1.y + frac * (p2.y - p1.y);
+        mid.z = p1.z + frac * (p2.z - p1.z);
         
         out->points[out->numPoints++] = mid;
     }
@@ -283,8 +248,7 @@ __device__ bool ChopWindingDevice(GPUWinding* in, const GPUPlane* split, GPUWind
 }
 
 //-----------------------------------------------------------------------------
-// ClipToSeparators - GPU version
-// Generates separating planes from source and pass, clips target
+// ClipToSeparators - generates separating planes and clips target
 //-----------------------------------------------------------------------------
 __device__ bool ClipToSeparatorsDevice(
     const GPUWinding* source,
@@ -292,8 +256,8 @@ __device__ bool ClipToSeparatorsDevice(
     GPUWinding* target,
     bool flipclip)
 {
-    GPUWinding tempIn, tempOut;
-    tempIn = *target;
+    GPUWinding tempIn = *target;
+    GPUWinding tempOut;
     
     for (int i = 0; i < source->numPoints; i++) {
         int l = (i + 1) % source->numPoints;
@@ -302,13 +266,10 @@ __device__ bool ClipToSeparatorsDevice(
         for (int j = 0; j < pass->numPoints; j++) {
             float3 v2 = pass->points[j] - source->points[i];
             
-            // Compute plane normal via cross product
             float3 normal = cross(v1, v2);
             float lenSq = normal.x * normal.x + normal.y * normal.y + normal.z * normal.z;
             
-            if (lenSq < ON_VIS_EPSILON) {
-                continue;  // Degenerate plane
-            }
+            if (lenSq < ON_VIS_EPSILON) continue;
             
             float invLen = rsqrtf(lenSq);
             normal.x *= invLen;
@@ -317,7 +278,6 @@ __device__ bool ClipToSeparatorsDevice(
             
             float dist = dot(pass->points[j], normal);
             
-            // Find which side source is on
             bool fliptest = false;
             bool foundSide = false;
             
@@ -336,17 +296,13 @@ __device__ bool ClipToSeparatorsDevice(
                 }
             }
             
-            if (!foundSide) {
-                continue;  // Planar with source
-            }
+            if (!foundSide) continue;
             
-            // Flip normal if needed
             if (fliptest) {
                 normal = -normal;
                 dist = -dist;
             }
             
-            // Check that all pass points are on positive side
             bool validSeparator = true;
             int frontCount = 0;
             
@@ -362,17 +318,13 @@ __device__ bool ClipToSeparatorsDevice(
                 }
             }
             
-            if (!validSeparator || frontCount == 0) {
-                continue;
-            }
+            if (!validSeparator || frontCount == 0) continue;
             
-            // Flip for back side if needed
             if (flipclip) {
                 normal = -normal;
                 dist = -dist;
             }
             
-            // Clip target by this separator
             GPUPlane sepPlane;
             sepPlane.normal = normal;
             sepPlane.dist = dist;
@@ -391,8 +343,175 @@ __device__ bool ClipToSeparatorsDevice(
 }
 
 //-----------------------------------------------------------------------------
-// BasePortalVis Kernel
-// Computes portalfront and initiates portalflood for each portal
+// BFS Work Item Processing Kernel
+//-----------------------------------------------------------------------------
+__global__ void ProcessWorkItemsKernel(
+    // Input queue
+    WorkItem* inQueue,
+    int inQueueSize,
+    // Output queue
+    WorkItem* outQueue,
+    int* outQueueSize,
+    // Portal and leaf data
+    GPUPortal* portals,
+    float3* windingPoints,
+    GPULeaf* leafs,
+    int* leafPortalIndices,
+    unsigned char* portalflood,
+    unsigned char* portalvis,
+    // Pools
+    unsigned char* mightseePool,
+    GPUWinding* windingPool,
+    int* mightseeAllocator,
+    int* windingAllocator,
+    // Parameters
+    int numPortals,
+    int portalbytes,
+    int maxWorkItems)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= inQueueSize) return;
+    
+    WorkItem& work = inQueue[idx];
+    GPULeaf* leaf = &leafs[work.currentLeaf];
+    
+    // Get my mightsee and portalvis
+    unsigned char* myMightsee = mightseePool + work.mightseeIdx * portalbytes;
+    unsigned char* myVis = portalvis + work.batchOutputIdx * portalbytes;
+    
+    // Get source winding
+    GPUWinding sourceWinding = windingPool[work.sourceWindingIdx];
+    GPUWinding passWinding;
+    if (work.hasPass) {
+        passWinding = windingPool[work.passWindingIdx];
+    }
+    
+    // Process all portals in this leaf
+    for (int i = 0; i < leaf->portalCount; i++) {
+        int pnum = leafPortalIndices[leaf->portalStart + i];
+        
+        // Check mightsee
+        if (!CheckBitDevice(myMightsee, pnum)) {
+            continue;
+        }
+        
+        GPUPortal* p = &portals[pnum];
+        unsigned char* pFlood = portalflood + pnum * portalbytes;
+        
+        // Quick check: does this portal's flood add anything new to our visibility?
+        bool hasMore = false;
+        for (int j = 0; j < portalbytes && !hasMore; j++) {
+            unsigned char newMight = myMightsee[j] & pFlood[j];
+            if (newMight & ~myVis[j]) {
+                hasMore = true;
+            }
+        }
+        
+        // Check if already visible - use atomic to mark and check
+        bool wasAlreadyVisible = SetBitAtomic(myVis, pnum);
+        
+        if (!hasMore && wasAlreadyVisible) {
+            continue;
+        }
+        
+        // Sphere test against base portal plane
+        float d = dot(p->origin, work.basePlane.normal) - work.basePlane.dist;
+        if (d < -p->radius) {
+            continue;
+        }
+        
+        // Get pass winding for this portal
+        GPUWinding newPassWinding;
+        LoadWinding(&newPassWinding, p, windingPoints);
+        
+        if (d <= p->radius) {
+            GPUWinding clipped;
+            if (!ChopWindingDevice(&newPassWinding, &work.basePlane, &clipped)) {
+                continue;
+            }
+            newPassWinding = clipped;
+        }
+        
+        // Sphere test for source against this portal's backplane
+        GPUPortal* basePortal = &portals[work.actualPortalIdx];
+        d = dot(basePortal->origin, p->planeNormal) - p->planeDist;
+        if (d > basePortal->radius) {
+            continue;
+        }
+        
+        // Clip source against backplane
+        GPUWinding newSourceWinding = sourceWinding;
+        if (d >= -basePortal->radius) {
+            GPUPlane backPlane;
+            backPlane.normal = -p->planeNormal;
+            backPlane.dist = -p->planeDist;
+            
+            GPUWinding clipped;
+            if (!ChopWindingDevice(&newSourceWinding, &backPlane, &clipped)) {
+                continue;
+            }
+            newSourceWinding = clipped;
+        }
+        
+        // Clip through separators if we have a pass winding
+        if (work.hasPass) {
+            GPUWinding temp = newPassWinding;
+            if (!ClipToSeparatorsDevice(&newSourceWinding, &passWinding, &temp, false)) {
+                continue;
+            }
+            newPassWinding = temp;
+            
+            temp = newPassWinding;
+            if (!ClipToSeparatorsDevice(&passWinding, &newSourceWinding, &temp, true)) {
+                continue;
+            }
+            newPassWinding = temp;
+        }
+        
+        // Allocate new mightsee
+        int newMightseeIdx = atomicAdd(mightseeAllocator, 1);
+        if (newMightseeIdx >= maxWorkItems) {
+            continue;  // Out of pool space
+        }
+        
+        // Compute new mightsee
+        unsigned char* newMightsee = mightseePool + newMightseeIdx * portalbytes;
+        for (int j = 0; j < portalbytes; j++) {
+            newMightsee[j] = myMightsee[j] & pFlood[j];
+        }
+        
+        // Allocate windings
+        int newSourceIdx = atomicAdd(windingAllocator, 2);
+        if (newSourceIdx + 1 >= maxWorkItems * 2) {
+            continue;  // Out of pool space
+        }
+        int newPassIdx = newSourceIdx + 1;
+        
+        windingPool[newSourceIdx] = newSourceWinding;
+        windingPool[newPassIdx] = newPassWinding;
+        
+        // Create new work item
+        int newWorkIdx = atomicAdd(outQueueSize, 1);
+        if (newWorkIdx >= maxWorkItems) {
+            continue;  // Queue full
+        }
+        
+        WorkItem& newWork = outQueue[newWorkIdx];
+        newWork.batchOutputIdx = work.batchOutputIdx;
+        newWork.actualPortalIdx = work.actualPortalIdx;
+        newWork.currentLeaf = p->leafNum;
+        newWork.mightseeIdx = newMightseeIdx;
+        newWork.basePlane = work.basePlane;
+        newWork.portalPlane.normal = p->planeNormal;
+        newWork.portalPlane.dist = p->planeDist;
+        newWork.sourceWindingIdx = newSourceIdx;
+        newWork.passWindingIdx = newPassIdx;
+        newWork.hasPass = 1;
+    }
+}
+
+//-----------------------------------------------------------------------------
+// BasePortalVis Kernel (unchanged)
 //-----------------------------------------------------------------------------
 __global__ void BasePortalVisKernel(
     GPUPortal* portals,
@@ -406,46 +525,36 @@ __global__ void BasePortalVisKernel(
     if (portalnum >= numPortals) return;
     
     GPUPortal* p = &portals[portalnum];
-    
-    // Get output location
     unsigned char* myFront = portalfront + portalnum * portalbytes;
     
-    // Test against all other portals
     for (int j = 0; j < numPortals; j++) {
         if (j == portalnum) continue;
         
         GPUPortal* tp = &portals[j];
         
-        // Check if any point of tp's winding is in front of p's plane
         bool anyFront = false;
         for (int k = 0; k < tp->windingNumPoints && !anyFront; k++) {
             float3 point = windingPoints[tp->windingStart + k];
             float d = dot(point, p->planeNormal) - p->planeDist;
-            if (d > ON_VIS_EPSILON) {
-                anyFront = true;
-            }
+            if (d > ON_VIS_EPSILON) anyFront = true;
         }
         if (!anyFront) continue;
         
-        // Check if any point of p's winding is behind tp's plane
         bool anyBehind = false;
         for (int k = 0; k < p->windingNumPoints && !anyBehind; k++) {
             float3 point = windingPoints[p->windingStart + k];
             float d = dot(point, tp->planeNormal) - tp->planeDist;
-            if (d < -ON_VIS_EPSILON) {
-                anyBehind = true;
-            }
+            if (d < -ON_VIS_EPSILON) anyBehind = true;
         }
         if (!anyBehind) continue;
         
-        // This portal can potentially see portal j
-        SetBitNonAtomic(myFront, j);
+        // Set bit atomically
+        SetBitAtomic(myFront, j);
     }
 }
 
 //-----------------------------------------------------------------------------
-// SimpleFlood Kernel - recursive flood fill (iterative on GPU)
-// Called after BasePortalVis to compute portalflood
+// SimpleFlood Kernel (unchanged)
 //-----------------------------------------------------------------------------
 __global__ void SimpleFloodKernel(
     GPUPortal* portals,
@@ -463,211 +572,26 @@ __global__ void SimpleFloodKernel(
     unsigned char* myFront = portalfront + srcPortalNum * portalbytes;
     unsigned char* myFlood = portalflood + srcPortalNum * portalbytes;
     
-    // Use a simple BFS with a stack
-    int stack[GPU_MAX_STACK_DEPTH];
+    int stack[256];
     int stackTop = 0;
     
-    // Start from the portal's target leaf
     stack[stackTop++] = srcPortal->leafNum;
     
-    while (stackTop > 0 && stackTop < GPU_MAX_STACK_DEPTH) {
+    while (stackTop > 0 && stackTop < 256) {
         int leafNum = stack[--stackTop];
         GPULeaf* leaf = &leafs[leafNum];
         
-        // Check all portals in this leaf
         for (int i = 0; i < leaf->portalCount; i++) {
             int pnum = leafPortalIndices[leaf->portalStart + i];
             
-            // Must be in portalfront
-            if (!CheckBitDevice(myFront, pnum)) {
-                continue;
-            }
+            if (!CheckBitDevice(myFront, pnum)) continue;
+            if (CheckBitDevice(myFlood, pnum)) continue;
             
-            // Already flooded?
-            if (CheckBitDevice(myFlood, pnum)) {
-                continue;
-            }
+            SetBitAtomic(myFlood, pnum);
             
-            // Mark as flooded
-            SetBitNonAtomic(myFlood, pnum);
-            
-            // Add target leaf to stack
-            if (stackTop < GPU_MAX_STACK_DEPTH) {
+            if (stackTop < 256) {
                 stack[stackTop++] = portals[pnum].leafNum;
             }
-        }
-    }
-}
-
-//-----------------------------------------------------------------------------
-// PortalFlow Kernel - iterative implementation
-// This is the main visibility computation
-//-----------------------------------------------------------------------------
-__global__ void PortalFlowKernel(
-    GPUPortal* portals,
-    float3* windingPoints,
-    GPULeaf* leafs,
-    int* leafPortalIndices,
-    unsigned char* portalflood,
-    unsigned char* portalvis,
-    int* workItems,
-    int numWorkItems,
-    int numPortals,
-    int portalbytes,
-    int portallongs)
-{
-    int workIdx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (workIdx >= numWorkItems) return;
-    
-    int basePortalNum = workItems[workIdx];
-    GPUPortal* basePortal = &portals[basePortalNum];
-    
-    // Output portalvis for this portal
-    unsigned char* myVis = portalvis + workIdx * portalbytes;
-    
-    // Base portal's mightsee (from flood)
-    unsigned char* baseFlood = portalflood + basePortalNum * portalbytes;
-    
-    // Thread-local stack
-    GPUStackEntry stack[GPU_MAX_STACK_DEPTH];
-    int stackTop = 0;
-    
-    // Thread-local mightsee arrays (one per stack level, simplified to just current)
-    // For memory efficiency, we'll use a simplified approach
-    unsigned char mightsee[1024];  // Supports up to 8192 portals
-    
-    // Initialize with base portal's flood
-    for (int i = 0; i < portalbytes && i < 1024; i++) {
-        mightsee[i] = baseFlood[i];
-    }
-    
-    // Initialize first stack entry
-    GPUStackEntry* entry = &stack[0];
-    entry->leafNum = basePortal->leafNum;
-    entry->portalIterator = 0;
-    entry->portalPlane.normal = basePortal->planeNormal;
-    entry->portalPlane.dist = basePortal->planeDist;
-    LoadWinding(&entry->source, basePortal, windingPoints);
-    entry->hasPass = 0;
-    stackTop = 1;
-    
-    // Iterative portal flow
-    while (stackTop > 0) {
-        entry = &stack[stackTop - 1];
-        GPULeaf* leaf = &leafs[entry->leafNum];
-        
-        // Find next portal to process
-        bool foundPortal = false;
-        while (entry->portalIterator < leaf->portalCount) {
-            int pnum = leafPortalIndices[leaf->portalStart + entry->portalIterator];
-            entry->portalIterator++;
-            
-            // Check if we might see this portal
-            if (!CheckBitDevice(mightsee, pnum)) {
-                continue;
-            }
-            
-            GPUPortal* p = &portals[pnum];
-            
-            // Get flooding info for this portal
-            unsigned char* pFlood = portalflood + pnum * portalbytes;
-            
-            // Check if this portal can see anything new
-            bool hasMore = false;
-            for (int j = 0; j < portallongs && !hasMore; j++) {
-                unsigned long* mightPtr = (unsigned long*)&mightsee[j * sizeof(long)];
-                unsigned long* floodPtr = (unsigned long*)&pFlood[j * sizeof(long)];
-                unsigned long* visPtr = (unsigned long*)&myVis[j * sizeof(long)];
-                
-                unsigned long newMight = (*mightPtr) & (*floodPtr);
-                if (newMight & ~(*visPtr)) {
-                    hasMore = true;
-                }
-            }
-            
-            if (!hasMore && CheckBitDevice(myVis, pnum)) {
-                continue;
-            }
-            
-            // Sphere test against base portal plane
-            float d = dot(p->origin, stack[0].portalPlane.normal) - stack[0].portalPlane.dist;
-            if (d < -p->radius) {
-                continue;
-            }
-            
-            // Get pass winding (portal's winding, potentially clipped)
-            GPUWinding passWinding;
-            LoadWinding(&passWinding, p, windingPoints);
-            
-            if (d <= p->radius) {
-                // Need to clip portal winding against base plane
-                GPUWinding clipped;
-                if (!ChopWindingDevice(&passWinding, &stack[0].portalPlane, &clipped)) {
-                    continue;
-                }
-                passWinding = clipped;
-            }
-            
-            // Sphere test against current portal plane (for source)
-            d = dot(basePortal->origin, p->planeNormal) - p->planeDist;
-            if (d > basePortal->radius) {
-                continue;
-            }
-            
-            // Get source winding (potentially clipped)
-            GPUWinding sourceWinding = entry->source;
-            
-            if (d >= -basePortal->radius) {
-                // Clip source against back plane
-                GPUPlane backPlane;
-                backPlane.normal = -p->planeNormal;
-                backPlane.dist = -p->planeDist;
-                
-                GPUWinding clipped;
-                if (!ChopWindingDevice(&sourceWinding, &backPlane, &clipped)) {
-                    continue;
-                }
-                sourceWinding = clipped;
-            }
-            
-            // If we have a pass winding from previous level, clip through separators
-            if (entry->hasPass) {
-                GPUWinding temp = passWinding;
-                if (!ClipToSeparatorsDevice(&sourceWinding, &entry->pass, &temp, false)) {
-                    continue;
-                }
-                passWinding = temp;
-                
-                temp = passWinding;
-                if (!ClipToSeparatorsDevice(&entry->pass, &sourceWinding, &temp, true)) {
-                    continue;
-                }
-                passWinding = temp;
-            }
-            
-            // Mark portal as visible
-            SetBitNonAtomic(myVis, pnum);
-            
-            // Push new stack entry if there's room
-            if (stackTop < GPU_MAX_STACK_DEPTH) {
-                GPUStackEntry* newEntry = &stack[stackTop];
-                newEntry->leafNum = p->leafNum;
-                newEntry->portalIterator = 0;
-                newEntry->portalPlane.normal = p->planeNormal;
-                newEntry->portalPlane.dist = p->planeDist;
-                newEntry->source = sourceWinding;
-                newEntry->pass = passWinding;
-                newEntry->hasPass = 1;
-                
-                stackTop++;
-                foundPortal = true;
-                break;
-            }
-        }
-        
-        // If no more portals in this leaf, pop the stack
-        if (!foundPortal) {
-            stackTop--;
         }
     }
 }
@@ -676,9 +600,7 @@ __global__ void PortalFlowKernel(
 // CUDA API Implementation
 //-----------------------------------------------------------------------------
 extern "C" bool CUDA_GPU_Init() {
-    if (g_cudaInitialized) {
-        return true;
-    }
+    if (g_cudaInitialized) return true;
     
     int deviceCount;
     cudaError_t err = cudaGetDeviceCount(&deviceCount);
@@ -687,10 +609,8 @@ extern "C" bool CUDA_GPU_Init() {
         return false;
     }
     
-    // Select first device
     CUDA_CHECK(cudaSetDevice(0));
     
-    // Print device info
     cudaDeviceProp prop;
     cudaGetDeviceProperties(&prop, 0);
     printf("VVIS CUDA: Using %s (%.1f GB VRAM)\n", 
@@ -703,7 +623,6 @@ extern "C" bool CUDA_GPU_Init() {
 extern "C" void CUDA_GPU_Shutdown() {
     if (!g_cudaInitialized) return;
     
-    // Free all GPU memory
     if (h_d_portals) cudaFree(h_d_portals);
     if (h_d_windingPoints) cudaFree(h_d_windingPoints);
     if (h_d_leafs) cudaFree(h_d_leafs);
@@ -711,6 +630,14 @@ extern "C" void CUDA_GPU_Shutdown() {
     if (h_d_portalfront) cudaFree(h_d_portalfront);
     if (h_d_portalflood) cudaFree(h_d_portalflood);
     if (h_d_portalvis) cudaFree(h_d_portalvis);
+    if (h_d_workQueue[0]) cudaFree(h_d_workQueue[0]);
+    if (h_d_workQueue[1]) cudaFree(h_d_workQueue[1]);
+    if (h_d_queueSize[0]) cudaFree(h_d_queueSize[0]);
+    if (h_d_queueSize[1]) cudaFree(h_d_queueSize[1]);
+    if (h_d_mightseePool) cudaFree(h_d_mightseePool);
+    if (h_d_windingPool) cudaFree(h_d_windingPool);
+    if (h_d_mightseeAllocator) cudaFree(h_d_mightseeAllocator);
+    if (h_d_windingAllocator) cudaFree(h_d_windingAllocator);
     
     h_d_portals = nullptr;
     h_d_windingPoints = nullptr;
@@ -719,6 +646,14 @@ extern "C" void CUDA_GPU_Shutdown() {
     h_d_portalfront = nullptr;
     h_d_portalflood = nullptr;
     h_d_portalvis = nullptr;
+    h_d_workQueue[0] = nullptr;
+    h_d_workQueue[1] = nullptr;
+    h_d_queueSize[0] = nullptr;
+    h_d_queueSize[1] = nullptr;
+    h_d_mightseePool = nullptr;
+    h_d_windingPool = nullptr;
+    h_d_mightseeAllocator = nullptr;
+    h_d_windingAllocator = nullptr;
     
     cudaDeviceReset();
     g_cudaInitialized = false;
@@ -736,16 +671,13 @@ extern "C" bool CUDA_GPU_UploadPortals(
     
     g_numPortals = numPortals;
     
-    // Free existing
     if (h_d_portals) cudaFree(h_d_portals);
     if (h_d_windingPoints) cudaFree(h_d_windingPoints);
     
-    // Allocate and copy portals
     size_t portalSize = sizeof(GPUPortal) * numPortals;
     CUDA_CHECK(cudaMalloc(&h_d_portals, portalSize));
     CUDA_CHECK(cudaMemcpy(h_d_portals, portals, portalSize, cudaMemcpyHostToDevice));
     
-    // Allocate and copy winding points
     size_t windingSize = sizeof(float3) * numWindingPoints;
     CUDA_CHECK(cudaMalloc(&h_d_windingPoints, windingSize));
     CUDA_CHECK(cudaMemcpy(h_d_windingPoints, windingPoints, windingSize, cudaMemcpyHostToDevice));
@@ -762,16 +694,13 @@ extern "C" bool CUDA_GPU_UploadLeafs(
     
     g_numLeafs = numLeafs;
     
-    // Free existing
     if (h_d_leafs) cudaFree(h_d_leafs);
     if (h_d_leafPortalIndices) cudaFree(h_d_leafPortalIndices);
     
-    // Allocate and copy leafs
     size_t leafSize = sizeof(GPULeaf) * numLeafs;
     CUDA_CHECK(cudaMalloc(&h_d_leafs, leafSize));
     CUDA_CHECK(cudaMemcpy(h_d_leafs, leafs, leafSize, cudaMemcpyHostToDevice));
     
-    // Allocate and copy indices
     size_t indexSize = sizeof(int) * numIndices;
     CUDA_CHECK(cudaMalloc(&h_d_leafPortalIndices, indexSize));
     CUDA_CHECK(cudaMemcpy(h_d_leafPortalIndices, leafPortalIndices, indexSize, cudaMemcpyHostToDevice));
@@ -787,13 +716,10 @@ extern "C" bool CUDA_GPU_UploadFlood(
     if (!g_cudaInitialized) return false;
     
     g_portalbytes = portalbytes;
-    g_portallongs = portalbytes / sizeof(long);
     
-    // Free existing
     if (h_d_portalflood) cudaFree(h_d_portalflood);
     
-    // Allocate and copy
-    size_t size = portalbytes * numPortals;
+    size_t size = (size_t)portalbytes * numPortals;
     CUDA_CHECK(cudaMalloc(&h_d_portalflood, size));
     CUDA_CHECK(cudaMemcpy(h_d_portalflood, portalflood, size, cudaMemcpyHostToDevice));
     
@@ -809,21 +735,17 @@ extern "C" bool CUDA_GPU_BasePortalVis(
     if (!g_cudaInitialized) return false;
     
     g_portalbytes = portalbytes;
-    g_portallongs = portalbytes / sizeof(long);
     
-    // Allocate GPU buffers
-    size_t size = portalbytes * numPortals;
+    size_t size = (size_t)portalbytes * numPortals;
     
     if (h_d_portalfront) cudaFree(h_d_portalfront);
     if (h_d_portalflood) cudaFree(h_d_portalflood);
     
     CUDA_CHECK(cudaMalloc(&h_d_portalfront, size));
     CUDA_CHECK(cudaMalloc(&h_d_portalflood, size));
-    
     CUDA_CHECK(cudaMemset(h_d_portalfront, 0, size));
     CUDA_CHECK(cudaMemset(h_d_portalflood, 0, size));
     
-    // Launch BasePortalVis kernel
     int threadsPerBlock = 256;
     int numBlocks = (numPortals + threadsPerBlock - 1) / threadsPerBlock;
     
@@ -835,7 +757,6 @@ extern "C" bool CUDA_GPU_BasePortalVis(
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
     
-    // Launch SimpleFlood kernel
     SimpleFloodKernel<<<numBlocks, threadsPerBlock>>>(
         h_d_portals, h_d_leafs, h_d_leafPortalIndices,
         h_d_portalfront, h_d_portalflood,
@@ -844,9 +765,47 @@ extern "C" bool CUDA_GPU_BasePortalVis(
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
     
-    // Copy results back
     CUDA_CHECK(cudaMemcpy(portalfront, h_d_portalfront, size, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(portalflood, h_d_portalflood, size, cudaMemcpyDeviceToHost));
+    
+    return true;
+}
+
+// Allocate BFS pools
+static bool AllocateBFSPools(int maxWorkItems, int portalbytes) {
+    if (g_maxWorkItems >= maxWorkItems && g_portalbytes == portalbytes) {
+        return true;
+    }
+    
+    // Free existing pools
+    if (h_d_workQueue[0]) cudaFree(h_d_workQueue[0]);
+    if (h_d_workQueue[1]) cudaFree(h_d_workQueue[1]);
+    if (h_d_queueSize[0]) cudaFree(h_d_queueSize[0]);
+    if (h_d_queueSize[1]) cudaFree(h_d_queueSize[1]);
+    if (h_d_mightseePool) cudaFree(h_d_mightseePool);
+    if (h_d_windingPool) cudaFree(h_d_windingPool);
+    if (h_d_mightseeAllocator) cudaFree(h_d_mightseeAllocator);
+    if (h_d_windingAllocator) cudaFree(h_d_windingAllocator);
+    
+    size_t queueSize = (size_t)maxWorkItems * sizeof(WorkItem);
+    size_t mightseeSize = (size_t)maxWorkItems * portalbytes;
+    size_t windingSize = (size_t)maxWorkItems * 2 * sizeof(GPUWinding);
+    
+    printf("VVIS CUDA BFS: Allocating pools - queue: %.1f MB x2, mightsee: %.1f MB, winding: %.1f MB\n",
+           queueSize / (1024.0 * 1024.0),
+           mightseeSize / (1024.0 * 1024.0),
+           windingSize / (1024.0 * 1024.0));
+    
+    CUDA_CHECK(cudaMalloc(&h_d_workQueue[0], queueSize));
+    CUDA_CHECK(cudaMalloc(&h_d_workQueue[1], queueSize));
+    CUDA_CHECK(cudaMalloc(&h_d_queueSize[0], sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&h_d_queueSize[1], sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&h_d_mightseePool, mightseeSize));
+    CUDA_CHECK(cudaMalloc(&h_d_windingPool, windingSize));
+    CUDA_CHECK(cudaMalloc(&h_d_mightseeAllocator, sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&h_d_windingAllocator, sizeof(int)));
+    
+    g_maxWorkItems = maxWorkItems;
     
     return true;
 }
@@ -858,49 +817,163 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
 {
     if (!g_cudaInitialized) return false;
     
-    // Allocate work items on GPU
-    int* d_workItems;
-    size_t workSize = sizeof(int) * numPortals;
-    CUDA_CHECK(cudaMalloc(&d_workItems, workSize));
-    CUDA_CHECK(cudaMemcpy(d_workItems, portalIndices, workSize, cudaMemcpyHostToDevice));
+    // Allocate pools
+    int maxWorkItems = MAX_WORK_ITEMS;
+    if (!AllocateBFSPools(maxWorkItems, portalbytes)) {
+        return false;
+    }
     
-    // Allocate output buffer
-    size_t visSize = portalbytes * numPortals;
+    // Allocate and clear output portalvis
+    size_t visSize = (size_t)portalbytes * numPortals;
     if (h_d_portalvis) cudaFree(h_d_portalvis);
     CUDA_CHECK(cudaMalloc(&h_d_portalvis, visSize));
     CUDA_CHECK(cudaMemset(h_d_portalvis, 0, visSize));
     
-    // Launch PortalFlow kernel
-    // Use fewer threads due to high register/stack usage
-    int threadsPerBlock = 64;
-    int numBlocks = (numPortals + threadsPerBlock - 1) / threadsPerBlock;
+    // Create initial work items on host
+    std::vector<WorkItem> initialWork(numPortals);
+    std::vector<unsigned char> initialMightsee(numPortals * portalbytes);
+    std::vector<GPUWinding> initialWindings(numPortals);
     
-    PortalFlowKernel<<<numBlocks, threadsPerBlock>>>(
-        h_d_portals, h_d_windingPoints,
-        h_d_leafs, h_d_leafPortalIndices,
-        h_d_portalflood, h_d_portalvis,
-        d_workItems, numPortals,
-        g_numPortals, portalbytes, g_portallongs);
+    // We need portal data on host - download if needed
+    std::vector<GPUPortal> hostPortals(g_numPortals);
+    CUDA_CHECK(cudaMemcpy(hostPortals.data(), h_d_portals, 
+               sizeof(GPUPortal) * g_numPortals, cudaMemcpyDeviceToHost));
     
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        snprintf(g_lastError, sizeof(g_lastError), 
-                 "PortalFlow kernel launch failed: %s", cudaGetErrorString(err));
-        cudaFree(d_workItems);
-        return false;
+    std::vector<float3> hostWindingPoints;
+    // Count total winding points
+    int totalPoints = 0;
+    for (int i = 0; i < g_numPortals; i++) {
+        totalPoints = max(totalPoints, hostPortals[i].windingStart + hostPortals[i].windingNumPoints);
+    }
+    hostWindingPoints.resize(totalPoints);
+    CUDA_CHECK(cudaMemcpy(hostWindingPoints.data(), h_d_windingPoints,
+               sizeof(float3) * totalPoints, cudaMemcpyDeviceToHost));
+    
+    // Download flood data
+    std::vector<unsigned char> hostFlood(g_numPortals * portalbytes);
+    CUDA_CHECK(cudaMemcpy(hostFlood.data(), h_d_portalflood,
+               g_numPortals * portalbytes, cudaMemcpyDeviceToHost));
+    
+    for (int i = 0; i < numPortals; i++) {
+        int pidx = portalIndices[i];
+        GPUPortal& p = hostPortals[pidx];
+        
+        WorkItem& w = initialWork[i];
+        w.batchOutputIdx = i;    // Index in batch output (for portalvis write)
+        w.actualPortalIdx = pidx; // Actual portal index in global portals array
+        w.currentLeaf = p.leafNum;
+        w.mightseeIdx = i;
+        w.basePlane.normal = p.planeNormal;
+        w.basePlane.dist = p.planeDist;
+        w.portalPlane = w.basePlane;
+        w.sourceWindingIdx = i;
+        w.passWindingIdx = -1;
+        w.hasPass = 0;
+        
+        // Copy initial mightsee from flood
+        memcpy(&initialMightsee[i * portalbytes], 
+               &hostFlood[pidx * portalbytes], portalbytes);
+        
+        // Copy initial winding
+        GPUWinding& winding = initialWindings[i];
+        winding.numPoints = p.windingNumPoints;
+        for (int j = 0; j < p.windingNumPoints && j < GPU_MAX_WINDING_POINTS; j++) {
+            winding.points[j] = hostWindingPoints[p.windingStart + j];
+        }
     }
     
-    err = cudaDeviceSynchronize();
-    if (err != cudaSuccess) {
-        snprintf(g_lastError, sizeof(g_lastError),
-                 "PortalFlow kernel execution failed: %s", cudaGetErrorString(err));
-        cudaFree(d_workItems);
-        return false;
-    }
+    // Upload initial work items
+    CUDA_CHECK(cudaMemcpy(h_d_workQueue[0], initialWork.data(),
+               numPortals * sizeof(WorkItem), cudaMemcpyHostToDevice));
     
-    // Copy results back
+    int zero = 0;
+    int queueSize = numPortals;
+    CUDA_CHECK(cudaMemcpy(h_d_queueSize[0], &queueSize, sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(h_d_queueSize[1], &zero, sizeof(int), cudaMemcpyHostToDevice));
+    
+    // Upload initial mightsee
+    CUDA_CHECK(cudaMemcpy(h_d_mightseePool, initialMightsee.data(),
+               numPortals * portalbytes, cudaMemcpyHostToDevice));
+    
+    // Upload initial windings
+    CUDA_CHECK(cudaMemcpy(h_d_windingPool, initialWindings.data(),
+               numPortals * sizeof(GPUWinding), cudaMemcpyHostToDevice));
+    
+    // Initialize allocators (start after initial items)
+    int mightseeStart = numPortals;
+    int windingStart = numPortals;
+    CUDA_CHECK(cudaMemcpy(h_d_mightseeAllocator, &mightseeStart, sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(h_d_windingAllocator, &windingStart, sizeof(int), cudaMemcpyHostToDevice));
+    
+    // We also need to map batch index to actual portal index for correct flood lookup
+    // Create a mapping array
+    int* d_portalMapping;
+    CUDA_CHECK(cudaMalloc(&d_portalMapping, numPortals * sizeof(int)));
+    CUDA_CHECK(cudaMemcpy(d_portalMapping, portalIndices, numPortals * sizeof(int), cudaMemcpyHostToDevice));
+    
+    // BFS loop
+    int currentQueue = 0;
+    int iteration = 0;
+    
+    while (iteration < MAX_ITERATIONS) {
+        // Get current queue size
+        CUDA_CHECK(cudaMemcpy(&queueSize, h_d_queueSize[currentQueue], sizeof(int), cudaMemcpyDeviceToHost));
+        
+        if (queueSize == 0) break;
+        
+        // Clear output queue size
+        CUDA_CHECK(cudaMemcpy(h_d_queueSize[1 - currentQueue], &zero, sizeof(int), cudaMemcpyHostToDevice));
+        
+        // Launch kernel
+        int threadsPerBlock = 128;
+        int numBlocks = (queueSize + threadsPerBlock - 1) / threadsPerBlock;
+        
+        ProcessWorkItemsKernel<<<numBlocks, threadsPerBlock>>>(
+            h_d_workQueue[currentQueue], queueSize,
+            h_d_workQueue[1 - currentQueue], h_d_queueSize[1 - currentQueue],
+            h_d_portals, h_d_windingPoints,
+            h_d_leafs, h_d_leafPortalIndices,
+            h_d_portalflood, h_d_portalvis,
+            h_d_mightseePool, h_d_windingPool,
+            h_d_mightseeAllocator, h_d_windingAllocator,
+            g_numPortals, portalbytes, maxWorkItems);
+        
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            snprintf(g_lastError, sizeof(g_lastError),
+                     "BFS kernel launch failed: %s", cudaGetErrorString(err));
+            cudaFree(d_portalMapping);
+            return false;
+        }
+        
+        err = cudaDeviceSynchronize();
+        if (err != cudaSuccess) {
+            snprintf(g_lastError, sizeof(g_lastError),
+                     "BFS kernel execution failed: %s", cudaGetErrorString(err));
+            cudaFree(d_portalMapping);
+            return false;
+        }
+        
+        // Switch queues
+        currentQueue = 1 - currentQueue;
+        iteration++;
+        
+        // Progress report every 10 iterations
+        if (iteration % 10 == 0) {
+            int newQueueSize;
+            CUDA_CHECK(cudaMemcpy(&newQueueSize, h_d_queueSize[currentQueue], sizeof(int), cudaMemcpyDeviceToHost));
+#ifdef DEBUG
+            printf("  BFS iteration %d: queue size %d\n", iteration, newQueueSize);
+#endif
+        }
+    }
+#ifdef DEBUG
+    printf("  BFS completed in %d iterations\n", iteration);
+#endif
+    
+    // Download results
     CUDA_CHECK(cudaMemcpy(portalvis, h_d_portalvis, visSize, cudaMemcpyDeviceToHost));
     
-    cudaFree(d_workItems);
+    cudaFree(d_portalMapping);
     return true;
 }

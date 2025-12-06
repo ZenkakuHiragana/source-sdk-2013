@@ -396,11 +396,85 @@ bool CUDA_VVIS_ProcessAllPortals() {
         return false;
     }
     
-    // TODO: GPU PortalFlow is currently disabled due to complexity.
-    // The algorithm requires per-stack-level mightsee propagation which
-    // is not yet implemented correctly. Falling back to CPU.
-    Msg("GPU PortalFlow not yet implemented, using CPU path...\n");
-    return false;
+    Msg("Processing portal visibility on GPU (V2)...\n");
+    
+    // Make sure data is uploaded
+    if (!UploadAllDataToGPU()) {
+        Warning("Failed to upload data to GPU\n");
+        return false;
+    }
+    
+    // Upload flood data (computed by BasePortalVis on CPU)
+    if (!UploadFloodData()) {
+        Warning("Failed to upload flood data to GPU\n");
+        return false;
+    }
+    
+    int numPortals = g_numportals * 2;
+    
+    // Use smaller batch size due to high per-thread memory usage
+    const int BATCH_SIZE = 128;
+    
+    int numBatches = (numPortals + BATCH_SIZE - 1) / BATCH_SIZE;
+    Msg("Processing %d portals in %d batches (batch size %d)\n", 
+        numPortals, numBatches, BATCH_SIZE);
+    
+    // Allocate output buffer for all portalvis results
+    std::vector<unsigned char> allPortalvis((size_t)portalbytes * numPortals, 0);
+    
+    // Process in batches using sorted_portals order
+    std::vector<int> batchIndices;
+    batchIndices.reserve(BATCH_SIZE);
+    
+    for (int batch = 0; batch < numBatches; batch++) {
+        batchIndices.clear();
+        
+        int startIdx = batch * BATCH_SIZE;
+        int endIdx = min(startIdx + BATCH_SIZE, numPortals);
+        
+        for (int i = startIdx; i < endIdx; i++) {
+            int portalIdx = sorted_portals[i] - portals;
+            batchIndices.push_back(portalIdx);
+            sorted_portals[i]->status = stat_working;
+        }
+        
+        // Process this batch
+        std::vector<unsigned char> batchPortalvis((size_t)portalbytes * batchIndices.size(), 0);
+        
+        if (!CUDA_GPU_PortalFlowBatch(
+                batchIndices.data(), (int)batchIndices.size(),
+                batchPortalvis.data(), portalbytes)) {
+            SetLastError("PortalFlow batch %d failed: %s", batch, CUDA_GPU_GetLastError());
+            Warning("CUDA PortalFlow batch %d failed: %s\n", batch, CUDA_GPU_GetLastError());
+            return false;
+        }
+        
+        // Copy results to the right locations
+        for (size_t i = 0; i < batchIndices.size(); i++) {
+            int portalIdx = batchIndices[i];
+            memcpy(&allPortalvis[(size_t)portalIdx * portalbytes],
+                   &batchPortalvis[i * portalbytes],
+                   portalbytes);
+        }
+        
+        // Update progress
+        if (batch % 5 == 0 || batch == numBatches - 1) {
+            Msg("  Batch %d/%d complete\n", batch + 1, numBatches);
+        }
+    }
+    
+    // Copy final results back to CPU portal structures
+    for (int i = 0; i < numPortals; i++) {
+        portal_t* p = &portals[i];
+        if (!p->portalvis) {
+            p->portalvis = (byte*)malloc(portalbytes);
+        }
+        memcpy(p->portalvis, &allPortalvis[(size_t)i * portalbytes], portalbytes);
+        p->status = stat_done;
+    }
+    
+    Msg("GPU PortalFlow V2 complete for %d portals\n", numPortals);
+    return true;
 }
 
 //-----------------------------------------------------------------------------
@@ -408,6 +482,5 @@ bool CUDA_VVIS_ProcessAllPortals() {
 //-----------------------------------------------------------------------------
 bool CUDA_VVIS_DownloadResults(unsigned char* portalvis, int bytes, int numPortals) {
     // Results are downloaded as part of ProcessAllPortals
-    // This is a no-op for now
     return true;
 }
