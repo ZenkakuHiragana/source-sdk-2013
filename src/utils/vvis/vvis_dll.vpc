@@ -13,14 +13,15 @@ $Configuration
 {
 	$Compiler
 	{
-		$AdditionalIncludeDirectories		"$BASE,..\common,..\vmpi,..\vmpi\mysql\include"
+		$AdditionalIncludeDirectories		"$BASE,..\common,..\vmpi,..\vmpi\mysql\include,%(AdditionalIncludeDirectories)"
 		$PreprocessorDefinitions			"$BASE;MPI" [$WIN32]
 		$PreprocessorDefinitions			"$BASE;PROTECTED_THINGS_DISABLE"
 	}
 
 	$Linker
 	{
-		$AdditionalDependencies				"$BASE odbc32.lib odbccp32.lib ws2_32.lib"
+		$AdditionalLibraryDirectories       "$BASE;%(AdditionalLibraryDirectories)"
+		$AdditionalDependencies				"$BASE odbc32.lib odbccp32.lib ws2_32.lib cudart.lib"
 	}
 }
 
@@ -51,6 +52,7 @@ $Project "VVIS"
 		$File	"..\common\tools_minidump.h"
 		$File	"..\common\vmpi_tools_shared.cpp" [$WIN32]
 		$File	"vvis.cpp"
+		$File	"vvis_cuda_bridge.cpp"
 		$File	"WaterDist.cpp"
 		$File	"$SRCDIR\public\zip_utils.cpp"
 	}
@@ -89,6 +91,7 @@ $Project "VVIS"
 		$File	"$SRCDIR\public\mathlib\vector.h"
 		$File	"$SRCDIR\public\mathlib\vector2d.h"
 		$File	"vis.h"
+		$File	"vvis_cuda.h"
 		$File	"..\vmpi\vmpi_distribute_work.h" [$WIN32]
 		$File	"..\common\vmpi_tools_shared.h" [$WIN32]
 		$File	"$SRCDIR\public\vstdlib\vstdlib.h"

@@ -22,6 +22,7 @@
 #include "tools_minidump.h"
 #include "loadcmdline.h"
 #include "byteswap.h"
+#include "vvis_cuda.h"
 
 
 int			g_numportals;
@@ -310,7 +311,16 @@ void CalcPortalVis (void)
 	else 
 #endif
 	{
-		RunThreadsOnIndividual (g_numportals*2, true, PortalFlow);
+		// Try CUDA path first for PortalFlow
+		if (g_bUseCUDAVVIS && VVIS_CUDA_IsAvailable())
+		{
+			VVIS_CUDA_PortalFlow(g_numportals * 2);
+			VVIS_CUDA_DownloadPortalVis();
+		}
+		else
+		{
+			RunThreadsOnIndividual (g_numportals*2, true, PortalFlow);
+		}
 	}
 }
 
@@ -341,7 +351,15 @@ void CalcVis (void)
 	else 
 #endif
 	{
-	    RunThreadsOnIndividual (g_numportals*2, true, BasePortalVis);
+		// Try CUDA path first for BasePortalVis
+		if (g_bUseCUDAVVIS && CUDA_CalcVis())
+		{
+			Msg("CUDA: BasePortalVis completed on GPU\n");
+		}
+		else
+		{
+		    RunThreadsOnIndividual (g_numportals*2, true, BasePortalVis);
+		}
 	}
 
 	SortPortals ();
@@ -974,6 +992,11 @@ int ParseCommandLine( int argc, char **argv )
 		{
 			// nothing to do here, but don't bail on this option
 		}
+		else if ( !Q_stricmp( argv[i], "-cuda" ) )
+		{
+			Msg ("CUDA acceleration enabled\n");
+			g_bUseCUDAVVIS = true;
+		}
 		// NOTE: the -mpi checks must come last here because they allow the previous argument 
 		// to be -mpi as well. If it game before something else like -game, then if the previous
 		// argument was -mpi and the current argument was something valid like -game, it would skip it.
@@ -1175,6 +1198,12 @@ int RunVVis( int argc, char **argv )
 	Msg ("reading %s\n", portalfile);
 	LoadPortals (portalfile);
 
+	// Initialize CUDA if requested
+	if (g_bUseCUDAVVIS)
+	{
+		VVIS_CUDA_Init();
+	}
+
 	// don't write out results when simply doing a trace
 	if ( g_TraceClusterStart < 0 )
 	{
@@ -1215,6 +1244,12 @@ int RunVVis( int argc, char **argv )
 	char str[512];
 	GetHourMinuteSecondsString( (int)( end - start ), str, sizeof( str ) );
 	Msg( "%s elapsed\n", str );
+
+	// Shutdown CUDA if used
+	if (g_bUseCUDAVVIS)
+	{
+		VVIS_CUDA_Shutdown();
+	}
 
 	ReleasePakFileLumps();
 	DeleteCmdLine( argc, argv );

@@ -123,3 +123,9 @@ int CountBits (byte *bits, int numbits);
 #define CheckBit( bitstring, bitNumber )	( (bitstring)[ ((bitNumber) >> 3) ] & ( 1 << ( (bitNumber) & 7 ) ) )
 #define SetBit( bitstring, bitNumber )	( (bitstring)[ ((bitNumber) >> 3) ] |= ( 1 << ( (bitNumber) & 7 ) ) )
 #define ClearBit( bitstring, bitNumber )	( (bitstring)[ ((bitNumber) >> 3) ] &= ~( 1 << ( (bitNumber) & 7 ) ) )
+
+//-----------------------------------------------------------------------------
+// CUDA acceleration
+//-----------------------------------------------------------------------------
+extern bool g_bUseCUDAVVIS;
+bool CUDA_CalcVis();
