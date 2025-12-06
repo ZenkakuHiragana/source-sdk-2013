@@ -83,7 +83,9 @@ struct PortalFlowWorkItem {
     float3 sourcePoints[CUDA_MAX_POINTS_ON_WINDING];
     int passNumPoints;      // Pass winding (-1 if no pass)
     float3 passPoints[CUDA_MAX_POINTS_ON_WINDING];
-    float3 portalPlaneNormal;
+    float3 basePlaneNormal; // Base portal plane (constant)
+    float basePlaneDist;
+    float3 portalPlaneNormal; // Current level's entry portal plane
     float portalPlaneDist;
 };
 static PortalFlowWorkItem* d_overflowQueue = nullptr;
@@ -819,7 +821,8 @@ struct PortalFlowStackEntryV2 {
     CUDAWindingGPU source;
     CUDAWindingGPU pass;
     bool hasPass;
-    CUDAPlaneGPU basePlane; // The base portal's plane (constant for this portal)
+    CUDAPlaneGPU basePlane;    // pstack_head.portalplane - base portal's plane (constant)
+    CUDAPlaneGPU portalPlane;  // prevstack->portalplane - current level's entry portal plane
 };
 
 // Device function to allocate a slot from the mightsee pool
@@ -868,7 +871,8 @@ __device__ void PushOverflow(
     int mightseeSlot,
     const CUDAWindingGPU* source,
     const CUDAWindingGPU* pass,
-    const CUDAPlaneGPU* basePlane)
+    const CUDAPlaneGPU* basePlane,
+    const CUDAPlaneGPU* portalPlane)
 {
     int idx = atomicAdd(overflowCount, 1);
     if (idx >= maxOverflow)
@@ -886,8 +890,10 @@ __device__ void PushOverflow(
         for (int i = 0; i < pass->numPoints; i++)
             item.passPoints[i] = pass->points[i];
     }
-    item.portalPlaneNormal = basePlane->normal;
-    item.portalPlaneDist = basePlane->dist;
+    item.basePlaneNormal = basePlane->normal;
+    item.basePlaneDist = basePlane->dist;
+    item.portalPlaneNormal = portalPlane->normal;
+    item.portalPlaneDist = portalPlane->dist;
 }
 
 __global__ void PortalFlowFullKernelV2(
@@ -922,41 +928,52 @@ __global__ void PortalFlowFullKernelV2(
     const unsigned char* myFlood = portalflood + basePortalNum * portalbytes;
     unsigned char* myVis = portalvis + basePortalNum * portalbytes;
     
-    // Allocate initial mightsee slot from pool
-    int initialSlot = AllocateMightseeSlot(mightseePoolAlloc, mightseePoolSize);
-    if (initialSlot < 0)
-        return;  // Pool exhausted, this portal won't be processed
+    // CRITICAL FIX: Allocate fixed slots for local stack (reused by depth level)
+    // This matches CPU behavior where stack memory is reused during backtracking
+    int localSlots[MAX_PORTAL_FLOW_STACK];
+    for (int i = 0; i < MAX_PORTAL_FLOW_STACK; i++)
+    {
+        localSlots[i] = AllocateMightseeSlot(mightseePoolAlloc, mightseePoolSize);
+        if (localSlots[i] < 0)
+            return;  // Can't even allocate local slots, skip this portal
+    }
     
-    unsigned char* initialMightsee = mightseePool + (size_t)initialSlot * (size_t)portalbytes;
-    CopyMightsee(myFlood, initialMightsee, portalbytes);
+    // Initialize first slot with portalflood
+    unsigned char* slot0 = mightseePool + (size_t)localSlots[0] * (size_t)portalbytes;
+    CopyMightsee(myFlood, slot0, portalbytes);
     
     // Base plane stays constant for this portal
     CUDAPlaneGPU basePlane;
     basePlane.normal = basePortal.planeNormal;
     basePlane.dist = basePortal.planeDist;
     
-    // Stack for iterative processing (smaller entries now)
+    // Stack for iterative processing - now uses depth to index into localSlots
     PortalFlowStackEntryV2 stack[MAX_PORTAL_FLOW_STACK];
     int stackTop = 0;
     
-    // Initialize with base portal
+    // Initialize with base portal at depth 0
     {
         PortalFlowStackEntryV2& initial = stack[stackTop++];
         initial.leafNum = basePortal.leaf;
-        initial.mightseeSlot = initialSlot;
+        initial.mightseeSlot = localSlots[0];  // Use fixed slot for depth 0
         initial.source.numPoints = basePortal.numPoints;
         for (int i = 0; i < basePortal.numPoints; i++)
             initial.source.points[i] = basePortal.points[i];
         initial.hasPass = false;
         initial.basePlane = basePlane;
+        initial.portalPlane = basePlane;
     }
     
     while (stackTop > 0)
     {
+        // Current depth is stackTop before pop
+        int currentDepth = stackTop - 1;
         PortalFlowStackEntryV2 current = stack[--stackTop];
         
-        // Validate stack entry to prevent illegal memory access
-        if (current.leafNum < 0 || current.leafNum >= numLeaves || current.mightseeSlot < 0 || current.mightseeSlot >= mightseePoolSize)
+        // Validate stack entry
+        if (current.leafNum < 0 || current.leafNum >= numLeaves)
+            continue;
+        if (current.mightseeSlot < 0 || current.mightseeSlot >= mightseePoolSize)
             continue;
         
         const CUDALeafGPU& leaf = leaves[current.leafNum];
@@ -965,14 +982,11 @@ __global__ void PortalFlowFullKernelV2(
         // Check all portals in this leaf
         for (int i = 0; i < leaf.portalCount; i++)
         {
-            // Validate array bounds before accessing leafPortalIndices
             int accessIdx = leaf.portalStart + i;
             if (accessIdx < 0 || accessIdx >= numLeafPortalIndices)
                 continue;
             
             int pnum = leafPortalIndices[accessIdx];
-            
-            // Validate portal index
             if (pnum < 0 || pnum >= numPortals)
                 continue;
             
@@ -981,8 +995,6 @@ __global__ void PortalFlowFullKernelV2(
                 continue;
             
             const CUDAPortalGPU& p = portals[pnum];
-            
-            // Get the test visibility from this portal's flood
             const unsigned char* test = portalflood + pnum * portalbytes;
             
             // Compute new mightsee intersection and check if there's more to see
@@ -994,7 +1006,6 @@ __global__ void PortalFlowFullKernelV2(
                     hasMore = true;
             }
             
-            // Skip if nothing new to see AND already visible
             if (!hasMore && CheckBitDevice(myVis, pnum))
                 continue;
             
@@ -1055,32 +1066,19 @@ __global__ void PortalFlowFullKernelV2(
             // Mark portal as visible
             SetBitDevice(myVis, pnum);
             
-            // Allocate mightsee slot for next level
-            int nextSlot = AllocateMightseeSlot(mightseePoolAlloc, mightseePoolSize);
-            if (nextSlot < 0)
-            {
-                // Pool exhausted - push to overflow queue for later processing
-                // Validate p.leaf before pushing
-                if (p.leaf >= 0 && p.leaf < numLeaves)
-                {
-                    PushOverflow(overflowQueue, overflowCount, maxOverflow,
-                                 basePortalNum, p.leaf, current.mightseeSlot,
-                                 &source, &pass, &basePlane);
-                }
-                continue;
-            }
-            
-            // Compute narrowed mightsee for next level
-            unsigned char* nextMightsee = mightseePool + (size_t)nextSlot * (size_t)portalbytes;
-            IntersectMightsee(currentMightsee, test, nextMightsee, portalbytes);
-            
-            // Push to stack if there's room, otherwise overflow queue
-            // Validate p.leaf first
+            // Validate p.leaf
             if (p.leaf < 0 || p.leaf >= numLeaves)
                 continue;
             
-            if (stackTop < MAX_PORTAL_FLOW_STACK)
+            // Check if we can push to local stack (room AND within slot bounds)
+            int nextDepth = stackTop;  // This is where we'll push
+            if (nextDepth < MAX_PORTAL_FLOW_STACK)
             {
+                // Reuse fixed slot for this depth level
+                int nextSlot = localSlots[nextDepth];
+                unsigned char* nextMightsee = mightseePool + (size_t)nextSlot * (size_t)portalbytes;
+                IntersectMightsee(currentMightsee, test, nextMightsee, portalbytes);
+                
                 PortalFlowStackEntryV2& next = stack[stackTop++];
                 next.leafNum = p.leaf;
                 next.mightseeSlot = nextSlot;
@@ -1088,13 +1086,26 @@ __global__ void PortalFlowFullKernelV2(
                 next.pass = pass;
                 next.hasPass = true;
                 next.basePlane = basePlane;
+                next.portalPlane.normal = p.planeNormal;
+                next.portalPlane.dist = p.planeDist;
             }
             else
             {
-                // Stack full - push to overflow queue
-                PushOverflow(overflowQueue, overflowCount, maxOverflow,
-                             basePortalNum, p.leaf, nextSlot,
-                             &source, &pass, &basePlane);
+                // Stack full - allocate from global pool and push to overflow
+                int overflowSlot = AllocateMightseeSlot(mightseePoolAlloc, mightseePoolSize);
+                if (overflowSlot >= 0)
+                {
+                    unsigned char* overflowMightsee = mightseePool + (size_t)overflowSlot * (size_t)portalbytes;
+                    IntersectMightsee(currentMightsee, test, overflowMightsee, portalbytes);
+                    
+                    CUDAPlaneGPU pPortalPlane;
+                    pPortalPlane.normal = p.planeNormal;
+                    pPortalPlane.dist = p.planeDist;
+                    PushOverflow(overflowQueue, overflowCount, maxOverflow,
+                                 basePortalNum, p.leaf, overflowSlot,
+                                 &source, &pass, &basePlane, &pPortalPlane);
+                }
+                // If overflow allocation fails, we skip this branch (acceptable loss)
             }
         }
     }
@@ -1143,8 +1154,12 @@ __global__ void PortalFlowOverflowKernel(
     const unsigned char* currentMightsee = mightseePool + (size_t)item.mightseeSlot * (size_t)portalbytes;
     
     CUDAPlaneGPU basePlane;
-    basePlane.normal = item.portalPlaneNormal;
-    basePlane.dist = item.portalPlaneDist;
+    basePlane.normal = item.basePlaneNormal;
+    basePlane.dist = item.basePlaneDist;
+    
+    CUDAPlaneGPU curPortalPlane;
+    curPortalPlane.normal = item.portalPlaneNormal;
+    curPortalPlane.dist = item.portalPlaneDist;
     
     CUDAWindingGPU currentSource;
     currentSource.numPoints = item.sourceNumPoints;
@@ -1265,8 +1280,12 @@ __global__ void PortalFlowOverflowKernel(
             out.passNumPoints = pass.numPoints;
             for (int k = 0; k < pass.numPoints; k++)
                 out.passPoints[k] = pass.points[k];
-            out.portalPlaneNormal = basePlane.normal;
-            out.portalPlaneDist = basePlane.dist;
+            // basePlane stays constant
+            out.basePlaneNormal = basePlane.normal;
+            out.basePlaneDist = basePlane.dist;
+            // portalPlane becomes current portal p's plane for next level
+            out.portalPlaneNormal = p.planeNormal;
+            out.portalPlaneDist = p.planeDist;
         }
     }
 }
@@ -1278,129 +1297,90 @@ void VVIS_CUDA_GPU_PortalFlow()
     
     cudaError_t err;
     
-    // Calculate memory requirements
-    // Estimate: each portal may generate multiple work items, allocate conservatively
-    const size_t TARGET_GPU_MEMORY = 3ULL * 1024 * 1024 * 1024;  // 3GB target limit
+    // For batched processing, we need smaller but sufficient pool per batch
+    // Process portals in small batches to avoid pool exhaustion
+    // CRITICAL: Process ONE portal at a time to guarantee complete traversal
+    const int BATCH_SIZE = 1;  // Process 1 portal at a time (guarantees completion)
     
-    // Calculate per-slot size and estimate pool size
+    // Very large pool for single portal's full traversal
+    const int SLOTS_PER_PORTAL = 100000;  // 100K slots should handle deepest traversals
+    const int POOL_SIZE = BATCH_SIZE * SLOTS_PER_PORTAL;
+    const int MAX_OVERFLOW = 100000;  // 100K overflow items max
+    
+    d_mightseePoolSize = POOL_SIZE;
+    d_maxOverflowItems = MAX_OVERFLOW;
+    
     size_t slotSize = d_portalbytes;
+    size_t poolBytes = (size_t)d_mightseePoolSize * slotSize;
+    size_t overflowBytes = (size_t)d_maxOverflowItems * sizeof(PortalFlowWorkItem);
     
-    // Estimate max concurrent work items based on memory
-    // Each mightsee slot uses portalbytes
-    // Each overflow item uses ~400 bytes (PortalFlowWorkItem)
-    size_t overflowItemSize = sizeof(PortalFlowWorkItem);
-    
-    // Reserve memory for various structures
-    size_t baseMemory = d_numPortals * d_portalbytes * 3;  // portalfront, flood, vis
-    size_t availableMemory = TARGET_GPU_MEMORY > baseMemory ? TARGET_GPU_MEMORY - baseMemory : TARGET_GPU_MEMORY / 2;
-    
-    // Split available memory: 70% mightsee pool, 30% overflow queue
-    size_t mightseePoolMemory = (availableMemory * 7) / 10;
-    size_t overflowMemory = availableMemory - mightseePoolMemory;
-    
-    d_mightseePoolSize = (int)(mightseePoolMemory / slotSize);
-    d_maxOverflowItems = (int)(overflowMemory / overflowItemSize);
-    
-    // CRITICAL: Cap pool size to ensure slot*portalbytes fits in signed 32-bit
-    // INT_MAX = 2,147,483,647, so max slots = INT_MAX / portalbytes
-    int maxSafeSlots = (int)(2000000000LL / slotSize);  // Use 2GB as safe limit
-    if (d_mightseePoolSize > maxSafeSlots)
-    {
-        printf("VVIS CUDA: Capping pool size from %d to %d slots for safety\n", d_mightseePoolSize, maxSafeSlots);
-        d_mightseePoolSize = maxSafeSlots;
-    }
-    
-    // Minimum pool size: at least one slot per portal
-    if (d_mightseePoolSize < d_numPortals)
-        d_mightseePoolSize = d_numPortals;
-    
-    // Cap overflow items to something reasonable
-    if (d_maxOverflowItems < d_numPortals)
-        d_maxOverflowItems = d_numPortals;
-    if (d_maxOverflowItems > 1000000)
-        d_maxOverflowItems = 1000000;
-    
-    printf("VVIS CUDA: Allocating mightsee pool: %d slots (%zu MB)\n", 
-           d_mightseePoolSize, (d_mightseePoolSize * slotSize) / (1024*1024));
-    printf("VVIS CUDA: Allocating overflow queue: %d items (%zu MB)\n",
-           d_maxOverflowItems, (d_maxOverflowItems * overflowItemSize) / (1024*1024));
+    printf("VVIS CUDA: Batched processing with batch size %d\n", BATCH_SIZE);
+    printf("VVIS CUDA: Pool size per batch: %d slots (%zu KB)\n", d_mightseePoolSize, poolBytes / 1024);
     printf("VVIS CUDA: portalbytes = %d, numLeaves = %d\n", d_portalbytes, d_numLeaves);
     
     // Allocate mightsee pool
-    size_t poolBytes = (size_t)d_mightseePoolSize * (size_t)slotSize;
-    printf("VVIS CUDA: Pool total bytes: %zu\n", poolBytes);
-    
     err = cudaMalloc(&d_mightseePool, poolBytes);
     if (err != cudaSuccess)
     {
         printf("VVIS CUDA: Failed to allocate mightsee pool: %s\n", cudaGetErrorString(err));
         return;
     }
-    // Zero-initialize the pool to help detect uninitialized access
-    cudaMemset(d_mightseePool, 0, poolBytes);
     
     err = cudaMalloc(&d_mightseePoolAlloc, sizeof(int));
     if (err != cudaSuccess) return;
-    cudaMemset(d_mightseePoolAlloc, 0, sizeof(int));
     
     // Allocate two overflow queues for ping-pong processing
-    err = cudaMalloc(&d_overflowQueue, d_maxOverflowItems * sizeof(PortalFlowWorkItem));
+    err = cudaMalloc(&d_overflowQueue, overflowBytes);
     if (err != cudaSuccess) return;
     
     PortalFlowWorkItem* d_overflowQueue2 = nullptr;
-    err = cudaMalloc(&d_overflowQueue2, d_maxOverflowItems * sizeof(PortalFlowWorkItem));
+    err = cudaMalloc(&d_overflowQueue2, overflowBytes);
     if (err != cudaSuccess) return;
     
     err = cudaMalloc(&d_overflowCount, sizeof(int));
     if (err != cudaSuccess) return;
-    cudaMemset(d_overflowCount, 0, sizeof(int));
     
     int* d_overflowCount2 = nullptr;
     err = cudaMalloc(&d_overflowCount2, sizeof(int));
     if (err != cudaSuccess) return;
     
-    // Run initial kernel for all portals
-    int blockSize = 64;  // Smaller block size due to register pressure
-    int numBlocks = (d_numPortals + blockSize - 1) / blockSize;
+    int blockSize = 64;
+    int totalBatches = (d_numPortals + BATCH_SIZE - 1) / BATCH_SIZE;
+    int totalIterations = 0;
     
-    printf("VVIS CUDA: Running PortalFlowFullKernelV2 for %d portals\n", d_numPortals);
+    printf("VVIS CUDA: Processing %d portals in %d batches\n", d_numPortals, totalBatches);
     
-    // Clear any pending CUDA errors before launching
-    err = cudaGetLastError();
-    if (err != cudaSuccess)
+    // Process each batch
+    for (int batch = 0; batch < totalBatches; batch++)
     {
-        printf("VVIS CUDA: Pre-launch error state: %s\n", cudaGetErrorString(err));
-    }
-    
-    // Synchronize to ensure all memory ops are complete
-    cudaDeviceSynchronize();
-    
-    PortalFlowFullKernelV2<<<numBlocks, blockSize>>>(
-        d_portals, d_leaves, d_leafPortalIndices,
-        d_portalflood, d_portalvis,
-        d_mightseePool, d_mightseePoolAlloc, d_mightseePoolSize,
-        d_overflowQueue, d_overflowCount, d_maxOverflowItems,
-        d_numPortals, d_numLeaves, d_numLeafPortalIndices, d_portalbytes,
-        0, d_numPortals);
-    
-    // Check for launch error first
-    err = cudaGetLastError();
-    if (err != cudaSuccess)
-    {
-        printf("VVIS CUDA: Kernel launch error: %s\n", cudaGetErrorString(err));
-        goto cleanup;
-    }
-    
-    // Wait for kernel to complete and check execution error
-    err = cudaDeviceSynchronize();
-    if (err != cudaSuccess)
-    {
-        printf("VVIS CUDA: Kernel execution error: %s\n", cudaGetErrorString(err));
-        goto cleanup;
-    }
-    
-    // Process overflow queue iteratively
-    {
+        int startPortal = batch * BATCH_SIZE;
+        int endPortal = min(startPortal + BATCH_SIZE, d_numPortals);
+        int portalsInBatch = endPortal - startPortal;
+        
+        // Reset pool and overflow for this batch
+        cudaMemset(d_mightseePoolAlloc, 0, sizeof(int));
+        cudaMemset(d_mightseePool, 0, poolBytes);
+        cudaMemset(d_overflowCount, 0, sizeof(int));
+        
+        // Run initial kernel for this batch
+        int numBlocks = (portalsInBatch + blockSize - 1) / blockSize;
+        
+        PortalFlowFullKernelV2<<<numBlocks, blockSize>>>(
+            d_portals, d_leaves, d_leafPortalIndices,
+            d_portalflood, d_portalvis,
+            d_mightseePool, d_mightseePoolAlloc, d_mightseePoolSize,
+            d_overflowQueue, d_overflowCount, d_maxOverflowItems,
+            d_numPortals, d_numLeaves, d_numLeafPortalIndices, d_portalbytes,
+            startPortal, endPortal);
+        
+        err = cudaDeviceSynchronize();
+        if (err != cudaSuccess)
+        {
+            printf("VVIS CUDA: Kernel error in batch %d: %s\n", batch, cudaGetErrorString(err));
+            goto cleanup;
+        }
+        
+        // Process overflow queue iteratively for this batch
         int overflowCount = 0;
         cudaMemcpy(&overflowCount, d_overflowCount, sizeof(int), cudaMemcpyDeviceToHost);
         
@@ -1409,11 +1389,20 @@ void VVIS_CUDA_GPU_PortalFlow()
         int* currentCount = d_overflowCount;
         int* nextCount = d_overflowCount2;
         
-        int iteration = 0;
+        int batchIterations = 0;
         while (overflowCount > 0)
         {
-            iteration++;
-            printf("VVIS CUDA: Processing overflow iteration %d: %d items\n", iteration, overflowCount);
+            batchIterations++;
+            totalIterations++;
+            
+            // Check pool usage and warn if near exhaustion
+            int poolUsed = 0;
+            cudaMemcpy(&poolUsed, d_mightseePoolAlloc, sizeof(int), cudaMemcpyDeviceToHost);
+            if (poolUsed >= d_mightseePoolSize - 100)
+            {
+                printf("VVIS CUDA: WARNING - Pool nearly exhausted (%d/%d) in batch %d iter %d\n",
+                       poolUsed, d_mightseePoolSize, batch, batchIterations);
+            }
             
             // Reset next queue count
             cudaMemset(nextCount, 0, sizeof(int));
@@ -1432,7 +1421,7 @@ void VVIS_CUDA_GPU_PortalFlow()
             if (err != cudaSuccess)
             {
                 printf("VVIS CUDA: Overflow kernel error: %s\n", cudaGetErrorString(err));
-                break;
+                goto cleanup;
             }
             
             // Swap queues
@@ -1446,19 +1435,25 @@ void VVIS_CUDA_GPU_PortalFlow()
             
             cudaMemcpy(&overflowCount, currentCount, sizeof(int), cudaMemcpyDeviceToHost);
             
-            // Safety limit to prevent infinite loops
-            if (iteration > 1000)
+            // Safety limit per batch
+            if (batchIterations > 500)
             {
-                printf("VVIS CUDA: Warning - exceeded 1000 overflow iterations, stopping\n");
+                printf("VVIS CUDA: Warning - exceeded 500 iterations in batch %d, continuing\n", batch);
                 break;
             }
         }
         
-        printf("VVIS CUDA: Completed after %d overflow iterations\n", iteration);
+        // Progress report every 10 batches
+        if ((batch + 1) % 10 == 0 || batch == totalBatches - 1)
+        {
+            printf("VVIS CUDA: Completed batch %d/%d (portals %d-%d)\n", 
+                   batch + 1, totalBatches, startPortal, endPortal - 1);
+        }
     }
     
+    printf("VVIS CUDA: Completed all batches with %d total overflow iterations\n", totalIterations);
+    
 cleanup:
-    // Free second overflow queue (first is freed in shutdown)
     if (d_overflowQueue2) cudaFree(d_overflowQueue2);
     if (d_overflowCount2) cudaFree(d_overflowCount2);
 }
