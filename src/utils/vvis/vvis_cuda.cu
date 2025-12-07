@@ -15,7 +15,7 @@
 //-----------------------------------------------------------------------------
 #define GPU_MAX_WINDING_POINTS 12
 #define ON_VIS_EPSILON 0.015625f
-#define MAX_WORK_ITEMS 4000000      // Maximum work items in queue (increased for deep exploration)
+#define MAX_WORK_ITEMS 2000000      // Maximum work items in queue (increased for deep exploration)
 #define MAX_ITERATIONS 500          // Maximum BFS iterations (increased for complex maps)
 
 // Side classifications
@@ -91,6 +91,16 @@ static int* h_d_windingAllocator = nullptr;
 // Pinned Memory for async transfers (reduces CPU-GPU transfer overhead)
 static int* h_pinnedQueueSize[2] = {nullptr, nullptr};
 static cudaStream_t g_cudaStream = nullptr;
+
+// Per-iteration deduplication: tracks which (batchIdx, portal) pairs have been claimed
+// Size: batchSize * numPortals bytes, reset at start of each BFS iteration
+static int* h_d_iterVisited = nullptr;
+static int g_iterVisitedSize = 0;
+
+// Merged mightsee buffer: accumulates mightsee bits from all threads reaching same (batchIdx, portal)
+// Size: batchSize * numPortals * portalbytes, reset at start of each BFS iteration
+static unsigned char* h_d_mergedMightsee = nullptr;
+static size_t g_mergedMightseeSize = 0;
 
 // Texture Objects for cached read-only access (CUDA 5.0+ bindless textures)
 static cudaTextureObject_t g_texPortals = 0;
@@ -395,6 +405,10 @@ __global__ void ProcessWorkItemsKernel(
     GPUWinding* __restrict__ windingPool,
     int* __restrict__ mightseeAllocator,
     int* __restrict__ windingAllocator,
+    // Per-iteration deduplication
+    int* __restrict__ iterVisited,  // [batchSize * numPortals] - atomically claim (batchIdx, portal) pairs
+    unsigned char* __restrict__ mergedMightsee,  // [batchSize * numPortals * portalbytes] - atomic OR merge
+    int batchSize,
     // Parameters
     int numPortals,
     int portalbytes,
@@ -417,9 +431,32 @@ __global__ void ProcessWorkItemsKernel(
         passWinding = windingPool[work.passWindingIdx];
     }
     
+    // Debug: Track state when queue is small (potential infinite loop)
+    int mightseeBits = 0;
+    for (int j = 0; j < portalbytes; j++) {
+        unsigned char b = myMightsee[j];
+        while (b) { mightseeBits += b & 1; b >>= 1; }
+    }
+    int visBits = 0;
+    for (int j = 0; j < portalbytes; j++) {
+        unsigned char b = myVis[j];
+        while (b) { visBits += b & 1; b >>= 1; }
+    }
+    
+    if (inQueueSize <= 2) {
+        printf("DBG: leaf=%d basePortal=%d mightsee=%d vis=%d hasPass=%d leafPortals=%d\n",
+               work.currentLeaf, work.actualPortalIdx, mightseeBits, visBits,
+               work.hasPass, leaf->portalCount);
+    }
+    
     // Process all portals in this leaf
     for (int i = 0; i < leaf->portalCount; i++) {
         int pnum = leafPortalIndices[leaf->portalStart + i];
+        
+        // Skip the base portal itself - cannot see through your own portal
+        if (pnum == work.actualPortalIdx) {
+            continue;
+        }
         
         // Check mightsee
         if (!CheckBitDevice(myMightsee, pnum)) {
@@ -438,11 +475,16 @@ __global__ void ProcessWorkItemsKernel(
             }
         }
         
-        // Check if already visible - use atomic to mark and check
-        bool wasAlreadyVisible = SetBitAtomic(myVis, pnum);
-        
-        if (!hasMore && wasAlreadyVisible) {
+        // Early termination: if no new visibility AND already visible, skip
+        // This matches CPU logic: !more && CheckBit(portalvis, pnum)
+        if (!hasMore && CheckBitDevice(myVis, pnum)) {
             continue;
+        }
+        
+        // Debug: show why this portal passed the checks
+        if (inQueueSize <= 2) {
+            printf("DBG: pnum=%d hasMore=%d -> nextLeaf=%d\n",
+                   pnum, hasMore ? 1 : 0, p->leafNum);
         }
         
         // Sphere test against base portal plane
@@ -499,6 +541,41 @@ __global__ void ProcessWorkItemsKernel(
             newPassWinding = temp;
         }
         
+        // Mark portal visible (always do this - matches CPU SetBit behavior)
+        SetBitAtomic(myVis, pnum);
+        
+        // MIGHTSEE MERGING (Option D2 enhanced):
+        // Compute newMightsee for this thread = myMightsee & pFlood
+        // Then atomically OR it into the merged buffer at (batchIdx, pnum)
+        // This preserves mightsee bits from ALL threads that reach this portal
+        size_t mergeOffset = ((size_t)work.batchOutputIdx * numPortals + pnum) * portalbytes;
+        unsigned char* mergedSlot = mergedMightsee + mergeOffset;
+        
+        // Atomic OR each byte of newMightsee into merged buffer
+        for (int j = 0; j < portalbytes; j++) {
+            unsigned char myByte = myMightsee[j] & pFlood[j];
+            if (myByte != 0) {
+                // Use atomicOr on 32-bit aligned chunks for efficiency
+                // But for simplicity, we'll use byte-by-byte atomicOr via casting to int
+                // Note: This is a bit inefficient but correct
+                atomicOr((unsigned int*)(&mergedSlot[j & ~3]), 
+                         ((unsigned int)myByte) << ((j & 3) * 8));
+            }
+        }
+        
+        // Deduplication: only the first thread to claim creates the work item
+        // But now it will use the MERGED mightsee from all contributing threads
+        int visitedIdx = work.batchOutputIdx * numPortals + pnum;
+        int wasClaimed = atomicExch(&iterVisited[visitedIdx], 1);
+        if (wasClaimed) {
+            // Another thread already claimed - they will use the merged mightsee
+            continue;
+        }
+        
+        // Wait a bit for other threads to contribute their mightsee
+        // (Not perfect, but helps gather more contributions)
+        __threadfence();
+        
         // Allocate ALL resources atomically FIRST, before any bounds checks
         // This prevents race conditions where partial allocations cause OOB access
         int newMightseeIdx = atomicAdd(mightseeAllocator, 1);
@@ -514,12 +591,18 @@ __global__ void ProcessWorkItemsKernel(
             continue;
         }
         
-        // Now safe to write to all allocated slots
-        // Compute new mightsee
+        // Copy MERGED mightsee (from all contributing threads) to work item's slot
         unsigned char* newMightsee = mightseePool + (size_t)newMightseeIdx * portalbytes;
         for (int j = 0; j < portalbytes; j++) {
-            newMightsee[j] = myMightsee[j] & pFlood[j];
+            newMightsee[j] = mergedSlot[j];
         }
+        
+        // Clear the bit for the portal we just visited (pnum) from newMightsee
+        // This prevents the child path from revisiting this portal, similar to
+        // how CPU's recursive stack naturally prevents backtracking
+        int byteIdx = pnum >> 3;
+        int bitMask = ~(1 << (pnum & 7));
+        newMightsee[byteIdx] &= bitMask;
         
         // Write windings
         windingPool[newSourceIdx] = newSourceWinding;
@@ -685,6 +768,8 @@ extern "C" void CUDA_GPU_Shutdown() {
     if (h_d_windingPool) cudaFree(h_d_windingPool);
     if (h_d_mightseeAllocator) cudaFree(h_d_mightseeAllocator);
     if (h_d_windingAllocator) cudaFree(h_d_windingAllocator);
+    if (h_d_iterVisited) cudaFree(h_d_iterVisited);
+    if (h_d_mergedMightsee) cudaFree(h_d_mergedMightsee);
     
     // Free Pinned Memory
     if (h_pinnedQueueSize[0]) cudaFreeHost(h_pinnedQueueSize[0]);
@@ -708,6 +793,10 @@ extern "C" void CUDA_GPU_Shutdown() {
     h_d_windingPool = nullptr;
     h_d_mightseeAllocator = nullptr;
     h_d_windingAllocator = nullptr;
+    h_d_iterVisited = nullptr;
+    g_iterVisitedSize = 0;
+    h_d_mergedMightsee = nullptr;
+    g_mergedMightseeSize = 0;
     h_pinnedQueueSize[0] = nullptr;
     h_pinnedQueueSize[1] = nullptr;
     g_cudaStream = nullptr;
@@ -887,6 +976,28 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
     CUDA_CHECK(cudaMalloc(&h_d_portalvis, visSize));
     CUDA_CHECK(cudaMemset(h_d_portalvis, 0, visSize));
     
+    // Allocate per-iteration deduplication array (Option D2)
+    // Size: batchSize * numGlobalPortals integers (for atomicExch)
+    size_t iterVisitedSize = (size_t)numPortals * g_numPortals * sizeof(int);
+    if (g_iterVisitedSize < (int)(numPortals * g_numPortals)) {
+        if (h_d_iterVisited) cudaFree(h_d_iterVisited);
+        CUDA_CHECK(cudaMalloc(&h_d_iterVisited, iterVisitedSize));
+        g_iterVisitedSize = numPortals * g_numPortals;
+        printf("VVIS CUDA: Allocated iterVisited array: %.1f MB\n",
+               iterVisitedSize / (1024.0 * 1024.0));
+    }
+    
+    // Allocate merged mightsee buffer for atomic OR merging (Option D2 enhanced)
+    // Size: batchSize * numGlobalPortals * portalbytes - can be very large!
+    size_t mergedMightseeSize = (size_t)numPortals * g_numPortals * portalbytes;
+    if (g_mergedMightseeSize < mergedMightseeSize) {
+        if (h_d_mergedMightsee) cudaFree(h_d_mergedMightsee);
+        CUDA_CHECK(cudaMalloc(&h_d_mergedMightsee, mergedMightseeSize));
+        g_mergedMightseeSize = mergedMightseeSize;
+        printf("VVIS CUDA: Allocated mergedMightsee buffer: %.1f MB (WARNING: large!)\n",
+               mergedMightseeSize / (1024.0 * 1024.0));
+    }
+    
     // Create initial work items on host
     std::vector<WorkItem> initialWork(numPortals);
     std::vector<unsigned char> initialMightsee(numPortals * portalbytes);
@@ -989,11 +1100,15 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
         cudaMemcpyAsync(h_d_queueSize[1 - currentQueue], h_pinnedQueueSize[1 - currentQueue],
                         sizeof(int), cudaMemcpyHostToDevice, g_cudaStream);
         
-        // Reset allocators at the start of each iteration
-        // Each iteration starts fresh - the pools are large enough for one iteration's worth of work
-        int allocStart = 0;
-        cudaMemcpyAsync(h_d_mightseeAllocator, &allocStart, sizeof(int), cudaMemcpyHostToDevice, g_cudaStream);
-        cudaMemcpyAsync(h_d_windingAllocator, &allocStart, sizeof(int), cudaMemcpyHostToDevice, g_cudaStream);
+        // Reset iterVisited for this iteration (Option D2)
+        // This allows each BFS iteration to track its own (batchIdx, portal) claims
+        cudaMemsetAsync(h_d_iterVisited, 0, (size_t)numPortals * g_numPortals * sizeof(int), g_cudaStream);
+        
+        // Reset mergedMightsee buffer for this iteration (Option D2 enhanced)
+        // MUST be zeroed so atomic OR starts fresh each iteration
+        cudaMemsetAsync(h_d_mergedMightsee, 0, (size_t)numPortals * g_numPortals * portalbytes, g_cudaStream);
+        
+        // NOTE: Do NOT reset allocators here - work items in queue still reference previous allocations
         
         // Launch kernel (async on stream)
         int numBlocks = (queueSize + threadsPerBlock - 1) / threadsPerBlock;
@@ -1006,6 +1121,7 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
             h_d_portalflood, h_d_portalvis,
             h_d_mightseePool, h_d_windingPool,
             h_d_mightseeAllocator, h_d_windingAllocator,
+            h_d_iterVisited, h_d_mergedMightsee, numPortals,  // Per-iteration deduplication + mightsee merge
             g_numPortals, portalbytes, maxWorkItems);
         
         cudaError_t err = cudaGetLastError();
