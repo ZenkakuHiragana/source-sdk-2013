@@ -92,6 +92,11 @@ static int* h_d_windingAllocator = nullptr;
 static int* h_pinnedQueueSize[2] = {nullptr, nullptr};
 static cudaStream_t g_cudaStream = nullptr;
 
+// Texture Objects for cached read-only access (CUDA 5.0+ bindless textures)
+static cudaTextureObject_t g_texPortals = 0;
+static cudaTextureObject_t g_texWindingPoints = 0;
+static cudaTextureObject_t g_texPortalflood = 0;
+
 static int g_numPortals = 0;
 static int g_numLeafs = 0;
 static int g_portalbytes = 0;
@@ -168,13 +173,35 @@ __device__ __forceinline__ bool SetBitAtomic(unsigned char* bits, int bitNum) {
 }
 
 //-----------------------------------------------------------------------------
-// Load winding from global memory
+// Read-only cache helper using __ldg() intrinsic
+// Uses texture/read-only cache for better random access performance
 //-----------------------------------------------------------------------------
-__device__ void LoadWinding(GPUWinding* winding, const GPUPortal* portal,
-                            const float3* windingPoints) {
-    winding->numPoints = portal->windingNumPoints;
-    for (int i = 0; i < portal->windingNumPoints && i < GPU_MAX_WINDING_POINTS; i++) {
-        winding->points[i] = windingPoints[portal->windingStart + i];
+__device__ __forceinline__ float3 ldg_float3(const float3* __restrict__ ptr) {
+    float3 result;
+    result.x = __ldg(&ptr->x);
+    result.y = __ldg(&ptr->y);
+    result.z = __ldg(&ptr->z);
+    return result;
+}
+
+__device__ __forceinline__ int ldg_int(const int* __restrict__ ptr) {
+    return __ldg(ptr);
+}
+
+__device__ __forceinline__ float ldg_float(const float* __restrict__ ptr) {
+    return __ldg(ptr);
+}
+
+//-----------------------------------------------------------------------------
+// Load winding from global memory (using read-only cache)
+//-----------------------------------------------------------------------------
+__device__ void LoadWinding(GPUWinding* winding, const GPUPortal* __restrict__ portal,
+                            const float3* __restrict__ windingPoints) {
+    int numPoints = __ldg(&portal->windingNumPoints);
+    int start = __ldg(&portal->windingStart);
+    winding->numPoints = numPoints;
+    for (int i = 0; i < numPoints && i < GPU_MAX_WINDING_POINTS; i++) {
+        winding->points[i] = ldg_float3(&windingPoints[start + i]);
     }
 }
 
@@ -351,23 +378,23 @@ __device__ bool ClipToSeparatorsDevice(
 //-----------------------------------------------------------------------------
 __global__ void ProcessWorkItemsKernel(
     // Input queue
-    WorkItem* inQueue,
+    WorkItem* __restrict__ inQueue,
     int inQueueSize,
     // Output queue
-    WorkItem* outQueue,
-    int* outQueueSize,
-    // Portal and leaf data
-    GPUPortal* portals,
-    float3* windingPoints,
-    GPULeaf* leafs,
-    int* leafPortalIndices,
-    unsigned char* portalflood,
-    unsigned char* portalvis,
+    WorkItem* __restrict__ outQueue,
+    int* __restrict__ outQueueSize,
+    // Portal and leaf data (read-only, use __restrict__ for optimization)
+    const GPUPortal* __restrict__ portals,
+    const float3* __restrict__ windingPoints,
+    const GPULeaf* __restrict__ leafs,
+    const int* __restrict__ leafPortalIndices,
+    const unsigned char* __restrict__ portalflood,
+    unsigned char* __restrict__ portalvis,
     // Pools
-    unsigned char* mightseePool,
-    GPUWinding* windingPool,
-    int* mightseeAllocator,
-    int* windingAllocator,
+    unsigned char* __restrict__ mightseePool,
+    GPUWinding* __restrict__ windingPool,
+    int* __restrict__ mightseeAllocator,
+    int* __restrict__ windingAllocator,
     // Parameters
     int numPortals,
     int portalbytes,
@@ -377,7 +404,7 @@ __global__ void ProcessWorkItemsKernel(
     if (idx >= inQueueSize) return;
     
     WorkItem& work = inQueue[idx];
-    GPULeaf* leaf = &leafs[work.currentLeaf];
+    const GPULeaf* leaf = &leafs[work.currentLeaf];
     
     // Get my mightsee and portalvis (cast to size_t to prevent overflow)
     unsigned char* myMightsee = mightseePool + (size_t)work.mightseeIdx * portalbytes;
@@ -399,8 +426,8 @@ __global__ void ProcessWorkItemsKernel(
             continue;
         }
         
-        GPUPortal* p = &portals[pnum];
-        unsigned char* pFlood = portalflood + (size_t)pnum * portalbytes;
+        const GPUPortal* p = &portals[pnum];
+        const unsigned char* pFlood = portalflood + (size_t)pnum * portalbytes;
         
         // Quick check: does this portal's flood add anything new to our visibility?
         bool hasMore = false;
@@ -437,7 +464,7 @@ __global__ void ProcessWorkItemsKernel(
         }
         
         // Sphere test for source against this portal's backplane
-        GPUPortal* basePortal = &portals[work.actualPortalIdx];
+        const GPUPortal* basePortal = &portals[work.actualPortalIdx];
         d = dot(basePortal->origin, p->planeNormal) - p->planeDist;
         if (d > basePortal->radius) {
             continue;
@@ -635,6 +662,14 @@ extern "C" bool CUDA_GPU_Init() {
 extern "C" void CUDA_GPU_Shutdown() {
     if (!g_cudaInitialized) return;
     
+    // Destroy texture objects first
+    if (g_texPortals) cudaDestroyTextureObject(g_texPortals);
+    if (g_texWindingPoints) cudaDestroyTextureObject(g_texWindingPoints);
+    if (g_texPortalflood) cudaDestroyTextureObject(g_texPortalflood);
+    g_texPortals = 0;
+    g_texWindingPoints = 0;
+    g_texPortalflood = 0;
+    
     if (h_d_portals) cudaFree(h_d_portals);
     if (h_d_windingPoints) cudaFree(h_d_windingPoints);
     if (h_d_leafs) cudaFree(h_d_leafs);
@@ -704,6 +739,7 @@ extern "C" bool CUDA_GPU_UploadPortals(
     CUDA_CHECK(cudaMalloc(&h_d_windingPoints, windingSize));
     CUDA_CHECK(cudaMemcpy(h_d_windingPoints, windingPoints, windingSize, cudaMemcpyHostToDevice));
     
+    // Note: __ldg() intrinsic in kernel provides read-only cache benefits
     printf("VVIS CUDA: Uploaded %d portals, %d winding points\n", numPortals, numWindingPoints);
     return true;
 }
