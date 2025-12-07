@@ -15,7 +15,7 @@
 //-----------------------------------------------------------------------------
 #define GPU_MAX_WINDING_POINTS 12
 #define ON_VIS_EPSILON 0.015625f
-#define MAX_WORK_ITEMS 2000000      // Maximum work items in queue (increased for deep exploration)
+#define MAX_WORK_ITEMS 4000000      // Maximum work items in queue (increased for deep exploration)
 #define MAX_ITERATIONS 500          // Maximum BFS iterations (increased for complex maps)
 
 // Side classifications
@@ -375,9 +375,9 @@ __global__ void ProcessWorkItemsKernel(
     WorkItem& work = inQueue[idx];
     GPULeaf* leaf = &leafs[work.currentLeaf];
     
-    // Get my mightsee and portalvis
-    unsigned char* myMightsee = mightseePool + work.mightseeIdx * portalbytes;
-    unsigned char* myVis = portalvis + work.batchOutputIdx * portalbytes;
+    // Get my mightsee and portalvis (cast to size_t to prevent overflow)
+    unsigned char* myMightsee = mightseePool + (size_t)work.mightseeIdx * portalbytes;
+    unsigned char* myVis = portalvis + (size_t)work.batchOutputIdx * portalbytes;
     
     // Get source winding
     GPUWinding sourceWinding = windingPool[work.sourceWindingIdx];
@@ -396,7 +396,7 @@ __global__ void ProcessWorkItemsKernel(
         }
         
         GPUPortal* p = &portals[pnum];
-        unsigned char* pFlood = portalflood + pnum * portalbytes;
+        unsigned char* pFlood = portalflood + (size_t)pnum * portalbytes;
         
         // Quick check: does this portal's flood add anything new to our visibility?
         bool hasMore = false;
@@ -468,34 +468,33 @@ __global__ void ProcessWorkItemsKernel(
             newPassWinding = temp;
         }
         
-        // Allocate new mightsee
+        // Allocate ALL resources atomically FIRST, before any bounds checks
+        // This prevents race conditions where partial allocations cause OOB access
         int newMightseeIdx = atomicAdd(mightseeAllocator, 1);
-        if (newMightseeIdx >= maxWorkItems) {
-            continue;  // Out of pool space
+        int newSourceIdx = atomicAdd(windingAllocator, 2);
+        int newWorkIdx = atomicAdd(outQueueSize, 1);
+        int newPassIdx = newSourceIdx + 1;
+        
+        // Check ALL bounds AFTER all allocations
+        // If any fails, we waste slots but avoid illegal memory access
+        if (newMightseeIdx >= maxWorkItems ||
+            newSourceIdx + 1 >= maxWorkItems * 2 ||
+            newWorkIdx >= maxWorkItems) {
+            continue;
         }
         
+        // Now safe to write to all allocated slots
         // Compute new mightsee
-        unsigned char* newMightsee = mightseePool + newMightseeIdx * portalbytes;
+        unsigned char* newMightsee = mightseePool + (size_t)newMightseeIdx * portalbytes;
         for (int j = 0; j < portalbytes; j++) {
             newMightsee[j] = myMightsee[j] & pFlood[j];
         }
         
-        // Allocate windings
-        int newSourceIdx = atomicAdd(windingAllocator, 2);
-        if (newSourceIdx + 1 >= maxWorkItems * 2) {
-            continue;  // Out of pool space
-        }
-        int newPassIdx = newSourceIdx + 1;
-        
+        // Write windings
         windingPool[newSourceIdx] = newSourceWinding;
         windingPool[newPassIdx] = newPassWinding;
         
-        // Create new work item
-        int newWorkIdx = atomicAdd(outQueueSize, 1);
-        if (newWorkIdx >= maxWorkItems) {
-            continue;  // Queue full
-        }
-        
+        // Write work item
         WorkItem& newWork = outQueue[newWorkIdx];
         newWork.batchOutputIdx = work.batchOutputIdx;
         newWork.actualPortalIdx = work.actualPortalIdx;
