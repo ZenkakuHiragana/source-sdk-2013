@@ -88,6 +88,10 @@ static GPUWinding* h_d_windingPool = nullptr;
 static int* h_d_mightseeAllocator = nullptr;
 static int* h_d_windingAllocator = nullptr;
 
+// Pinned Memory for async transfers (reduces CPU-GPU transfer overhead)
+static int* h_pinnedQueueSize[2] = {nullptr, nullptr};
+static cudaStream_t g_cudaStream = nullptr;
+
 static int g_numPortals = 0;
 static int g_numLeafs = 0;
 static int g_portalbytes = 0;
@@ -615,6 +619,15 @@ extern "C" bool CUDA_GPU_Init() {
     printf("VVIS CUDA: Using %s (%.1f GB VRAM)\n", 
            prop.name, prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0));
     
+    // Allocate Pinned Memory for async queue size transfers
+    CUDA_CHECK(cudaHostAlloc(&h_pinnedQueueSize[0], sizeof(int), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_pinnedQueueSize[1], sizeof(int), cudaHostAllocDefault));
+    
+    // Create CUDA Stream for async operations
+    CUDA_CHECK(cudaStreamCreate(&g_cudaStream));
+    
+    printf("VVIS CUDA: Pinned memory and stream initialized\n");
+    
     g_cudaInitialized = true;
     return true;
 }
@@ -638,6 +651,13 @@ extern "C" void CUDA_GPU_Shutdown() {
     if (h_d_mightseeAllocator) cudaFree(h_d_mightseeAllocator);
     if (h_d_windingAllocator) cudaFree(h_d_windingAllocator);
     
+    // Free Pinned Memory
+    if (h_pinnedQueueSize[0]) cudaFreeHost(h_pinnedQueueSize[0]);
+    if (h_pinnedQueueSize[1]) cudaFreeHost(h_pinnedQueueSize[1]);
+    
+    // Destroy Stream
+    if (g_cudaStream) cudaStreamDestroy(g_cudaStream);
+    
     h_d_portals = nullptr;
     h_d_windingPoints = nullptr;
     h_d_leafs = nullptr;
@@ -653,6 +673,9 @@ extern "C" void CUDA_GPU_Shutdown() {
     h_d_windingPool = nullptr;
     h_d_mightseeAllocator = nullptr;
     h_d_windingAllocator = nullptr;
+    h_pinnedQueueSize[0] = nullptr;
+    h_pinnedQueueSize[1] = nullptr;
+    g_cudaStream = nullptr;
     
     cudaDeviceReset();
     g_cudaInitialized = false;
@@ -910,24 +933,36 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
     CUDA_CHECK(cudaMalloc(&d_portalMapping, numPortals * sizeof(int)));
     CUDA_CHECK(cudaMemcpy(d_portalMapping, portalIndices, numPortals * sizeof(int), cudaMemcpyHostToDevice));
     
-    // BFS loop
+    // BFS loop with async transfers using Pinned Memory and Stream
     int currentQueue = 0;
     int iteration = 0;
+    int threadsPerBlock = 128;
+    
+    // Initialize pinned queue sizes
+    *h_pinnedQueueSize[0] = numPortals;
+    *h_pinnedQueueSize[1] = 0;
     
     while (iteration < MAX_ITERATIONS) {
-        // Get current queue size
-        CUDA_CHECK(cudaMemcpy(&queueSize, h_d_queueSize[currentQueue], sizeof(int), cudaMemcpyDeviceToHost));
+        // Read queue size from pinned memory (was copied async in previous iteration)
+        queueSize = *h_pinnedQueueSize[currentQueue];
         
         if (queueSize == 0) break;
         
-        // Clear output queue size
-        CUDA_CHECK(cudaMemcpy(h_d_queueSize[1 - currentQueue], &zero, sizeof(int), cudaMemcpyHostToDevice));
+        // Clear output queue size on device (async)
+        *h_pinnedQueueSize[1 - currentQueue] = 0;
+        cudaMemcpyAsync(h_d_queueSize[1 - currentQueue], h_pinnedQueueSize[1 - currentQueue],
+                        sizeof(int), cudaMemcpyHostToDevice, g_cudaStream);
         
-        // Launch kernel
-        int threadsPerBlock = 128;
+        // Reset allocators at the start of each iteration
+        // Each iteration starts fresh - the pools are large enough for one iteration's worth of work
+        int allocStart = 0;
+        cudaMemcpyAsync(h_d_mightseeAllocator, &allocStart, sizeof(int), cudaMemcpyHostToDevice, g_cudaStream);
+        cudaMemcpyAsync(h_d_windingAllocator, &allocStart, sizeof(int), cudaMemcpyHostToDevice, g_cudaStream);
+        
+        // Launch kernel (async on stream)
         int numBlocks = (queueSize + threadsPerBlock - 1) / threadsPerBlock;
         
-        ProcessWorkItemsKernel<<<numBlocks, threadsPerBlock>>>(
+        ProcessWorkItemsKernel<<<numBlocks, threadsPerBlock, 0, g_cudaStream>>>(
             h_d_workQueue[currentQueue], queueSize,
             h_d_workQueue[1 - currentQueue], h_d_queueSize[1 - currentQueue],
             h_d_portals, h_d_windingPoints,
@@ -945,7 +980,13 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
             return false;
         }
         
-        err = cudaDeviceSynchronize();
+        // Async copy next queue size from device to pinned memory
+        // This will complete after kernel finishes (stream ordering)
+        cudaMemcpyAsync(h_pinnedQueueSize[1 - currentQueue], h_d_queueSize[1 - currentQueue],
+                        sizeof(int), cudaMemcpyDeviceToHost, g_cudaStream);
+        
+        // Synchronize stream (wait for kernel and memcpy to complete)
+        err = cudaStreamSynchronize(g_cudaStream);
         if (err != cudaSuccess) {
             snprintf(g_lastError, sizeof(g_lastError),
                      "BFS kernel execution failed: %s", cudaGetErrorString(err));
@@ -958,13 +999,11 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
         iteration++;
         
         // Progress report every 10 iterations
-        if (iteration % 10 == 0) {
-            int newQueueSize;
-            CUDA_CHECK(cudaMemcpy(&newQueueSize, h_d_queueSize[currentQueue], sizeof(int), cudaMemcpyDeviceToHost));
 #ifdef DEBUG
-            printf("  BFS iteration %d: queue size %d\n", iteration, newQueueSize);
-#endif
+        if (iteration % 10 == 0) {
+            printf("  BFS iteration %d: queue size %d\n", iteration, *h_pinnedQueueSize[currentQueue]);
         }
+#endif
     }
 #ifdef DEBUG
     printf("  BFS completed in %d iterations\n", iteration);
