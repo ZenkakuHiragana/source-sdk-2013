@@ -650,4 +650,53 @@ void AddBrushesForRayTrace( void )
 			g_RtEnv.AddTriangle ( TRACE_ID_SKY, points[0], points[j - 1], points[j], fullCoverage );
 		}
 	}
+
+	// Add all BSP faces with their face index as triangle ID
+	// This enables GPU ambient lighting to map back to face lightmaps
+	for ( int faceIdx = 0; faceIdx < numfaces; faceIdx++ )
+	{
+		dface_t *face = &g_pFaces[faceIdx];
+		
+		// Skip displacement faces (handled separately)
+		if ( face->dispinfo != -1 )
+			continue;
+			
+		// Skip sky faces (already added above)
+		texinfo_t *tx = &texinfo[face->texinfo];
+		if ( tx->flags & SURF_SKY )
+			continue;
+			
+		// Skip faces with no lightmap
+		if ( tx->flags & SURF_NOLIGHT )
+			continue;
+			
+		// Skip faces with no edges
+		if ( face->numedges < 3 )
+			continue;
+			
+		Vector points[MAX_POINTS_ON_WINDING];
+		
+		for ( int j = 0; j < face->numedges && j < MAX_POINTS_ON_WINDING; j++ )
+		{
+			int surfEdge = dsurfedges[face->firstedge + j];
+			unsigned short v;
+
+			if (surfEdge < 0)
+				v = dedges[-surfEdge].v[1];
+			else
+				v = dedges[surfEdge].v[0];
+
+			dvertex_t *dv = &dvertexes[v];
+			points[j] = dv->point;
+		}
+
+		// Triangulate the face and add with face index as ID
+		for ( int j = 2; j < face->numedges; j++ )
+		{
+			Vector fullCoverage;
+			fullCoverage.x = 1.0f;
+			// Use faceIdx as the triangle ID for GPU face lookup
+			g_RtEnv.AddTriangle ( faceIdx, points[0], points[j - 1], points[j], fullCoverage );
+		}
+	}
 }

@@ -67,6 +67,19 @@ struct CUDALightResultGPU {
     float3 color;
 };
 
+// ColorRGBExp32 format (matches Source Engine)
+struct ColorRGBExp32GPU {
+    unsigned char r, g, b;
+    signed char exponent;
+};
+
+// Face info for lightmap lookup
+struct GPUFaceInfoAmbient {
+    int lightofs;       // offset into lightdata
+    int smax, tmax;     // lightmap dimensions
+    int triangleID;     // maps from KD-tree triangle to face
+};
+
 //-----------------------------------------------------------------------------
 // Device memory pointers
 //-----------------------------------------------------------------------------
@@ -81,6 +94,14 @@ static int g_numKDNodes = 0;
 static int g_numTriangles = 0;
 static int g_numTriangleIndices = 0;
 static int g_numLights = 0;
+
+// Device pointers for ambient data
+static ColorRGBExp32GPU* g_d_lightdata = nullptr;
+static GPUFaceInfoAmbient* g_d_faceInfo = nullptr;
+static int* g_d_triangleToFaceMap = nullptr;
+static int g_numFaces = 0;
+static int g_lightdataSize = 0;
+static int g_numTrianglesForFaceMap = 0;
 
 //-----------------------------------------------------------------------------
 // KD-tree Ray Trace Kernel - Stack-based traversal
@@ -342,7 +363,11 @@ void CUDA_GPU_Shutdown()
     if (g_d_triangles) { cudaFree(g_d_triangles); g_d_triangles = nullptr; }
     if (g_d_triangleIndexList) { cudaFree(g_d_triangleIndexList); g_d_triangleIndexList = nullptr; }
     if (g_d_lights) { cudaFree(g_d_lights); g_d_lights = nullptr; }
+    if (g_d_lightdata) { cudaFree(g_d_lightdata); g_d_lightdata = nullptr; }
+    if (g_d_faceInfo) { cudaFree(g_d_faceInfo); g_d_faceInfo = nullptr; }
+    if (g_d_triangleToFaceMap) { cudaFree(g_d_triangleToFaceMap); g_d_triangleToFaceMap = nullptr; }
     g_numKDNodes = g_numTriangles = g_numTriangleIndices = g_numLights = 0;
+    g_numFaces = g_lightdataSize = g_numTrianglesForFaceMap = 0;
 }
 
 bool CUDA_GPU_UploadKDTree(
@@ -471,19 +496,6 @@ void CUDA_GPU_ComputeLighting(const void* samples, void* results, int numSamples
 // AMBIENT RAY TRACING WITH LIGHTMAP SAMPLING
 //=============================================================================
 
-// ColorRGBExp32 format (matches Source Engine)
-struct ColorRGBExp32GPU {
-    unsigned char r, g, b;
-    signed char exponent;
-};
-
-// Face info for lightmap lookup
-struct GPUFaceInfoAmbient {
-    int lightofs;       // offset into lightdata
-    int smax, tmax;     // lightmap dimensions
-    int triangleID;     // maps from KD-tree triangle to face
-};
-
 // Ambient ray input
 struct AmbientRayGPU {
     float3 origin;
@@ -497,12 +509,6 @@ struct AmbientRayResultGPU {
     float3 color;       // sampled lightmap color (linear)
     float hitDist;      // hit distance (-1 if no hit)
 };
-
-// Device pointers for ambient data
-static ColorRGBExp32GPU* g_d_lightdata = nullptr;
-static GPUFaceInfoAmbient* g_d_faceInfo = nullptr;
-static int g_numFaces = 0;
-static int g_lightdataSize = 0;
 
 // Convert ColorRGBExp32 to linear float3
 __device__ inline float3 ColorRGBExp32ToLinear(const ColorRGBExp32GPU& color)
@@ -561,7 +567,7 @@ __device__ int TraceRay_KDTree_FaceID(
     float curTMin = tMin;
     float curTMax = tMax;
     
-    int bestTriID = -1;
+    int bestTriIdx = -1;
     float bestT = tMax;
     
     while (true)
@@ -635,7 +641,7 @@ __device__ int TraceRay_KDTree_FaceID(
             if (B0 + B1 > 1.0f) continue;
             
             bestT = t;
-            bestTriID = tri.TriangleID;
+            bestTriIdx = triIdx;  // Return triangle list index, not tri.TriangleID
         }
         
         if (stackPtr == 0)
@@ -647,7 +653,7 @@ __device__ int TraceRay_KDTree_FaceID(
     }
     
     *outHitDist = bestT;
-    return bestTriID;
+    return bestTriIdx;  // Returns triangle list index
 }
 
 // Ambient ray tracing kernel with lightmap sampling
@@ -657,10 +663,11 @@ __global__ void TraceAmbientRaysKernel(
     int numRays,
     KDNodeGPU* kdTree, int numKDNodes,
     TriIntersectGPU* triangles,
-    int* triangleIndexList,
+    int* triangleIndexList, int numTriangles,
     float3 minBound, float3 maxBound,
     ColorRGBExp32GPU* lightdata,
-    GPUFaceInfoAmbient* faceInfo, int numFaces)
+    GPUFaceInfoAmbient* faceInfo, int numFaces,
+    int* triangleToFaceMap)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= numRays)
@@ -672,25 +679,30 @@ __global__ void TraceAmbientRaysKernel(
     result.hitDist = -1.0f;
     
     float hitDist;
-    int triID = TraceRay_KDTree_FaceID(
+    int triIdx = TraceRay_KDTree_FaceID(
         ray.origin, ray.direction, 0.0f, 1e10f,
         kdTree, numKDNodes, triangles, triangleIndexList,
         minBound, maxBound, &hitDist
     );
     
-    if (triID >= 0 && triID < numFaces)
+    // Use triangle-to-face mapping to get face index
+    if (triIdx >= 0 && triIdx < numTriangles && triangleToFaceMap != nullptr)
     {
-        result.hitDist = hitDist;
-        
-        // Sample lightmap from face
-        GPUFaceInfoAmbient face = faceInfo[triID];
-        if (face.lightofs >= 0 && face.smax > 0 && face.tmax > 0)
+        int faceIdx = triangleToFaceMap[triIdx];
+        if (faceIdx >= 0 && faceIdx < numFaces)
         {
-            // Sample center of lightmap for simplicity
-            // TODO: Could compute actual UV from hit point
-            int luxelIdx = (face.tmax / 2) * face.smax + (face.smax / 2);
-            ColorRGBExp32GPU color = lightdata[face.lightofs + luxelIdx];
-            result.color = ColorRGBExp32ToLinear(color);
+            result.hitDist = hitDist;
+            
+            // Sample lightmap from face
+            GPUFaceInfoAmbient face = faceInfo[faceIdx];
+            if (face.lightofs >= 0 && face.smax > 0 && face.tmax > 0)
+            {
+                // Sample center of lightmap for simplicity
+                // TODO: Could compute actual UV from hit point
+                int luxelIdx = (face.tmax / 2) * face.smax + (face.smax / 2);
+                ColorRGBExp32GPU color = lightdata[face.lightofs + luxelIdx];
+                result.color = ColorRGBExp32ToLinear(color);
+            }
         }
     }
     
@@ -732,6 +744,26 @@ bool CUDA_GPU_UploadLightmapData(const void* lightdata, int lightdataSize,
     return true;
 }
 
+// Upload triangle-to-face mapping
+bool CUDA_GPU_UploadTriangleToFaceMap(const int* triangleToFaceMap, int numTriangles)
+{
+    if (g_d_triangleToFaceMap) cudaFree(g_d_triangleToFaceMap);
+    
+    size_t mapSize = numTriangles * sizeof(int);
+    if (cudaMalloc(&g_d_triangleToFaceMap, mapSize) != cudaSuccess) {
+        printf("CUDA: Failed to allocate triangle-to-face map\n");
+        return false;
+    }
+    if (cudaMemcpy(g_d_triangleToFaceMap, triangleToFaceMap, mapSize, cudaMemcpyHostToDevice) != cudaSuccess) {
+        printf("CUDA: Failed to copy triangle-to-face map\n");
+        return false;
+    }
+    
+    g_numTrianglesForFaceMap = numTriangles;
+    printf("CUDA: Uploaded triangle-to-face map (%d triangles)\n", numTriangles);
+    return true;
+}
+
 // Trace ambient rays on GPU
 void CUDA_GPU_TraceAmbientRays(const void* rays, void* results, int numRays)
 {
@@ -755,9 +787,10 @@ void CUDA_GPU_TraceAmbientRays(const void* rays, void* results, int numRays)
         d_rays, d_results, numRays,
         g_d_kdTree, g_numKDNodes,
         g_d_triangles,
-        g_d_triangleIndexList,
+        g_d_triangleIndexList, g_numTrianglesForFaceMap,
         g_minBound, g_maxBound,
-        g_d_lightdata, g_d_faceInfo, g_numFaces
+        g_d_lightdata, g_d_faceInfo, g_numFaces,
+        g_d_triangleToFaceMap
     );
     
     cudaDeviceSynchronize();

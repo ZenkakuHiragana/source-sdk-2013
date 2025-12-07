@@ -27,6 +27,9 @@ extern "C" {
     bool CUDA_GPU_UploadLightmapData(const void* lightdata, int lightdataSize,
                                       const void* faceInfo, int numFaces);
     void CUDA_GPU_TraceAmbientRays(const void* rays, void* results, int numRays);
+    
+    // Triangle to face mapping for ambient lighting
+    bool CUDA_GPU_UploadTriangleToFaceMap(const int* triangleToFaceMap, int numTriangles);
 }
 
 //-----------------------------------------------------------------------------
@@ -40,6 +43,9 @@ static bool g_bGPUAvailable = false;
 static std::vector<CUDATriangle> g_cudaTriangles;
 static std::vector<CUDAKDNode> g_cudaNodes;
 static std::vector<CUDALight> g_cudaLights;
+
+// Triangle index to face index mapping for ambient lighting
+static std::vector<int> g_triangleToFaceMap;
 
 // Mutex for thread safety
 static std::mutex g_cudaMutex;
@@ -555,6 +561,54 @@ bool CUDA_BuildGeometryFromRtEnv()
     CUDA_UploadGeometry(triangles.data(), (int)triangles.size(), nullptr, 0);
     
     Msg("CUDA: Extracted %d triangles from RtEnv\n", (int)triangles.size());
+    
+    // Build triangle index to face index mapping for ambient lighting
+    // The triangle ID in RtEnv may contain:
+    // - TRACE_ID_OPAQUE (0x02000000) for brush triangles (not face-indexed)
+    // - TRACE_ID_SKY (0x01000000) for sky triangles (not face-indexed)
+    // - TRACE_ID_STATICPROP (0x04000000) for static props (not face-indexed)
+    // - A valid face index (0 to numfaces-1) if added via AddBSPFace
+    // For triangles with marker flags, we set the face index to -1
+    
+    g_triangleToFaceMap.clear();
+    g_triangleToFaceMap.resize(numTris);
+    
+    int validFaceMappings = 0;
+    for (int i = 0; i < numTris; i++)
+    {
+        const CacheOptimizedTriangle& srcTri = g_RtEnv.OptimizedTriangleList[i];
+        int32 triID = srcTri.m_Data.m_IntersectData.m_nTriangleID;
+        
+        // Check if this is a marker flag or a valid face index
+        if (triID & (TRACE_ID_OPAQUE | TRACE_ID_SKY | TRACE_ID_STATICPROP))
+        {
+            // This triangle has marker flags - not a valid face index
+            g_triangleToFaceMap[i] = -1;
+        }
+        else if (triID >= 0 && triID < numfaces)
+        {
+            // This is a valid face index
+            g_triangleToFaceMap[i] = triID;
+            validFaceMappings++;
+        }
+        else
+        {
+            // Unknown ID, set to -1
+            g_triangleToFaceMap[i] = -1;
+        }
+    }
+    
+    Msg("CUDA: Built triangle-to-face map: %d of %d triangles have valid face mappings\n", 
+        validFaceMappings, numTris);
+    
+    // Upload the mapping to GPU
+    if (g_bGPUAvailable)
+    {
+        if (!CUDA_GPU_UploadTriangleToFaceMap(g_triangleToFaceMap.data(), numTris))
+        {
+            Msg("CUDA: Failed to upload triangle-to-face map\n");
+        }
+    }
     
     return true;
 }
