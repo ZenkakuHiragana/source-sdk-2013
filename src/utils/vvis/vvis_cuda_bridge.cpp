@@ -390,6 +390,16 @@ bool CUDA_VVIS_PortalFlowBatch(
 //-----------------------------------------------------------------------------
 // Process all portals - main entry point
 //-----------------------------------------------------------------------------
+extern "C" bool CUDA_GPU_PortalFlowBatchSinglePass(
+    const int* portalIndices, int numPortals,
+    unsigned char* portalvis,
+    int portalbytes,
+    int globalEpoch,
+    int* outIterations);
+
+extern "C" bool CUDA_GPU_InitGlobalPortalvis(int portalbytes, int totalPortals);
+extern "C" bool CUDA_GPU_ResetForNewEpoch(int portalbytes);
+
 bool CUDA_VVIS_ProcessAllPortals() {
     if (!g_bCUDAInitialized) {
         SetLastError("CUDA not initialized");
@@ -413,54 +423,98 @@ bool CUDA_VVIS_ProcessAllPortals() {
     int numPortals = g_numportals * 2;
     
     // Use smaller batch size due to high per-thread memory usage
-    const int BATCH_SIZE = 128;
+    const int BATCH_SIZE = 256;
+    const int MAX_GLOBAL_EPOCHS = 100;
     
     int numBatches = (numPortals + BATCH_SIZE - 1) / BATCH_SIZE;
     Msg("Processing %d portals in %d batches (batch size %d)\n", 
         numPortals, numBatches, BATCH_SIZE);
     
+    // Initialize global GPU buffers once
+    if (!CUDA_GPU_InitGlobalPortalvis(portalbytes, numPortals)) {
+        Warning("Failed to initialize global portalvis buffer\n");
+        return false;
+    }
+    
     // Allocate output buffer for all portalvis results
     std::vector<unsigned char> allPortalvis((size_t)portalbytes * numPortals, 0);
     
-    // Process in batches using sorted_portals order
-    std::vector<int> batchIndices;
-    batchIndices.reserve(BATCH_SIZE);
-    
+    // Prepare batch indices
+    std::vector<std::vector<int>> batchIndicesList(numBatches);
     for (int batch = 0; batch < numBatches; batch++) {
-        batchIndices.clear();
-        
         int startIdx = batch * BATCH_SIZE;
         int endIdx = min(startIdx + BATCH_SIZE, numPortals);
         
         for (int i = startIdx; i < endIdx; i++) {
             int portalIdx = sorted_portals[i] - portals;
-            batchIndices.push_back(portalIdx);
+            batchIndicesList[batch].push_back(portalIdx);
             sorted_portals[i]->status = stat_working;
         }
+    }
+    
+    //==========================================================================
+    // GLOBAL EPOCH LOOP
+    // Each global epoch processes ALL batches once
+    // After each epoch, combinedFloodVis is updated with all computed visibility
+    // Next epoch benefits from tighter visibility bounds from ALL portals
+    //==========================================================================
+    int totalIterationsThisEpoch = 0;
+    int prevTotalIterations = -1;
+    
+    for (int globalEpoch = 0; globalEpoch < MAX_GLOBAL_EPOCHS; globalEpoch++) {
+        totalIterationsThisEpoch = 0;
         
-        // Process this batch
-        std::vector<unsigned char> batchPortalvis((size_t)portalbytes * batchIndices.size(), 0);
-        
-        if (!CUDA_GPU_PortalFlowBatch(
-                batchIndices.data(), (int)batchIndices.size(),
-                batchPortalvis.data(), portalbytes)) {
-            SetLastError("PortalFlow batch %d failed: %s", batch, CUDA_GPU_GetLastError());
-            Warning("CUDA PortalFlow batch %d failed: %s\n", batch, CUDA_GPU_GetLastError());
+        // Reset GPU state for new epoch (clears portalvis, resets combinedFloodVis)
+        if (!CUDA_GPU_ResetForNewEpoch(portalbytes)) {
+            Warning("Failed to reset for new epoch\n");
             return false;
         }
         
-        // Copy results to the right locations
-        for (size_t i = 0; i < batchIndices.size(); i++) {
-            int portalIdx = batchIndices[i];
-            memcpy(&allPortalvis[(size_t)portalIdx * portalbytes],
-                   &batchPortalvis[i * portalbytes],
-                   portalbytes);
+        // Process all batches once
+        for (int batch = 0; batch < numBatches; batch++) {
+            std::vector<int>& batchIndices = batchIndicesList[batch];
+            std::vector<unsigned char> batchPortalvis((size_t)portalbytes * batchIndices.size(), 0);
+            
+            int iterations = 0;
+            if (!CUDA_GPU_PortalFlowBatchSinglePass(
+                    batchIndices.data(), (int)batchIndices.size(),
+                    batchPortalvis.data(), portalbytes,
+                    globalEpoch,
+                    &iterations)) {
+                SetLastError("PortalFlow batch %d failed: %s", batch, CUDA_GPU_GetLastError());
+                Warning("CUDA PortalFlow batch %d failed: %s\n", batch, CUDA_GPU_GetLastError());
+                return false;
+            }
+            
+            totalIterationsThisEpoch += iterations;
+            
+            // OR-accumulate results (preserve visibility from previous epochs)
+            for (size_t i = 0; i < batchIndices.size(); i++) {
+                int portalIdx = batchIndices[i];
+                unsigned char* dst = &allPortalvis[(size_t)portalIdx * portalbytes];
+                unsigned char* src = &batchPortalvis[i * portalbytes];
+                for (int j = 0; j < portalbytes; j++) {
+                    dst[j] |= src[j];  // OR to accumulate visibility
+                }
+            }
         }
         
-        // Update progress
-        if (batch % 5 == 0 || batch == numBatches - 1) {
-            Msg("  Batch %d/%d complete\n", batch + 1, numBatches);
+        Msg("  Global Epoch %d: %d total iterations across %d batches\n", 
+            globalEpoch, totalIterationsThisEpoch, numBatches);
+        
+        // Convergence check: if total iterations equals number of batches (each batch did 1 iteration)
+        // or if iterations didn't change from previous epoch
+        if (totalIterationsThisEpoch <= numBatches) {
+            Msg("  Converged at global epoch %d\n", globalEpoch);
+            break;
         }
+        
+        if (globalEpoch > 0 && totalIterationsThisEpoch >= prevTotalIterations) {
+            Msg("  Stabilized at global epoch %d (no improvement)\n", globalEpoch);
+            break;
+        }
+        
+        prevTotalIterations = totalIterationsThisEpoch;
     }
     
     // Copy final results back to CPU portal structures
