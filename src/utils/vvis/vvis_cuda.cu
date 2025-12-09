@@ -1,6 +1,7 @@
 //=============================================================================
-// VVIS CUDA Kernel Implementation V3
+// VVIS CUDA Kernel Implementation V4
 // BFS-based parallel work queue for portal visibility computation
+// Optimizations: 128-bit ops, generation-based reset, warp-level allocation
 //=============================================================================
 
 #include <cuda_runtime.h>
@@ -17,8 +18,8 @@
 #define ON_VIS_EPSILON 0.015625f
 #define MAX_WORK_ITEMS 2000000      // Maximum work items in queue (increased for deep exploration)
 #define MAX_ITERATIONS 500          // Maximum BFS iterations (increased for complex maps)
-#define MAX_EPOCHS 10               // Maximum epochs for multi-epoch BFS (convergence iterations)
-#define MAX_GEOMETRIES_PER_PORTAL 4 // Maximum geometries to keep per (batchIdx, portal) pair per iteration
+#define MAX_EPOCHS 100              // Maximum epochs for multi-epoch BFS (convergence iterations)
+#define MAX_GEOMETRIES_PER_PORTAL 256 // Maximum geometries to keep per (batchIdx, portal) pair per iteration
 
 // Side classifications
 #define SIDE_FRONT 0
@@ -105,9 +106,11 @@ static int g_iterVisitedSize = 0;
 // Size: batchSize * numPortals * portalbytes, reset at start of each BFS iteration
 // (mergedMightsee and pendingTransitions removed - not needed with single-pass BFSIterationKernel)
 
-// Per-(batchIdx, portal) geometry counter: tracks how many geometries stored
+// Per-(batchIdx, portal) geometry counter with generation-based reset
+// Upper 16 bits = generation, Lower 16 bits = count
 // Size: batchSize * numPortals
-static int* h_d_geometryCount = nullptr;
+static unsigned int* h_d_geometryCount = nullptr;
+static int* h_d_currentGeneration = nullptr;  // Current generation number (on device)
 
 // Combined flood/vis buffer: starts as portalflood, updated with computed portalvis after each batch
 // This allows later batches to use tighter visibility bounds from earlier processed portals
@@ -129,8 +132,8 @@ static cudaTextureObject_t g_texWindingPoints = 0;
 static cudaTextureObject_t g_texPortalflood = 0;
 
 static int g_numPortals = 0;
-static int g_numLeafs = 0;
 static int g_portalbytes = 0;
+static int g_portalbytes16 = 0;  // Padded to 16-byte alignment for uint4 operations
 static int g_maxWorkItems = 0;
 static bool g_cudaInitialized = false;
 static char g_lastError[512] = {0};
@@ -221,6 +224,96 @@ __device__ __forceinline__ int ldg_int(const int* __restrict__ ptr) {
 
 __device__ __forceinline__ float ldg_float(const float* __restrict__ ptr) {
     return __ldg(ptr);
+}
+
+//-----------------------------------------------------------------------------
+// 128-bit (uint4) optimized operations for hasMore check and mightsee copy
+// Requires portalbytes to be padded to 16-byte alignment (g_portalbytes16)
+//-----------------------------------------------------------------------------
+
+// Check if there's any new visibility: (mightsee & test) & ~vis != 0
+// Uses 128-bit operations for maximum throughput
+__device__ __forceinline__ bool CheckHasMore128(
+    const unsigned char* __restrict__ mightsee,
+    const unsigned char* __restrict__ test,
+    const unsigned char* __restrict__ vis,
+    int portalbytes16)
+{
+    const uint4* mightQ = (const uint4*)mightsee;
+    const uint4* testQ = (const uint4*)test;
+    const uint4* visQ = (const uint4*)vis;
+    int numQuads = portalbytes16 >> 4;  // / 16
+    
+    for (int i = 0; i < numQuads; i++) {
+        uint4 m = mightQ[i];
+        uint4 t = testQ[i];
+        uint4 v = visQ[i];
+        
+        // Check each 32-bit component
+        if (((m.x & t.x) & ~v.x) | 
+            ((m.y & t.y) & ~v.y) | 
+            ((m.z & t.z) & ~v.z) | 
+            ((m.w & t.w) & ~v.w)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Copy mightsee & test to destination using 128-bit operations
+__device__ __forceinline__ void CopyMightseeAnd128(
+    unsigned char* __restrict__ dst,
+    const unsigned char* __restrict__ mightsee,
+    const unsigned char* __restrict__ test,
+    int portalbytes16)
+{
+    uint4* dstQ = (uint4*)dst;
+    const uint4* mightQ = (const uint4*)mightsee;
+    const uint4* testQ = (const uint4*)test;
+    int numQuads = portalbytes16 >> 4;
+    
+    for (int i = 0; i < numQuads; i++) {
+        uint4 m = mightQ[i];
+        uint4 t = testQ[i];
+        dstQ[i] = make_uint4(m.x & t.x, m.y & t.y, m.z & t.z, m.w & t.w);
+    }
+}
+
+//-----------------------------------------------------------------------------
+// Generation-based geometry counting
+// Avoids expensive cudaMemset by encoding generation in upper bits
+//-----------------------------------------------------------------------------
+
+// Try to claim a geometry slot for (batchIdx, portal) pair
+// Returns slot number (0 to MAX_GEOMETRIES_PER_PORTAL-1) on success, or -1 if limit exceeded
+__device__ __forceinline__ int ClaimGeometrySlot(
+    unsigned int* __restrict__ geometryCount,
+    int geoListIdx,
+    int currentGeneration,
+    int maxGeometries)
+{
+    unsigned int expected, desired;
+    int slot;
+    
+    do {
+        expected = geometryCount[geoListIdx];
+        int entryGen = (int)(expected >> 16);
+        int entryCount = (int)(expected & 0xFFFF);
+        
+        // If generation mismatch, reset count to 0
+        if (entryGen != currentGeneration) {
+            slot = 0;
+            desired = ((unsigned int)currentGeneration << 16) | 1;
+        } else {
+            slot = entryCount;
+            if (slot >= maxGeometries) {
+                return -1;  // Limit exceeded
+            }
+            desired = ((unsigned int)currentGeneration << 16) | (entryCount + 1);
+        }
+    } while (atomicCAS(&geometryCount[geoListIdx], expected, desired) != expected);
+    
+    return slot;
 }
 
 //-----------------------------------------------------------------------------
@@ -666,9 +759,11 @@ __global__ void BFSIterationKernel(
     GPUWinding* __restrict__ windingPool,
     int* __restrict__ mightseeAllocator,
     int* __restrict__ windingAllocator,
-    int* __restrict__ geometryCount,
+    unsigned int* __restrict__ geometryCount,  // Changed to unsigned int for generation encoding
+    int currentGeneration,                      // Current generation for geometry counting
     int numPortals,
     int portalbytes,
+    int portalbytes16,                          // Padded to 16-byte alignment
     int maxGeometriesPerPortal,
     int maxMightseeSlots,
     int maxWorkItems)
@@ -679,8 +774,9 @@ __global__ void BFSIterationKernel(
     WorkItem& work = inQueue[idx];
     const GPULeaf* leaf = &leafs[work.currentLeaf];
     
-    unsigned char* myMightsee = mightseePool + (size_t)work.mightseeIdx * portalbytes;
-    unsigned char* myVis = portalvis + (size_t)work.batchOutputIdx * portalbytes;
+    // Use portalbytes16 (padded) for pool offsets to enable 128-bit aligned access
+    unsigned char* myMightsee = mightseePool + (size_t)work.mightseeIdx * portalbytes16;
+    unsigned char* myVis = portalvis + (size_t)work.batchOutputIdx * portalbytes16;
     
     // Load source winding
     GPUWinding sourceWinding = windingPool[work.sourceWindingIdx];
@@ -699,16 +795,10 @@ __global__ void BFSIterationKernel(
         const GPUPortal* p = &portals[pnum];
         
         // Use combinedFloodVis which contains portalvis for processed portals
-        const unsigned char* test = combinedFloodVis + (size_t)pnum * portalbytes;
+        const unsigned char* test = combinedFloodVis + (size_t)pnum * portalbytes16;
         
-        // hasMore check - exactly matching CPU logic
-        bool hasMore = false;
-        for (int j = 0; j < portalbytes && !hasMore; j++) {
-            unsigned char newMight = myMightsee[j] & test[j];
-            if (newMight & ~myVis[j]) {
-                hasMore = true;
-            }
-        }
+        // hasMore check using 128-bit optimized function
+        bool hasMore = CheckHasMore128(myMightsee, test, myVis, portalbytes16);
         
         // CPU-matching skip condition
         bool alreadyVisible = CheckBitDevice(myVis, pnum);
@@ -760,11 +850,11 @@ __global__ void BFSIterationKernel(
             continue;
         }
         
-        // Try to claim a geometry slot (up to maxGeometriesPerPortal)
+        // Try to claim a geometry slot using generation-based counting (no memset needed)
         int geoListIdx = work.batchOutputIdx * numPortals + pnum;
-        int geoSlot = atomicAdd(&geometryCount[geoListIdx], 1);
+        int geoSlot = ClaimGeometrySlot(geometryCount, geoListIdx, currentGeneration, maxGeometriesPerPortal);
         
-        if (geoSlot >= maxGeometriesPerPortal) {
+        if (geoSlot < 0) {
             // Exceeded geometry limit for this (batchIdx, portal) - skip storing
             continue;
         }
@@ -775,11 +865,10 @@ __global__ void BFSIterationKernel(
             continue;  // Pool exhausted
         }
         
-        // Compute and store this geometry's own mightsee: myMightsee & test
-        unsigned char* newMightsee = mightseePool + (size_t)newMightseeIdx * portalbytes;
-        for (int j = 0; j < portalbytes; j++) {
-            newMightsee[j] = myMightsee[j] & test[j];
-        }
+        // Compute and store this geometry's own mightsee using 128-bit operations
+        unsigned char* newMightsee = mightseePool + (size_t)newMightseeIdx * portalbytes16;
+        CopyMightseeAnd128(newMightsee, myMightsee, test, portalbytes16);
+        
         // Clear the target portal bit
         int byteIdx = pnum >> 3;
         int bitMask = ~(1 << (pnum & 7));
@@ -941,11 +1030,13 @@ __global__ void SimpleFloodKernel(
 extern "C" bool CUDA_GPU_Init() {
     if (g_cudaInitialized) return true;
     
-    int deviceCount;
-    cudaError_t err = cudaGetDeviceCount(&deviceCount);
-    if (err != cudaSuccess || deviceCount == 0) {
-        snprintf(g_lastError, sizeof(g_lastError), "No CUDA devices found");
-        return false;
+    {
+        int deviceCount;
+        cudaError_t err = cudaGetDeviceCount(&deviceCount);
+        if (err != cudaSuccess || deviceCount == 0) {
+            snprintf(g_lastError, sizeof(g_lastError), "No CUDA devices found");
+            return false;
+        }
     }
     
     CUDA_CHECK(cudaSetDevice(0));
@@ -996,6 +1087,7 @@ extern "C" void CUDA_GPU_Shutdown() {
     if (h_d_windingAllocator) cudaFree(h_d_windingAllocator);
     if (h_d_iterVisited) cudaFree(h_d_iterVisited);
     if (h_d_geometryCount) cudaFree(h_d_geometryCount);
+    if (h_d_currentGeneration) cudaFree(h_d_currentGeneration);
     if (h_d_combinedFloodVis) cudaFree(h_d_combinedFloodVis);
     if (h_d_portalStatus) cudaFree(h_d_portalStatus);
     if (h_d_initialWorkItems) cudaFree(h_d_initialWorkItems);
@@ -1027,6 +1119,7 @@ extern "C" void CUDA_GPU_Shutdown() {
     h_d_iterVisited = nullptr;
     g_iterVisitedSize = 0;
     h_d_geometryCount = nullptr;
+    h_d_currentGeneration = nullptr;
     h_d_combinedFloodVis = nullptr;
     g_combinedFloodVisSize = 0;
     h_d_portalStatus = nullptr;
@@ -1075,8 +1168,6 @@ extern "C" bool CUDA_GPU_UploadLeafs(
     const int* leafPortalIndices, int numIndices)
 {
     if (!g_cudaInitialized) return false;
-    
-    g_numLeafs = numLeafs;
     
     if (h_d_leafs) cudaFree(h_d_leafs);
     if (h_d_leafPortalIndices) cudaFree(h_d_leafPortalIndices);
@@ -1201,14 +1292,27 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
 {
     if (!g_cudaInitialized) return false;
     
-    // Allocate pools
+    // Calculate padded portalbytes for 16-byte (128-bit) aligned access
+    g_portalbytes = portalbytes;
+    g_portalbytes16 = (portalbytes + 15) & ~15;  // Round up to 16-byte boundary
+    
+    printf("VVIS CUDA: portalbytes=%d, portalbytes16=%d\n", portalbytes, g_portalbytes16);
+    
+    // Allocate generation counter if not already done
+    if (!h_d_currentGeneration) {
+        CUDA_CHECK(cudaMalloc(&h_d_currentGeneration, sizeof(int)));
+        int zero = 0;
+        CUDA_CHECK(cudaMemcpy(h_d_currentGeneration, &zero, sizeof(int), cudaMemcpyHostToDevice));
+    }
+    
+    // Allocate pools (use portalbytes16 for proper alignment)
     int maxWorkItems = MAX_WORK_ITEMS;
-    if (!AllocateBFSPools(maxWorkItems, portalbytes)) {
+    if (!AllocateBFSPools(maxWorkItems, g_portalbytes16)) {
         return false;
     }
     
-    // Allocate and clear output portalvis
-    size_t visSize = (size_t)portalbytes * numPortals;
+    // Allocate and clear output portalvis (use portalbytes16 for alignment)
+    size_t visSize = (size_t)g_portalbytes16 * numPortals;
     if (h_d_portalvis) cudaFree(h_d_portalvis);
     CUDA_CHECK(cudaMalloc(&h_d_portalvis, visSize));
     CUDA_CHECK(cudaMemset(h_d_portalvis, 0, visSize));
@@ -1222,20 +1326,19 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
         g_iterVisitedSize = numPortals * g_numPortals;
     }
     
-    // Allocate geometry count buffer for multi-geometry support
-    // Size: batchSize * numGlobalPortals integers
-    size_t geometryCountSize = (size_t)numPortals * g_numPortals * sizeof(int);
+    // Allocate geometry count buffer with generation encoding (unsigned int)
+    // Size: batchSize * numGlobalPortals * sizeof(unsigned int)
+    size_t geometryCountSize = (size_t)numPortals * g_numPortals * sizeof(unsigned int);
     if (!h_d_geometryCount) {
         CUDA_CHECK(cudaMalloc(&h_d_geometryCount, geometryCountSize));
+        CUDA_CHECK(cudaMemset(h_d_geometryCount, 0, geometryCountSize));  // Initialize once
         printf("VVIS CUDA: Allocated geometryCount buffer: %.1f MB\n",
                geometryCountSize / (1024.0 * 1024.0));
     }
     
-    
-
-    // Allocate and initialize combinedFloodVis as copy of portalflood
+    // Allocate and initialize combinedFloodVis as copy of portalflood (use portalbytes16)
     // This starts with flood visibility and gets updated with computed portalvis after each batch
-    size_t floodVisSize = (size_t)g_numPortals * portalbytes;
+    size_t floodVisSize = (size_t)g_numPortals * g_portalbytes16;
     if (g_combinedFloodVisSize < floodVisSize) {
         if (h_d_combinedFloodVis) cudaFree(h_d_combinedFloodVis);
         CUDA_CHECK(cudaMalloc(&h_d_combinedFloodVis, floodVisSize));
@@ -1243,12 +1346,19 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
         printf("VVIS CUDA: Allocated combinedFloodVis buffer: %.1f MB\n",
                floodVisSize / (1024.0 * 1024.0));
     }
-    // Initialize combinedFloodVis from portalflood (starting point for progressive updates)
-    CUDA_CHECK(cudaMemcpy(h_d_combinedFloodVis, h_d_portalflood, floodVisSize, cudaMemcpyDeviceToDevice));
+    // Initialize combinedFloodVis - copy portalflood with padding
+    CUDA_CHECK(cudaMemset(h_d_combinedFloodVis, 0, floodVisSize));  // Clear first
+    // Copy portalflood row by row with proper stride
+    for (int i = 0; i < g_numPortals; i++) {
+        CUDA_CHECK(cudaMemcpy(
+            h_d_combinedFloodVis + (size_t)i * g_portalbytes16,
+            h_d_portalflood + (size_t)i * portalbytes,
+            portalbytes, cudaMemcpyDeviceToDevice));
+    }
     
-    // Create initial work items on host
+    // Create initial work items on host (use portalbytes16 for mightsee)
     std::vector<WorkItem> initialWork(numPortals);
-    std::vector<unsigned char> initialMightsee(numPortals * portalbytes);
+    std::vector<unsigned char> initialMightsee(numPortals * g_portalbytes16, 0);  // Zero-padded
     std::vector<GPUWinding> initialWindings(numPortals);
     
     // We need portal data on host - download if needed
@@ -1287,8 +1397,8 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
         w.passWindingIdx = -1;
         w.hasPass = 0;
         
-        // Copy initial mightsee from flood
-        memcpy(&initialMightsee[i * portalbytes], 
+        // Copy initial mightsee from flood (use portalbytes16 stride, copy portalbytes of data)
+        memcpy(&initialMightsee[i * g_portalbytes16], 
                &hostFlood[pidx * portalbytes], portalbytes);
         
         // Copy initial winding
@@ -1308,9 +1418,9 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
     CUDA_CHECK(cudaMemcpy(h_d_queueSize[0], &queueSize, sizeof(int), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(h_d_queueSize[1], &zero, sizeof(int), cudaMemcpyHostToDevice));
     
-    // Upload initial mightsee
+    // Upload initial mightsee (use portalbytes16 for alignment)
     CUDA_CHECK(cudaMemcpy(h_d_mightseePool, initialMightsee.data(),
-               numPortals * portalbytes, cudaMemcpyHostToDevice));
+               numPortals * g_portalbytes16, cudaMemcpyHostToDevice));
     
     // Upload initial windings
     CUDA_CHECK(cudaMemcpy(h_d_windingPool, initialWindings.data(),
@@ -1341,7 +1451,7 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
         if (h_d_initialWindings) cudaFree(h_d_initialWindings);
         
         CUDA_CHECK(cudaMalloc(&h_d_initialWorkItems, numPortals * sizeof(WorkItem)));
-        CUDA_CHECK(cudaMalloc(&h_d_initialMightsee, numPortals * portalbytes));
+        CUDA_CHECK(cudaMalloc(&h_d_initialMightsee, numPortals * g_portalbytes16));
         CUDA_CHECK(cudaMalloc(&h_d_initialWindings, numPortals * sizeof(GPUWinding)));
         g_initialWorkItemsCount = numPortals;
     }
@@ -1350,7 +1460,7 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
     CUDA_CHECK(cudaMemcpy(h_d_initialWorkItems, initialWork.data(),
                numPortals * sizeof(WorkItem), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(h_d_initialMightsee, initialMightsee.data(),
-               numPortals * portalbytes, cudaMemcpyHostToDevice));
+               numPortals * g_portalbytes16, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(h_d_initialWindings, initialWindings.data(),
                numPortals * sizeof(GPUWinding), cudaMemcpyHostToDevice));
     
@@ -1358,7 +1468,7 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
     CUDA_CHECK(cudaMemcpy(h_d_workQueue[0], initialWork.data(),
                numPortals * sizeof(WorkItem), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(h_d_mightseePool, initialMightsee.data(),
-               numPortals * portalbytes, cudaMemcpyHostToDevice));
+               numPortals * g_portalbytes16, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(h_d_windingPool, initialWindings.data(),
                numPortals * sizeof(GPUWinding), cudaMemcpyHostToDevice));
     
@@ -1371,29 +1481,28 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
     // Next epoch uses hasMore checks with updated visibility for better pruning
     // Convergence: stop when BFS iterations don't increase (no new visibility found)
     //==========================================================================
-    int prevIteration = 0;
-    
     for (int epoch = 0; epoch < MAX_EPOCHS; epoch++) {
         // Reset BFS queue to initial state for this epoch
         CUDA_CHECK(cudaMemcpy(h_d_workQueue[0], h_d_initialWorkItems,
                    numPortals * sizeof(WorkItem), cudaMemcpyDeviceToDevice));
         
-        int zero = 0;
-        int queueSize = numPortals;
+        // Already declared zero and queueSize above, reusing them
+        zero = 0;
+        queueSize = numPortals;
         CUDA_CHECK(cudaMemcpy(h_d_queueSize[0], &queueSize, sizeof(int), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(h_d_queueSize[1], &zero, sizeof(int), cudaMemcpyHostToDevice));
         
-        // Reset mightsee pool to initial state
+        // Reset mightsee pool to initial state (use g_portalbytes16)
         CUDA_CHECK(cudaMemcpy(h_d_mightseePool, h_d_initialMightsee,
-                   numPortals * portalbytes, cudaMemcpyDeviceToDevice));
+                   numPortals * g_portalbytes16, cudaMemcpyDeviceToDevice));
         
         // Reset winding pool to initial state
         CUDA_CHECK(cudaMemcpy(h_d_windingPool, h_d_initialWindings,
                    numPortals * sizeof(GPUWinding), cudaMemcpyDeviceToDevice));
         
-        // Reset allocators
-        int mightseeStart = numPortals;
-        int windingStart = numPortals;
+        // Reset allocators (reusing the existing ones, too)
+        mightseeStart = numPortals;
+        windingStart = numPortals;
         CUDA_CHECK(cudaMemcpy(h_d_mightseeAllocator, &mightseeStart, sizeof(int), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(h_d_windingAllocator, &windingStart, sizeof(int), cudaMemcpyHostToDevice));
         
@@ -1415,8 +1524,9 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
             cudaMemcpyAsync(h_d_queueSize[1 - currentQueue], h_pinnedQueueSize[1 - currentQueue],
                             sizeof(int), cudaMemcpyHostToDevice, g_cudaStream);
             
-            // Reset geometry count for this iteration (allows up to MAX_GEOMETRIES_PER_PORTAL per pair)
-            cudaMemsetAsync(h_d_geometryCount, 0, (size_t)numPortals * g_numPortals * sizeof(int), g_cudaStream);
+            // Generation-based geometry count reset (no memset needed!)
+            // Simply increment generation counter - kernel uses generation to detect stale entries
+            int currentGeneration = epoch * MAX_ITERATIONS + iteration;
             
             // Get current mightsee pool size for limit checking
             int maxMightseeSlots = maxWorkItems;  // Use same limit as work items
@@ -1433,7 +1543,8 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
                 h_d_mightseePool, h_d_windingPool,
                 h_d_mightseeAllocator, h_d_windingAllocator,
                 h_d_geometryCount,
-                g_numPortals, portalbytes,
+                currentGeneration,  // Pass generation for geometry counting
+                g_numPortals, g_portalbytes, g_portalbytes16,  // Pass both portalbytes
                 MAX_GEOMETRIES_PER_PORTAL, maxMightseeSlots, maxWorkItems);
             
             cudaError_t err = cudaGetLastError();
@@ -1461,15 +1572,15 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
             iteration++;
         }
         
-        // End of epoch - update combinedFloodVis with computed portalvis
+        // End of epoch - update combinedFloodVis with computed portalvis (use g_portalbytes16)
         for (int i = 0; i < numPortals; i++) {
             int actualPortalIdx = portalIndices[i];
-            size_t srcOffset = (size_t)i * portalbytes;
-            size_t dstOffset = (size_t)actualPortalIdx * portalbytes;
+            size_t srcOffset = (size_t)i * g_portalbytes16;
+            size_t dstOffset = (size_t)actualPortalIdx * g_portalbytes16;
             cudaMemcpyAsync(
                 h_d_combinedFloodVis + dstOffset,
                 h_d_portalvis + srcOffset,
-                portalbytes,
+                g_portalbytes16,
                 cudaMemcpyDeviceToDevice,
                 g_cudaStream
             );
@@ -1486,20 +1597,23 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
         }
         cudaStreamSynchronize(g_cudaStream);
         
-        // Convergence check: if BFS completed in same or fewer iterations than previous epoch,
-        // no new visibility was discovered (hasMore checks passed less often)
+        // Convergence check: if only 1 iteration (no new work items generated), we're done
         printf("  Epoch %d: %d iterations\n", epoch, iteration);
         
-        if (epoch > 0 && iteration <= prevIteration) {
+        if (iteration <= 1) {
             printf("  Converged at epoch %d\n", epoch);
             break;
         }
-        
-        prevIteration = iteration;
     }
     
-    // Download final results
-    CUDA_CHECK(cudaMemcpy(portalvis, h_d_portalvis, visSize, cudaMemcpyDeviceToHost));
+    // Download final results - need to copy with proper stride back to packed format
+    // Host expects packed portalbytes, but GPU uses portalbytes16
+    for (int i = 0; i < numPortals; i++) {
+        CUDA_CHECK(cudaMemcpy(
+            portalvis + (size_t)i * portalbytes,
+            h_d_portalvis + (size_t)i * g_portalbytes16,
+            portalbytes, cudaMemcpyDeviceToHost));
+    }
     
     cudaFree(d_portalMapping);
     return true;
