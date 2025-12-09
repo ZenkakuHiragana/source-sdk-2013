@@ -17,6 +17,8 @@
 #define ON_VIS_EPSILON 0.015625f
 #define MAX_WORK_ITEMS 2000000      // Maximum work items in queue (increased for deep exploration)
 #define MAX_ITERATIONS 500          // Maximum BFS iterations (increased for complex maps)
+#define MAX_EPOCHS 10               // Maximum epochs for multi-epoch BFS (convergence iterations)
+#define MAX_GEOMETRIES_PER_PORTAL 4 // Maximum geometries to keep per (batchIdx, portal) pair per iteration
 
 // Side classifications
 #define SIDE_FRONT 0
@@ -69,6 +71,8 @@ struct WorkItem {
     int hasPass;           // Whether pass winding is valid
 };
 
+
+
 //-----------------------------------------------------------------------------
 // Host-side device pointers
 //-----------------------------------------------------------------------------
@@ -99,8 +103,25 @@ static int g_iterVisitedSize = 0;
 
 // Merged mightsee buffer: accumulates mightsee bits from all threads reaching same (batchIdx, portal)
 // Size: batchSize * numPortals * portalbytes, reset at start of each BFS iteration
-static unsigned char* h_d_mergedMightsee = nullptr;
-static size_t g_mergedMightseeSize = 0;
+// (mergedMightsee and pendingTransitions removed - not needed with single-pass BFSIterationKernel)
+
+// Per-(batchIdx, portal) geometry counter: tracks how many geometries stored
+// Size: batchSize * numPortals
+static int* h_d_geometryCount = nullptr;
+
+// Combined flood/vis buffer: starts as portalflood, updated with computed portalvis after each batch
+// This allows later batches to use tighter visibility bounds from earlier processed portals
+static unsigned char* h_d_combinedFloodVis = nullptr;
+static size_t g_combinedFloodVisSize = 0;
+
+// Portal status tracking for multi-epoch: 0=use portalflood, 1=use portalvis
+static int* h_d_portalStatus = nullptr;
+
+// Storage for initial work items (to reset BFS queue between epochs)
+static WorkItem* h_d_initialWorkItems = nullptr;
+static unsigned char* h_d_initialMightsee = nullptr;
+static GPUWinding* h_d_initialWindings = nullptr;
+static int g_initialWorkItemsCount = 0;
 
 // Texture Objects for cached read-only access (CUDA 5.0+ bindless textures)
 static cudaTextureObject_t g_texPortals = 0;
@@ -624,6 +645,211 @@ __global__ void ProcessWorkItemsKernel(
 }
 
 //-----------------------------------------------------------------------------
+// SINGLE-PASS BFS KERNEL - Combines Pass1 (geometry check) and Pass2 (work item creation)
+// No longer needs PendingTransition intermediate buffer since mightsee is not merged
+//-----------------------------------------------------------------------------
+
+// BFSIterationKernel: Process work items and directly create new work items
+// This replaces the 2-pass approach (Pass1WithHasMoreKernel + Pass2CreateWorkItemsKernel)
+__global__ void BFSIterationKernel(
+    WorkItem* __restrict__ inQueue,
+    int inQueueSize,
+    WorkItem* __restrict__ outQueue,
+    int* __restrict__ outQueueSize,
+    const GPUPortal* __restrict__ portals,
+    const float3* __restrict__ windingPoints,
+    const GPULeaf* __restrict__ leafs,
+    const int* __restrict__ leafPortalIndices,
+    const unsigned char* __restrict__ combinedFloodVis,
+    unsigned char* __restrict__ portalvis,
+    unsigned char* __restrict__ mightseePool,
+    GPUWinding* __restrict__ windingPool,
+    int* __restrict__ mightseeAllocator,
+    int* __restrict__ windingAllocator,
+    int* __restrict__ geometryCount,
+    int numPortals,
+    int portalbytes,
+    int maxGeometriesPerPortal,
+    int maxMightseeSlots,
+    int maxWorkItems)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= inQueueSize) return;
+    
+    WorkItem& work = inQueue[idx];
+    const GPULeaf* leaf = &leafs[work.currentLeaf];
+    
+    unsigned char* myMightsee = mightseePool + (size_t)work.mightseeIdx * portalbytes;
+    unsigned char* myVis = portalvis + (size_t)work.batchOutputIdx * portalbytes;
+    
+    // Load source winding
+    GPUWinding sourceWinding = windingPool[work.sourceWindingIdx];
+    GPUWinding passWinding;
+    if (work.hasPass) {
+        passWinding = windingPool[work.passWindingIdx];
+    }
+    
+    // Process all portals in this leaf
+    for (int i = 0; i < leaf->portalCount; i++) {
+        int pnum = leafPortalIndices[leaf->portalStart + i];
+        
+        if (pnum == work.actualPortalIdx) continue;
+        if (!CheckBitDevice(myMightsee, pnum)) continue;
+        
+        const GPUPortal* p = &portals[pnum];
+        
+        // Use combinedFloodVis which contains portalvis for processed portals
+        const unsigned char* test = combinedFloodVis + (size_t)pnum * portalbytes;
+        
+        // hasMore check - exactly matching CPU logic
+        bool hasMore = false;
+        for (int j = 0; j < portalbytes && !hasMore; j++) {
+            unsigned char newMight = myMightsee[j] & test[j];
+            if (newMight & ~myVis[j]) {
+                hasMore = true;
+            }
+        }
+        
+        // CPU-matching skip condition
+        bool alreadyVisible = CheckBitDevice(myVis, pnum);
+        if (!hasMore && alreadyVisible) {
+            continue;  // No new info AND already visible -> skip entirely
+        }
+        
+        // Geometry checks
+        float d = dot(p->origin, work.basePlane.normal) - work.basePlane.dist;
+        if (d < -p->radius) continue;
+        
+        GPUWinding newPassWinding;
+        LoadWinding(&newPassWinding, p, windingPoints);
+        
+        if (d <= p->radius) {
+            GPUWinding clipped;
+            if (!ChopWindingDevice(&newPassWinding, &work.basePlane, &clipped)) continue;
+            newPassWinding = clipped;
+        }
+        
+        const GPUPortal* basePortal = &portals[work.actualPortalIdx];
+        d = dot(basePortal->origin, p->planeNormal) - p->planeDist;
+        if (d > basePortal->radius) continue;
+        
+        GPUWinding newSourceWinding = sourceWinding;
+        if (d >= -basePortal->radius) {
+            GPUPlane backPlane;
+            backPlane.normal = -p->planeNormal;
+            backPlane.dist = -p->planeDist;
+            GPUWinding clipped;
+            if (!ChopWindingDevice(&newSourceWinding, &backPlane, &clipped)) continue;
+            newSourceWinding = clipped;
+        }
+        
+        if (work.hasPass) {
+            GPUWinding temp = newPassWinding;
+            if (!ClipToSeparatorsDevice(&newSourceWinding, &passWinding, &temp, false)) continue;
+            newPassWinding = temp;
+            temp = newPassWinding;
+            if (!ClipToSeparatorsDevice(&passWinding, &newSourceWinding, &temp, true)) continue;
+            newPassWinding = temp;
+        }
+        
+        // Geometry passed - mark visible
+        SetBitAtomic(myVis, pnum);
+        
+        // Skip work item generation if !hasMore (no new visibility potential)
+        if (!hasMore) {
+            continue;
+        }
+        
+        // Try to claim a geometry slot (up to maxGeometriesPerPortal)
+        int geoListIdx = work.batchOutputIdx * numPortals + pnum;
+        int geoSlot = atomicAdd(&geometryCount[geoListIdx], 1);
+        
+        if (geoSlot >= maxGeometriesPerPortal) {
+            // Exceeded geometry limit for this (batchIdx, portal) - skip storing
+            continue;
+        }
+        
+        // Allocate INDIVIDUAL mightsee for this geometry
+        int newMightseeIdx = atomicAdd(mightseeAllocator, 1);
+        if (newMightseeIdx >= maxMightseeSlots) {
+            continue;  // Pool exhausted
+        }
+        
+        // Compute and store this geometry's own mightsee: myMightsee & test
+        unsigned char* newMightsee = mightseePool + (size_t)newMightseeIdx * portalbytes;
+        for (int j = 0; j < portalbytes; j++) {
+            newMightsee[j] = myMightsee[j] & test[j];
+        }
+        // Clear the target portal bit
+        int byteIdx = pnum >> 3;
+        int bitMask = ~(1 << (pnum & 7));
+        newMightsee[byteIdx] &= bitMask;
+        
+        // === DIRECT WORK ITEM CREATION (previously in Pass2) ===
+        
+        // Allocate winding slots
+        int newWindingIdx = atomicAdd(windingAllocator, 2);
+        if (newWindingIdx + 1 >= maxWorkItems * 2) {
+            continue;  // Winding pool exhausted
+        }
+        
+        // Allocate work item slot
+        int newWorkIdx = atomicAdd(outQueueSize, 1);
+        if (newWorkIdx >= maxWorkItems) {
+            continue;  // Work queue full
+        }
+        
+        // Store windings
+        windingPool[newWindingIdx] = newSourceWinding;
+        windingPool[newWindingIdx + 1] = newPassWinding;
+        
+        // Create work item directly
+        WorkItem& newWork = outQueue[newWorkIdx];
+        newWork.batchOutputIdx = work.batchOutputIdx;
+        newWork.actualPortalIdx = work.actualPortalIdx;
+        newWork.currentLeaf = p->leafNum;
+        newWork.mightseeIdx = newMightseeIdx;
+        newWork.basePlane = work.basePlane;
+        newWork.portalPlane.normal = p->planeNormal;
+        newWork.portalPlane.dist = p->planeDist;
+        newWork.sourceWindingIdx = newWindingIdx;
+        newWork.passWindingIdx = newWindingIdx + 1;
+        newWork.hasPass = 1;
+    }
+}
+
+//-----------------------------------------------------------------------------
+// UpdateCombinedFloodVisKernel - updates combinedFloodVis based on portal status
+// For each portal: if status==1 (done), use portalvis; else use portalflood
+// This mimics CPU's: if (p->status == stat_done) test = portalvis; else test = portalflood;
+//-----------------------------------------------------------------------------
+__global__ void UpdateCombinedFloodVisKernel(
+    unsigned char* __restrict__ combinedFloodVis,
+    const unsigned char* __restrict__ portalflood,
+    const unsigned char* __restrict__ batchPortalvis,  // portalvis for current batch
+    const int* __restrict__ batchPortalIndices,        // Maps batch index to actual portal index
+    const int* __restrict__ portalStatus,               // 0=use flood, 1=use computed vis
+    int numBatchPortals,
+    int numGlobalPortals,
+    int portalbytes)
+{
+    int batchIdx = blockIdx.x;
+    int byteIdx = threadIdx.x;
+    
+    if (batchIdx >= numBatchPortals || byteIdx >= portalbytes) return;
+    
+    int actualPortalIdx = batchPortalIndices[batchIdx];
+    
+    // If this portal has been processed (status==1), use its computed portalvis
+    // Otherwise keep using portalflood
+    if (portalStatus[actualPortalIdx]) {
+        combinedFloodVis[(size_t)actualPortalIdx * portalbytes + byteIdx] = 
+            batchPortalvis[(size_t)batchIdx * portalbytes + byteIdx];
+    }
+}
+
+
+//-----------------------------------------------------------------------------
 // BasePortalVis Kernel (unchanged)
 //-----------------------------------------------------------------------------
 __global__ void BasePortalVisKernel(
@@ -769,7 +995,12 @@ extern "C" void CUDA_GPU_Shutdown() {
     if (h_d_mightseeAllocator) cudaFree(h_d_mightseeAllocator);
     if (h_d_windingAllocator) cudaFree(h_d_windingAllocator);
     if (h_d_iterVisited) cudaFree(h_d_iterVisited);
-    if (h_d_mergedMightsee) cudaFree(h_d_mergedMightsee);
+    if (h_d_geometryCount) cudaFree(h_d_geometryCount);
+    if (h_d_combinedFloodVis) cudaFree(h_d_combinedFloodVis);
+    if (h_d_portalStatus) cudaFree(h_d_portalStatus);
+    if (h_d_initialWorkItems) cudaFree(h_d_initialWorkItems);
+    if (h_d_initialMightsee) cudaFree(h_d_initialMightsee);
+    if (h_d_initialWindings) cudaFree(h_d_initialWindings);
     
     // Free Pinned Memory
     if (h_pinnedQueueSize[0]) cudaFreeHost(h_pinnedQueueSize[0]);
@@ -795,8 +1026,14 @@ extern "C" void CUDA_GPU_Shutdown() {
     h_d_windingAllocator = nullptr;
     h_d_iterVisited = nullptr;
     g_iterVisitedSize = 0;
-    h_d_mergedMightsee = nullptr;
-    g_mergedMightseeSize = 0;
+    h_d_geometryCount = nullptr;
+    h_d_combinedFloodVis = nullptr;
+    g_combinedFloodVisSize = 0;
+    h_d_portalStatus = nullptr;
+    h_d_initialWorkItems = nullptr;
+    h_d_initialMightsee = nullptr;
+    h_d_initialWindings = nullptr;
+    g_initialWorkItemsCount = 0;
     h_pinnedQueueSize[0] = nullptr;
     h_pinnedQueueSize[1] = nullptr;
     g_cudaStream = nullptr;
@@ -976,27 +1213,38 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
     CUDA_CHECK(cudaMalloc(&h_d_portalvis, visSize));
     CUDA_CHECK(cudaMemset(h_d_portalvis, 0, visSize));
     
-    // Allocate per-iteration deduplication array (Option D2)
+    // Allocate per-iteration deduplication array (kept for compatibility, but not used in new kernel)
     // Size: batchSize * numGlobalPortals integers (for atomicExch)
     size_t iterVisitedSize = (size_t)numPortals * g_numPortals * sizeof(int);
     if (g_iterVisitedSize < (int)(numPortals * g_numPortals)) {
         if (h_d_iterVisited) cudaFree(h_d_iterVisited);
         CUDA_CHECK(cudaMalloc(&h_d_iterVisited, iterVisitedSize));
         g_iterVisitedSize = numPortals * g_numPortals;
-        printf("VVIS CUDA: Allocated iterVisited array: %.1f MB\n",
-               iterVisitedSize / (1024.0 * 1024.0));
     }
     
-    // Allocate merged mightsee buffer for atomic OR merging (Option D2 enhanced)
-    // Size: batchSize * numGlobalPortals * portalbytes - can be very large!
-    size_t mergedMightseeSize = (size_t)numPortals * g_numPortals * portalbytes;
-    if (g_mergedMightseeSize < mergedMightseeSize) {
-        if (h_d_mergedMightsee) cudaFree(h_d_mergedMightsee);
-        CUDA_CHECK(cudaMalloc(&h_d_mergedMightsee, mergedMightseeSize));
-        g_mergedMightseeSize = mergedMightseeSize;
-        printf("VVIS CUDA: Allocated mergedMightsee buffer: %.1f MB (WARNING: large!)\n",
-               mergedMightseeSize / (1024.0 * 1024.0));
+    // Allocate geometry count buffer for multi-geometry support
+    // Size: batchSize * numGlobalPortals integers
+    size_t geometryCountSize = (size_t)numPortals * g_numPortals * sizeof(int);
+    if (!h_d_geometryCount) {
+        CUDA_CHECK(cudaMalloc(&h_d_geometryCount, geometryCountSize));
+        printf("VVIS CUDA: Allocated geometryCount buffer: %.1f MB\n",
+               geometryCountSize / (1024.0 * 1024.0));
     }
+    
+    
+
+    // Allocate and initialize combinedFloodVis as copy of portalflood
+    // This starts with flood visibility and gets updated with computed portalvis after each batch
+    size_t floodVisSize = (size_t)g_numPortals * portalbytes;
+    if (g_combinedFloodVisSize < floodVisSize) {
+        if (h_d_combinedFloodVis) cudaFree(h_d_combinedFloodVis);
+        CUDA_CHECK(cudaMalloc(&h_d_combinedFloodVis, floodVisSize));
+        g_combinedFloodVisSize = floodVisSize;
+        printf("VVIS CUDA: Allocated combinedFloodVis buffer: %.1f MB\n",
+               floodVisSize / (1024.0 * 1024.0));
+    }
+    // Initialize combinedFloodVis from portalflood (starting point for progressive updates)
+    CUDA_CHECK(cudaMemcpy(h_d_combinedFloodVis, h_d_portalflood, floodVisSize, cudaMemcpyDeviceToDevice));
     
     // Create initial work items on host
     std::vector<WorkItem> initialWork(numPortals);
@@ -1080,90 +1328,180 @@ extern "C" bool CUDA_GPU_PortalFlowBatch(
     CUDA_CHECK(cudaMalloc(&d_portalMapping, numPortals * sizeof(int)));
     CUDA_CHECK(cudaMemcpy(d_portalMapping, portalIndices, numPortals * sizeof(int), cudaMemcpyHostToDevice));
     
-    // BFS loop with async transfers using Pinned Memory and Stream
-    int currentQueue = 0;
-    int iteration = 0;
+    // Allocate portal status array (0 = use flood, 1 = use computed vis)
+    if (!h_d_portalStatus) {
+        CUDA_CHECK(cudaMalloc(&h_d_portalStatus, g_numPortals * sizeof(int)));
+    }
+    CUDA_CHECK(cudaMemset(h_d_portalStatus, 0, g_numPortals * sizeof(int)));
+    
+    // Store initial work items on GPU for epoch resets
+    if (g_initialWorkItemsCount < numPortals) {
+        if (h_d_initialWorkItems) cudaFree(h_d_initialWorkItems);
+        if (h_d_initialMightsee) cudaFree(h_d_initialMightsee);
+        if (h_d_initialWindings) cudaFree(h_d_initialWindings);
+        
+        CUDA_CHECK(cudaMalloc(&h_d_initialWorkItems, numPortals * sizeof(WorkItem)));
+        CUDA_CHECK(cudaMalloc(&h_d_initialMightsee, numPortals * portalbytes));
+        CUDA_CHECK(cudaMalloc(&h_d_initialWindings, numPortals * sizeof(GPUWinding)));
+        g_initialWorkItemsCount = numPortals;
+    }
+    
+    // Copy initial data to persistent storage
+    CUDA_CHECK(cudaMemcpy(h_d_initialWorkItems, initialWork.data(),
+               numPortals * sizeof(WorkItem), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(h_d_initialMightsee, initialMightsee.data(),
+               numPortals * portalbytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(h_d_initialWindings, initialWindings.data(),
+               numPortals * sizeof(GPUWinding), cudaMemcpyHostToDevice));
+    
+    // Upload initial work to queue 0
+    CUDA_CHECK(cudaMemcpy(h_d_workQueue[0], initialWork.data(),
+               numPortals * sizeof(WorkItem), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(h_d_mightseePool, initialMightsee.data(),
+               numPortals * portalbytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(h_d_windingPool, initialWindings.data(),
+               numPortals * sizeof(GPUWinding), cudaMemcpyHostToDevice));
+    
     int threadsPerBlock = 128;
     
-    // Initialize pinned queue sizes
-    *h_pinnedQueueSize[0] = numPortals;
-    *h_pinnedQueueSize[1] = 0;
+    //==========================================================================
+    // MULTI-EPOCH BFS LOOP
+    // Each epoch runs a complete BFS exploration
+    // After each epoch, combinedFloodVis is updated with discovered portalvis
+    // Next epoch uses hasMore checks with updated visibility for better pruning
+    // Convergence: stop when BFS iterations don't increase (no new visibility found)
+    //==========================================================================
+    int prevIteration = 0;
     
-    while (iteration < MAX_ITERATIONS) {
-        // Read queue size from pinned memory (was copied async in previous iteration)
-        queueSize = *h_pinnedQueueSize[currentQueue];
+    for (int epoch = 0; epoch < MAX_EPOCHS; epoch++) {
+        // Reset BFS queue to initial state for this epoch
+        CUDA_CHECK(cudaMemcpy(h_d_workQueue[0], h_d_initialWorkItems,
+                   numPortals * sizeof(WorkItem), cudaMemcpyDeviceToDevice));
         
-        if (queueSize == 0) break;
+        int zero = 0;
+        int queueSize = numPortals;
+        CUDA_CHECK(cudaMemcpy(h_d_queueSize[0], &queueSize, sizeof(int), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(h_d_queueSize[1], &zero, sizeof(int), cudaMemcpyHostToDevice));
         
-        // Clear output queue size on device (async)
-        *h_pinnedQueueSize[1 - currentQueue] = 0;
-        cudaMemcpyAsync(h_d_queueSize[1 - currentQueue], h_pinnedQueueSize[1 - currentQueue],
-                        sizeof(int), cudaMemcpyHostToDevice, g_cudaStream);
+        // Reset mightsee pool to initial state
+        CUDA_CHECK(cudaMemcpy(h_d_mightseePool, h_d_initialMightsee,
+                   numPortals * portalbytes, cudaMemcpyDeviceToDevice));
         
-        // Reset iterVisited for this iteration (Option D2)
-        // This allows each BFS iteration to track its own (batchIdx, portal) claims
-        cudaMemsetAsync(h_d_iterVisited, 0, (size_t)numPortals * g_numPortals * sizeof(int), g_cudaStream);
+        // Reset winding pool to initial state
+        CUDA_CHECK(cudaMemcpy(h_d_windingPool, h_d_initialWindings,
+                   numPortals * sizeof(GPUWinding), cudaMemcpyDeviceToDevice));
         
-        // Reset mergedMightsee buffer for this iteration (Option D2 enhanced)
-        // MUST be zeroed so atomic OR starts fresh each iteration
-        cudaMemsetAsync(h_d_mergedMightsee, 0, (size_t)numPortals * g_numPortals * portalbytes, g_cudaStream);
+        // Reset allocators
+        int mightseeStart = numPortals;
+        int windingStart = numPortals;
+        CUDA_CHECK(cudaMemcpy(h_d_mightseeAllocator, &mightseeStart, sizeof(int), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(h_d_windingAllocator, &windingStart, sizeof(int), cudaMemcpyHostToDevice));
         
-        // NOTE: Do NOT reset allocators here - work items in queue still reference previous allocations
+        // Initialize pinned queue sizes
+        *h_pinnedQueueSize[0] = numPortals;
+        *h_pinnedQueueSize[1] = 0;
         
-        // Launch kernel (async on stream)
-        int numBlocks = (queueSize + threadsPerBlock - 1) / threadsPerBlock;
+        int currentQueue = 0;
+        int iteration = 0;
         
-        ProcessWorkItemsKernel<<<numBlocks, threadsPerBlock, 0, g_cudaStream>>>(
-            h_d_workQueue[currentQueue], queueSize,
-            h_d_workQueue[1 - currentQueue], h_d_queueSize[1 - currentQueue],
-            h_d_portals, h_d_windingPoints,
-            h_d_leafs, h_d_leafPortalIndices,
-            h_d_portalflood, h_d_portalvis,
-            h_d_mightseePool, h_d_windingPool,
-            h_d_mightseeAllocator, h_d_windingAllocator,
-            h_d_iterVisited, h_d_mergedMightsee, numPortals,  // Per-iteration deduplication + mightsee merge
-            g_numPortals, portalbytes, maxWorkItems);
-        
-        cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess) {
-            snprintf(g_lastError, sizeof(g_lastError),
-                     "BFS kernel launch failed: %s", cudaGetErrorString(err));
-            cudaFree(d_portalMapping);
-            return false;
+        // BFS loop for this epoch
+        while (iteration < MAX_ITERATIONS) {
+            queueSize = *h_pinnedQueueSize[currentQueue];
+            
+            if (queueSize == 0) break;
+            
+            // Clear output queue size on device (async)
+            *h_pinnedQueueSize[1 - currentQueue] = 0;
+            cudaMemcpyAsync(h_d_queueSize[1 - currentQueue], h_pinnedQueueSize[1 - currentQueue],
+                            sizeof(int), cudaMemcpyHostToDevice, g_cudaStream);
+            
+            // Reset geometry count for this iteration (allows up to MAX_GEOMETRIES_PER_PORTAL per pair)
+            cudaMemsetAsync(h_d_geometryCount, 0, (size_t)numPortals * g_numPortals * sizeof(int), g_cudaStream);
+            
+            // Get current mightsee pool size for limit checking
+            int maxMightseeSlots = maxWorkItems;  // Use same limit as work items
+            
+            // =========== SINGLE-PASS BFS ITERATION ===========
+            int numBlocks = (queueSize + threadsPerBlock - 1) / threadsPerBlock;
+            
+            BFSIterationKernel<<<numBlocks, threadsPerBlock, 0, g_cudaStream>>>(
+                h_d_workQueue[currentQueue], queueSize,
+                h_d_workQueue[1 - currentQueue], h_d_queueSize[1 - currentQueue],
+                h_d_portals, h_d_windingPoints,
+                h_d_leafs, h_d_leafPortalIndices,
+                h_d_combinedFloodVis, h_d_portalvis,
+                h_d_mightseePool, h_d_windingPool,
+                h_d_mightseeAllocator, h_d_windingAllocator,
+                h_d_geometryCount,
+                g_numPortals, portalbytes,
+                MAX_GEOMETRIES_PER_PORTAL, maxMightseeSlots, maxWorkItems);
+            
+            cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) {
+                snprintf(g_lastError, sizeof(g_lastError),
+                         "BFSIterationKernel launch failed: %s", cudaGetErrorString(err));
+                cudaFree(d_portalMapping);
+                return false;
+            }
+
+            
+            // Async copy next queue size
+            cudaMemcpyAsync(h_pinnedQueueSize[1 - currentQueue], h_d_queueSize[1 - currentQueue],
+                            sizeof(int), cudaMemcpyDeviceToHost, g_cudaStream);
+            
+            err = cudaStreamSynchronize(g_cudaStream);
+            if (err != cudaSuccess) {
+                snprintf(g_lastError, sizeof(g_lastError),
+                         "BFS iteration failed: %s", cudaGetErrorString(err));
+                cudaFree(d_portalMapping);
+                return false;
+            }
+            
+            currentQueue = 1 - currentQueue;
+            iteration++;
         }
         
-        // Async copy next queue size from device to pinned memory
-        // This will complete after kernel finishes (stream ordering)
-        cudaMemcpyAsync(h_pinnedQueueSize[1 - currentQueue], h_d_queueSize[1 - currentQueue],
-                        sizeof(int), cudaMemcpyDeviceToHost, g_cudaStream);
+        // End of epoch - update combinedFloodVis with computed portalvis
+        for (int i = 0; i < numPortals; i++) {
+            int actualPortalIdx = portalIndices[i];
+            size_t srcOffset = (size_t)i * portalbytes;
+            size_t dstOffset = (size_t)actualPortalIdx * portalbytes;
+            cudaMemcpyAsync(
+                h_d_combinedFloodVis + dstOffset,
+                h_d_portalvis + srcOffset,
+                portalbytes,
+                cudaMemcpyDeviceToDevice,
+                g_cudaStream
+            );
+            
+            // Mark this portal as "done" - use portalvis in future epochs
+            int one = 1;
+            cudaMemcpyAsync(
+                h_d_portalStatus + actualPortalIdx,
+                &one,
+                sizeof(int),
+                cudaMemcpyHostToDevice,
+                g_cudaStream
+            );
+        }
+        cudaStreamSynchronize(g_cudaStream);
         
-        // Synchronize stream (wait for kernel and memcpy to complete)
-        err = cudaStreamSynchronize(g_cudaStream);
-        if (err != cudaSuccess) {
-            snprintf(g_lastError, sizeof(g_lastError),
-                     "BFS kernel execution failed: %s", cudaGetErrorString(err));
-            cudaFree(d_portalMapping);
-            return false;
+        // Convergence check: if BFS completed in same or fewer iterations than previous epoch,
+        // no new visibility was discovered (hasMore checks passed less often)
+        printf("  Epoch %d: %d iterations\n", epoch, iteration);
+        
+        if (epoch > 0 && iteration <= prevIteration) {
+            printf("  Converged at epoch %d\n", epoch);
+            break;
         }
         
-        // Switch queues
-        currentQueue = 1 - currentQueue;
-        iteration++;
-        
-        // Progress report every 10 iterations
-#ifdef DEBUG
-        if (iteration % 10 == 0) {
-            printf("  BFS iteration %d: queue size %d\n", iteration, *h_pinnedQueueSize[currentQueue]);
-        }
-#endif
+        prevIteration = iteration;
     }
-#ifdef DEBUG
-    printf("  BFS completed in %d iterations\n", iteration);
-#endif
     
-    // Download results
+    // Download final results
     CUDA_CHECK(cudaMemcpy(portalvis, h_d_portalvis, visSize, cudaMemcpyDeviceToHost));
     
     cudaFree(d_portalMapping);
     return true;
 }
+
