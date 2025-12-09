@@ -16,9 +16,8 @@
 //-----------------------------------------------------------------------------
 #define GPU_MAX_WINDING_POINTS 12
 #define ON_VIS_EPSILON 0.015625f
-#define MAX_WORK_ITEMS 2000000      // Maximum work items in queue (increased for deep exploration)
-#define MAX_ITERATIONS 500          // Maximum BFS iterations (increased for complex maps)
-#define MAX_EPOCHS 100              // Maximum epochs for multi-epoch BFS (convergence iterations)
+#define MAX_ITERATIONS 500           // Maximum BFS iterations (increased for complex maps)
+#define MAX_EPOCHS 100               // Maximum epochs for multi-epoch BFS (convergence iterations)
 #define MAX_GEOMETRIES_PER_PORTAL 64 // Maximum geometries to keep per (batchIdx, portal) pair per iteration
 
 // Side classifications
@@ -102,10 +101,12 @@ static unsigned char* h_d_portalvis = nullptr;
 // BFS work queue pools
 static WorkItem* h_d_workQueue[2] = {nullptr, nullptr};
 static int* h_d_queueSize[2] = {nullptr, nullptr};
-static unsigned char* h_d_mightseePool = nullptr;
-static GPUWinding* h_d_windingPool = nullptr;
-static int* h_d_mightseeAllocator = nullptr;
-static int* h_d_windingAllocator = nullptr;
+// Double-buffered mightsee pool: alternate each iteration to reuse memory
+static unsigned char* h_d_mightseePool[2] = {nullptr, nullptr};
+static int* h_d_mightseeAllocator[2] = {nullptr, nullptr};
+// Double-buffered winding pool: alternate each iteration to reuse memory
+static GPUWinding* h_d_windingPool[2] = {nullptr, nullptr};
+static int* h_d_windingAllocator[2] = {nullptr, nullptr};
 
 // Pinned Memory for async transfers (reduces CPU-GPU transfer overhead)
 static int* h_pinnedQueueSize[2] = {nullptr, nullptr};
@@ -115,6 +116,9 @@ static cudaStream_t g_cudaStream = nullptr;
 // Size: batchSize * numPortals bytes, reset at start of each BFS iteration
 static int* h_d_iterVisited = nullptr;
 static int g_iterVisitedSize = 0;
+
+// Used by cudaMemcpy zero memory
+static const int ZERO = 0;
 
 // Merged mightsee buffer: accumulates mightsee bits from all threads reaching same (batchIdx, portal)
 // Size: batchSize * numPortals * portalbytes, reset at start of each BFS iteration
@@ -771,10 +775,12 @@ __global__ void BFSIterationKernel(
     const int* __restrict__ leafPortalIndices,
     const unsigned char* __restrict__ combinedFloodVis,
     unsigned char* __restrict__ portalvis,
-    unsigned char* __restrict__ mightseePool,
-    GPUWinding* __restrict__ windingPool,
-    int* __restrict__ mightseeAllocator,
-    int* __restrict__ windingAllocator,
+    const unsigned char* __restrict__ mightseePoolIn,   // Input pool (read from)
+    unsigned char* __restrict__ mightseePoolOut,        // Output pool (write to)
+    const GPUWinding* __restrict__ windingPoolIn,       // Input winding pool (read from)
+    GPUWinding* __restrict__ windingPoolOut,            // Output winding pool (write to)
+    int* __restrict__ mightseeAllocator,                // Output mightsee pool's allocator
+    int* __restrict__ windingAllocator,                 // Output winding pool's allocator
     unsigned int* __restrict__ geometryCount,  // Changed to unsigned int for generation encoding
     int currentGeneration,                      // Current generation for geometry counting
     int numPortals,
@@ -795,14 +801,15 @@ __global__ void BFSIterationKernel(
     const GPULeaf* leaf = &leafs[actualLeaf];
     
     // Use portalbytes16 (padded) for pool offsets to enable 128-bit aligned access
-    unsigned char* myMightsee = mightseePool + (size_t)work.mightseeIdx * portalbytes16;
+    // Read from INPUT pool
+    const unsigned char* myMightsee = mightseePoolIn + (size_t)work.mightseeIdx * portalbytes16;
     unsigned char* myVis = portalvis + (size_t)work.batchOutputIdx * portalbytes16;
     
-    // Load source winding
-    GPUWinding sourceWinding = windingPool[work.sourceWindingIdx];
+    // Load source winding from INPUT pool
+    GPUWinding sourceWinding = windingPoolIn[work.sourceWindingIdx];
     GPUWinding passWinding;
     if (hasPass) {
-        passWinding = windingPool[work.passWindingIdx];
+        passWinding = windingPoolIn[work.passWindingIdx];
     }
     
     // Process all portals in this leaf
@@ -887,7 +894,8 @@ __global__ void BFSIterationKernel(
         }
         
         // Compute and store this geometry's own mightsee using 128-bit operations
-        unsigned char* newMightsee = mightseePool + (size_t)newMightseeIdx * portalbytes16;
+        // Write to OUTPUT pool (double-buffered)
+        unsigned char* newMightsee = mightseePoolOut + (size_t)newMightseeIdx * portalbytes16;
         CopyMightseeAnd128(newMightsee, myMightsee, test, portalbytes16);
         
         // Clear the target portal bit
@@ -909,9 +917,9 @@ __global__ void BFSIterationKernel(
             continue;  // Work queue full
         }
         
-        // Store windings
-        windingPool[newWindingIdx] = newSourceWinding;
-        windingPool[newWindingIdx + 1] = newPassWinding;
+        // Store windings to OUTPUT pool
+        windingPoolOut[newWindingIdx] = newSourceWinding;
+        windingPoolOut[newWindingIdx + 1] = newPassWinding;
         
         // Create work item directly
         WorkItem& newWork = outQueue[newWorkIdx];
@@ -1099,10 +1107,14 @@ extern "C" void CUDA_GPU_Shutdown() {
     if (h_d_workQueue[1]) cudaFree(h_d_workQueue[1]);
     if (h_d_queueSize[0]) cudaFree(h_d_queueSize[0]);
     if (h_d_queueSize[1]) cudaFree(h_d_queueSize[1]);
-    if (h_d_mightseePool) cudaFree(h_d_mightseePool);
-    if (h_d_windingPool) cudaFree(h_d_windingPool);
-    if (h_d_mightseeAllocator) cudaFree(h_d_mightseeAllocator);
-    if (h_d_windingAllocator) cudaFree(h_d_windingAllocator);
+    if (h_d_mightseePool[0]) cudaFree(h_d_mightseePool[0]);
+    if (h_d_mightseePool[1]) cudaFree(h_d_mightseePool[1]);
+    if (h_d_mightseeAllocator[0]) cudaFree(h_d_mightseeAllocator[0]);
+    if (h_d_mightseeAllocator[1]) cudaFree(h_d_mightseeAllocator[1]);
+    if (h_d_windingPool[0]) cudaFree(h_d_windingPool[0]);
+    if (h_d_windingPool[1]) cudaFree(h_d_windingPool[1]);
+    if (h_d_windingAllocator[0]) cudaFree(h_d_windingAllocator[0]);
+    if (h_d_windingAllocator[1]) cudaFree(h_d_windingAllocator[1]);
     if (h_d_iterVisited) cudaFree(h_d_iterVisited);
     if (h_d_geometryCount) cudaFree(h_d_geometryCount);
     if (h_d_currentGeneration) cudaFree(h_d_currentGeneration);
@@ -1130,10 +1142,14 @@ extern "C" void CUDA_GPU_Shutdown() {
     h_d_workQueue[1] = nullptr;
     h_d_queueSize[0] = nullptr;
     h_d_queueSize[1] = nullptr;
-    h_d_mightseePool = nullptr;
-    h_d_windingPool = nullptr;
-    h_d_mightseeAllocator = nullptr;
-    h_d_windingAllocator = nullptr;
+    h_d_mightseePool[0] = nullptr;
+    h_d_mightseePool[1] = nullptr;
+    h_d_mightseeAllocator[0] = nullptr;
+    h_d_mightseeAllocator[1] = nullptr;
+    h_d_windingPool[0] = nullptr;
+    h_d_windingPool[1] = nullptr;
+    h_d_windingAllocator[0] = nullptr;
+    h_d_windingAllocator[1] = nullptr;
     h_d_iterVisited = nullptr;
     g_iterVisitedSize = 0;
     h_d_geometryCount = nullptr;
@@ -1294,16 +1310,20 @@ static bool AllocateBFSPools(int maxWorkItems, int portalbytes16) {
     if (h_d_workQueue[1]) cudaFree(h_d_workQueue[1]);
     if (h_d_queueSize[0]) cudaFree(h_d_queueSize[0]);
     if (h_d_queueSize[1]) cudaFree(h_d_queueSize[1]);
-    if (h_d_mightseePool) cudaFree(h_d_mightseePool);
-    if (h_d_windingPool) cudaFree(h_d_windingPool);
-    if (h_d_mightseeAllocator) cudaFree(h_d_mightseeAllocator);
-    if (h_d_windingAllocator) cudaFree(h_d_windingAllocator);
+    if (h_d_mightseePool[0]) cudaFree(h_d_mightseePool[0]);
+    if (h_d_mightseePool[1]) cudaFree(h_d_mightseePool[1]);
+    if (h_d_mightseeAllocator[0]) cudaFree(h_d_mightseeAllocator[0]);
+    if (h_d_mightseeAllocator[1]) cudaFree(h_d_mightseeAllocator[1]);
+    if (h_d_windingPool[0]) cudaFree(h_d_windingPool[0]);
+    if (h_d_windingPool[1]) cudaFree(h_d_windingPool[1]);
+    if (h_d_windingAllocator[0]) cudaFree(h_d_windingAllocator[0]);
+    if (h_d_windingAllocator[1]) cudaFree(h_d_windingAllocator[1]);
     
     size_t queueSize = (size_t)maxWorkItems * sizeof(WorkItem);
-    size_t mightseeSize = (size_t)maxWorkItems * portalbytes16;
+    size_t mightseeSize = (size_t)maxWorkItems * portalbytes16;  // Each pool is full size
     size_t windingSize = (size_t)maxWorkItems * 2 * sizeof(GPUWinding);
     
-    printf("VVIS CUDA BFS: Allocating pools - queue: %.1f MB x2, mightsee: %.1f MB, winding: %.1f MB\n",
+    printf("VVIS CUDA BFS: Allocating pools - queue: %.1f MB x2, mightsee: %.1f MB x2, winding: %.1f MB x2\n",
            queueSize / (1024.0 * 1024.0),
            mightseeSize / (1024.0 * 1024.0),
            windingSize / (1024.0 * 1024.0));
@@ -1312,10 +1332,16 @@ static bool AllocateBFSPools(int maxWorkItems, int portalbytes16) {
     CUDA_CHECK(cudaMalloc(&h_d_workQueue[1], queueSize));
     CUDA_CHECK(cudaMalloc(&h_d_queueSize[0], sizeof(int)));
     CUDA_CHECK(cudaMalloc(&h_d_queueSize[1], sizeof(int)));
-    CUDA_CHECK(cudaMalloc(&h_d_mightseePool, mightseeSize));
-    CUDA_CHECK(cudaMalloc(&h_d_windingPool, windingSize));
-    CUDA_CHECK(cudaMalloc(&h_d_mightseeAllocator, sizeof(int)));
-    CUDA_CHECK(cudaMalloc(&h_d_windingAllocator, sizeof(int)));
+    // Double-buffered mightsee pools for iteration reuse
+    CUDA_CHECK(cudaMalloc(&h_d_mightseePool[0], mightseeSize));
+    CUDA_CHECK(cudaMalloc(&h_d_mightseePool[1], mightseeSize));
+    CUDA_CHECK(cudaMalloc(&h_d_mightseeAllocator[0], sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&h_d_mightseeAllocator[1], sizeof(int)));
+    // Double-buffered winding pools for iteration reuse
+    CUDA_CHECK(cudaMalloc(&h_d_windingPool[0], windingSize));
+    CUDA_CHECK(cudaMalloc(&h_d_windingPool[1], windingSize));
+    CUDA_CHECK(cudaMalloc(&h_d_windingAllocator[0], sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&h_d_windingAllocator[1], sizeof(int)));
     
     g_maxWorkItems = maxWorkItems;
     
@@ -1399,12 +1425,11 @@ extern "C" bool CUDA_GPU_PortalFlowBatchSinglePass(
     // Allocate generation counter if not already done
     if (!h_d_currentGeneration) {
         CUDA_CHECK(cudaMalloc(&h_d_currentGeneration, sizeof(int)));
-        int zero = 0;
-        CUDA_CHECK(cudaMemcpy(h_d_currentGeneration, &zero, sizeof(int), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(h_d_currentGeneration, &ZERO, sizeof(int), cudaMemcpyHostToDevice));
     }
     
     // Use g_portalbytes16 for comparison to avoid false reallocations
-    if (h_d_mightseePool == nullptr) {
+    if (h_d_mightseePool[0] == nullptr) {
         // Allocate pools using VRAM-based optimal size
         int maxWorkItems = GetOptimalMaxWorkItems(g_portalbytes16);
         if (g_maxWorkItems <= maxWorkItems) {
@@ -1511,25 +1536,27 @@ extern "C" bool CUDA_GPU_PortalFlowBatchSinglePass(
     // Upload initial work items
     CUDA_CHECK(cudaMemcpy(h_d_workQueue[0], initialWork.data(),
                numPortals * sizeof(WorkItem), cudaMemcpyHostToDevice));
-    
-    int zero = 0;
+
     int queueSize = numPortals;
     CUDA_CHECK(cudaMemcpy(h_d_queueSize[0], &queueSize, sizeof(int), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(h_d_queueSize[1], &zero, sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(h_d_queueSize[1], &ZERO, sizeof(int), cudaMemcpyHostToDevice));
     
-    // Upload initial mightsee (use portalbytes16 for alignment)
-    CUDA_CHECK(cudaMemcpy(h_d_mightseePool, initialMightsee.data(),
+    // Upload initial mightsee to pool[0] (use portalbytes16 for alignment)
+    CUDA_CHECK(cudaMemcpy(h_d_mightseePool[0], initialMightsee.data(),
                numPortals * g_portalbytes16, cudaMemcpyHostToDevice));
     
-    // Upload initial windings
-    CUDA_CHECK(cudaMemcpy(h_d_windingPool, initialWindings.data(),
+    // Upload initial windings to pool[0] (we start with currentQueue=0)
+    CUDA_CHECK(cudaMemcpy(h_d_windingPool[0], initialWindings.data(),
                numPortals * sizeof(GPUWinding), cudaMemcpyHostToDevice));
     
     // Initialize allocators (start after initial items)
+    // Both mightsee and winding pools start at numPortals since initial data is at 0..numPortals-1
     int mightseeStart = numPortals;
     int windingStart = numPortals;
-    CUDA_CHECK(cudaMemcpy(h_d_mightseeAllocator, &mightseeStart, sizeof(int), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(h_d_windingAllocator, &windingStart, sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(h_d_mightseeAllocator[0], &mightseeStart, sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(h_d_mightseeAllocator[1], &mightseeStart, sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(h_d_windingAllocator[0], &windingStart, sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(h_d_windingAllocator[1], &windingStart, sizeof(int), cudaMemcpyHostToDevice));
     
     // We also need to map batch index to actual portal index for correct flood lookup
     // Create a mapping array
@@ -1566,9 +1593,10 @@ extern "C" bool CUDA_GPU_PortalFlowBatchSinglePass(
     // Upload initial work to queue 0
     CUDA_CHECK(cudaMemcpy(h_d_workQueue[0], initialWork.data(),
                numPortals * sizeof(WorkItem), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(h_d_mightseePool, initialMightsee.data(),
+    // Upload initial mightsee to pool[0] (we start with currentQueue=0)
+    CUDA_CHECK(cudaMemcpy(h_d_mightseePool[0], initialMightsee.data(),
                numPortals * g_portalbytes16, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(h_d_windingPool, initialWindings.data(),
+    CUDA_CHECK(cudaMemcpy(h_d_windingPool[0], initialWindings.data(),
                numPortals * sizeof(GPUWinding), cudaMemcpyHostToDevice));
     
     int threadsPerBlock = 128;
@@ -1594,6 +1622,13 @@ extern "C" bool CUDA_GPU_PortalFlowBatchSinglePass(
         cudaMemcpyAsync(h_d_queueSize[1 - currentQueue], h_pinnedQueueSize[1 - currentQueue],
                         sizeof(int), cudaMemcpyHostToDevice, g_cudaStream);
         
+        // Reset OUTPUT mightsee and winding allocators to 0 for pool reuse (double-buffering)
+        // Input pool = currentQueue, Output pool = 1 - currentQueue
+        cudaMemcpyAsync(h_d_mightseeAllocator[1 - currentQueue], &ZERO,
+                        sizeof(int), cudaMemcpyHostToDevice, g_cudaStream);
+        cudaMemcpyAsync(h_d_windingAllocator[1 - currentQueue], &ZERO,
+                        sizeof(int), cudaMemcpyHostToDevice, g_cudaStream);
+        
         // Generation-based geometry count reset (no memset needed!)
         // Use globalEpoch passed from bridge for generation counting
         int currentGeneration = globalEpoch * MAX_ITERATIONS + iteration;
@@ -1610,8 +1645,12 @@ extern "C" bool CUDA_GPU_PortalFlowBatchSinglePass(
             h_d_portals, h_d_windingPoints,
             h_d_leafs, h_d_leafPortalIndices,
             h_d_combinedFloodVis, h_d_portalvis,
-            h_d_mightseePool, h_d_windingPool,
-            h_d_mightseeAllocator, h_d_windingAllocator,
+            h_d_mightseePool[currentQueue],      // Input pool (read from)
+            h_d_mightseePool[1 - currentQueue],  // Output pool (write to)
+            h_d_windingPool[currentQueue],       // Input winding pool (read from)
+            h_d_windingPool[1 - currentQueue],   // Output winding pool (write to)
+            h_d_mightseeAllocator[1 - currentQueue],  // Output mightsee pool's allocator
+            h_d_windingAllocator[1 - currentQueue],   // Output winding pool's allocator
             h_d_geometryCount,
             currentGeneration,  // Pass generation for geometry counting
             g_numPortals, g_portalbytes, g_portalbytes16,  // Pass both portalbytes
@@ -1642,9 +1681,10 @@ extern "C" bool CUDA_GPU_PortalFlowBatchSinglePass(
         iteration++;
         
         // Check for pool exhaustion - warn but continue
+        // Note: After queue swap, (1 - currentQueue) is the pool we just WROTE to
         int mightseeUsed, windingUsed;
-        cudaMemcpy(&mightseeUsed, h_d_mightseeAllocator, sizeof(int), cudaMemcpyDeviceToHost);
-        cudaMemcpy(&windingUsed, h_d_windingAllocator, sizeof(int), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&mightseeUsed, h_d_mightseeAllocator[1 - currentQueue], sizeof(int), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&windingUsed, h_d_windingAllocator[1 - currentQueue], sizeof(int), cudaMemcpyDeviceToHost);
         int nextQueueSize = *h_pinnedQueueSize[currentQueue];
         
         // Warn if pools exceeded (only once per batch)
