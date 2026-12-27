@@ -1,4 +1,4 @@
-"""Run the ordered VVIS and/or VRAD bounce or Final sky checks on a private BSP copy."""
+"""Run the ordered VVIS and/or VRAD bounce, sky or transfer checks on a private BSP copy."""
 import argparse
 from pathlib import Path
 import re
@@ -9,8 +9,15 @@ import subprocess
 def run(tool, options, args):
     log = args.output / (tool + ".txt")
     sky = tool == "vrad" and args.final_sky
-    flag = "-cuda_sky_check" if sky else "-cuda_check"
-    command = [str(args.bin / (tool + ".exe")), flag, "-threads", str(args.threads),
+    transfers = tool == "vrad" and args.transfers
+    flags = []
+    if sky:
+        flags.append("-cuda_sky_check")
+    if transfers:
+        flags.append("-cuda_transfers_check")
+    if not flags:
+        flags.append("-cuda_check")
+    command = [str(args.bin / (tool + ".exe")), *flags, "-threads", str(args.threads),
                "-game", str(args.game), *options, args.bsp.name]
     print(f"Running {tool}; log: {log}", flush=True)
     with log.open("xb") as stream:
@@ -30,6 +37,12 @@ def run(tool, options, args):
             if len(packets) != 2:
                 raise RuntimeError(f"Expected two verified Final sky passes (-both): {log}")
             print(f"Verified {sum(map(int, packets))} sky packets across LDR and HDR")
+        if transfers:
+            rays = re.findall(rb"CUDA transfers verified: ([1-9][0-9]*) rays, [1-9][0-9]* packets, [1-9][0-9]* batches\.", data)
+            if len(rays) != 2:
+                raise RuntimeError(f"Expected two verified transfer passes (-both): {log}")
+            print(f"Verified {sum(map(int, rays))} transfer rays across LDR and HDR")
+        if sky or transfers:
             return
         counts = []
         for part in data.split(b"CUDA transfer table ready:")[1:]:
@@ -48,13 +61,17 @@ def main():
     parser.add_argument("--game", required=True, type=Path, help="mod with gameinfo.txt")
     parser.add_argument("--threads", type=int, choices=range(1, 17), default=16)
     parser.add_argument("--gmod-lights", action="store_true",
-                        help="enable VRAD light_directional entities (does not mount game assets)")
+                        help="enable VRAD GMod directional lights and sun bump response (does not mount game assets)")
     parser.add_argument("--final-sky", action="store_true",
                         help="check -both -final sky visibility instead of bounces (needs light_environment)")
+    parser.add_argument("--transfers", action="store_true",
+                        help="check transfer rays instead of bounces; combine with --final-sky to check both")
     parser.add_argument("--only", choices=("vvis", "vrad"))
     parser.add_argument("bsp", type=Path, help="input BSP (needs matching PRT for VVIS)")
     parser.add_argument("output", type=Path, help="new, non-existing directory for copies and logs")
     args = parser.parse_args()
+    if args.transfers and args.only == "vvis":
+        parser.error("--transfers requires VRAD")
     if args.final_sky and args.only == "vvis":
         parser.error("--final-sky requires VRAD")
     if args.gmod_lights and args.only == "vvis":
@@ -73,7 +90,7 @@ def main():
         run("vvis", [], args)
     if args.only != "vvis":
         options = ["-both"]
-        if args.final_sky:
+        if args.final_sky or args.transfers:
             options.append("-final")
         if args.gmod_lights:
             options.append("-gmod_lights")

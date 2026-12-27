@@ -1565,6 +1565,9 @@ static void ReceiverNormals( CPatch *patch, Vector *normals )
 #include "../hammer_cuda/vrad_cuda.inc"
 #ifdef _WIN64
 static bool g_cudaSky, g_checkSky;
+static bool g_cudaTransfers, g_checkTransfers;
+void BeginTransferRays(bool check);
+void EndTransferRays();
 void BeginFinalSky(bool check);
 void EndFinalSky();
 #endif
@@ -2099,7 +2102,18 @@ bool RadWorld_Go()
 			addlight.SetSize( g_Patches.Size() );
 			memset( addlight.Base(), 0, g_Patches.Size() * sizeof( bumplights_t ) );
 
+#ifdef _WIN64
+			if (g_cudaTransfers)
+			{
+				gpu.Wait();
+				BeginTransferRays(g_checkTransfers);
+			}
+#endif
 			MakeAllScales ();
+#ifdef _WIN64
+			if (g_cudaTransfers)
+				EndTransferRays();
+#endif
 
 			// spread light around
 			BounceLight ( gpu );
@@ -2415,6 +2429,7 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 	g_bGModLights = false;
 #ifdef _WIN64
 	g_cudaSky = g_checkSky = false;
+	g_cudaTransfers = g_checkTransfers = false;
 #endif
 
 	int mapArg = -1;
@@ -2425,6 +2440,13 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 	for( i=1 ; i<argc ; i++ )
 	{
 #ifdef _WIN64
+		if ( !Q_stricmp(argv[i],"-cuda_transfers") || !Q_stricmp(argv[i],"-cuda_transfers_check") )
+		{
+			g_cudaTransfers = true;
+			if ( !Q_stricmp(argv[i],"-cuda_transfers_check") )
+				g_checkTransfers = true;
+			continue;
+		}
 		if ( !Q_stricmp(argv[i],"-cuda_sky") || !Q_stricmp(argv[i],"-cuda_sky_check") )
 		{
 			g_cudaSky = true;
@@ -2878,6 +2900,8 @@ void PrintUsage( int argc, char **argv )
 		"\n"
 		"  -v (or -verbose): Turn on verbose output.\n"
 #ifdef _WIN64
+		"  -cuda_transfers : Trace patch-to-patch visibility on CUDA.\n"
+		"  -cuda_transfers_check : Compare every transfer ray with the CPU.\n"
 		"  -cuda_sky       : Accelerate -final ambient sky visibility on CUDA.\n"
 		"  -cuda_sky_check : Verify sky visibility against CPU; requires -final.\n"
 		"  -cuda           : Experimental CUDA indirect light gathering.\n"
@@ -3011,6 +3035,21 @@ int RunVRAD( int argc, char **argv )
 	Q_FileBase( source, source, sizeof( source ) );
 
 	VRAD_LoadBSP( argv[i] );
+
+#ifdef _WIN64
+	if (g_cudaTransfers && (!visdatasize || !numbounce || g_pIncremental ||
+		onlydetail || g_bOnlyStaticProps
+#ifdef MPI
+		|| g_bUseMPI
+#endif
+		))
+	{
+		if (g_checkTransfers)
+			Error("CUDA transfer check requires local lighting with VIS and bounces.\n");
+		Warning("CUDA transfers skipped: requires local lighting with VIS and bounces.\n");
+		g_cudaTransfers = false;
+	}
+#endif
 
 	if ( (! onlydetail) && (! g_bOnlyStaticProps ) )
 	{

@@ -103,6 +103,27 @@ multiple sky cameras also keep their original CPU path. **Do not remove
 quality flags just to enable acceleration.** The switch does not accelerate
 `-onlydetail`, `-onlystaticprops` or distributed lighting.
 
+## Patch visibility (VRAD, Windows x64)
+
+For maps with VIS and indirect lighting, try **`-cuda_transfers`** on
+VRAD. It is independent of `-cuda_sky` and the bounce switch `-cuda`.
+For example, append it to a working Final command without changing its
+material search paths or quality options:
+
+```text
+-both -final -cuda_sky -cuda_transfers -game "$gamedir" "$path\$file"
+```
+
+For GMod follow the separate-profile instructions above. A map without VIS
+(e.g. a leaked or deliberately unsealed map) has no patch transfers: VRAD
+runs direct lighting only, even with `-final`. Likewise `-bounce 0`,
+incremental, detail-only, static-prop-only and distributed builds are not
+transfer tests. Check for two `CUDA transfers complete:` messages with
+nonzero ray counts for `-both`. Device startup and worker synchronization
+can exceed the saving. Time the same input with and without just this
+switch. Remove it if it is slower; the CPU path still caches visible faces
+per source cluster.
+
 ## What is accelerated
 
 - **VVIS**: the full PortalFlow search. BasePortalVis, sorting, cluster merge,
@@ -115,6 +136,12 @@ quality flags just to enable acceleration.** The switch does not accelerate
   VRAD still chooses adaptive samples, filters lights and accumulates
   in the original order. Sun, point and spot lights, transfer construction,
   leaf ambient lighting and static props are not accelerated by this option.
+- **VRAD, `-cuda_transfers`**: visibility between patches during
+  BuildVisLeafs. The GPU uses finite ray segments, not sky visibility.
+  The host preserves the SDK's eight sign buckets and four-ray groups,
+  including padding, per row. Independent rows are batched. Form factors,
+  thresholds and accumulation stay on CPU in the original order. An
+  unsuccessful batch is replayed on CPU before committing its transfers.
 - **VRAD, `-cuda`**: gathering indirect light for each bounce.
   Direction factors are computed once on the CPU using SDK normalization.
   The GPU sums in original transfer order. The CPU still propagates light
@@ -150,6 +177,16 @@ result on a **new copy**, without re-running VVIS or checking bounces:
 
 ```bat
 python src\utils\hammer_cuda\check_map.py --only vrad --final-sky --bin game\bin\x64 --game PATH_TO_MOD PATH_TO_MAP.bsp NEW_OUTPUT_DIR
+```
+
+To verify transfer visibility, replace `-cuda_transfers` with
+`-cuda_transfers_check`. VRAD compares each ray with the SDK stream;
+no rays, a failed launch, a retry or disagreement fails the check.
+The following checks both LDR and HDR in a new directory. Add
+`--final-sky` to check sky visibility too on a map with ambient sky light.
+
+```bat
+python src\utils\hammer_cuda\check_map.py --only vrad --transfers --bin game\bin\x64 --game PATH_TO_MOD PATH_TO_MAP.bsp NEW_OUTPUT_DIR
 ```
 
 ## Failure handling

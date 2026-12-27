@@ -36,6 +36,16 @@ struct Scene
 	const int *indices;
 	const Triangle *triangles;
 };
+// Transfer rays are finite, opaque segments. All four lanes have the
+// same source patch. Entries in the final partial packet repeat lane zero.
+struct SegmentPacket
+{
+	int from, to[4];
+};
+enum { MaxSegments = 65536 };
+typedef void *(*CreateSegments)(const Scene *, const Vec *, int);
+typedef int (*TraceSegments)(void *, const SegmentPacket *, int, unsigned char *);
+
 struct Stats
 {
 	unsigned long long batches, packets;

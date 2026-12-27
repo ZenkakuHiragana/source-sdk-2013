@@ -85,21 +85,11 @@ __device__ inline void hitTriangle(const Triangle &tri, Vec start, Vec dir,
 
 // Return one visibility bit per lane, or Retry for the whole packet. No
 // callbacks here: with texture coverage enabled VRAD keeps the CPU path.
-__device__ int trace(const Data &s, unsigned mask, Vec start, Vec delta, float &invNorm)
+__device__ inline int walk(const Data &s, unsigned mask, Vec start, Vec dir,
+                           float length, int signs, int allowFlags)
 {
-	unsigned idx = __float_as_uint(dot(delta,delta)) - s.math->middle + Radius;
-	if (__any_sync(mask, idx > 2*Radius))
-		return Retry;
-	Scale scale = s.math->lengths[idx];
-	invNorm = scale.rsqrt;
-	Vec dir = mul(delta, scale.inverse);
-	int signs = (__float_as_uint(dir.x) >> 31) | ((__float_as_uint(dir.y) >> 31) << 1)
-	          | ((__float_as_uint(dir.z) >> 31) << 2);
-	int first = __shfl_sync(mask, signs, 0, 4);
-	if (__any_sync(mask, signs != first || invalid(dir.x) || invalid(dir.y) || invalid(dir.z)))
-		return Retry;
 	Vec inv = {reciprocal(dir.x,s.math), reciprocal(dir.y,s.math), reciprocal(dir.z,s.math)};
-	float lo = 0, hi = scale.length;
+	float lo = 0, hi = length;
 #pragma unroll
 	for (int i=0; i<3; ++i)
 	{
@@ -151,7 +141,51 @@ __device__ int trace(const Data &s, unsigned mask, Vec start, Vec delta, float &
 		lo = p.lo;
 		hi = p.hi;
 	}
-	return hit == -1 || !(closest < scale.length) || (hit & s.skyFlag);
+	return hit == -1 || !(closest < length) || (hit & allowFlags);
+}
+
+__device__ int trace(const Data &s, unsigned mask, Vec start, Vec delta, float &invNorm)
+{
+	unsigned idx = __float_as_uint(dot(delta,delta)) - s.math->middle + Radius;
+	if (__any_sync(mask, idx > 2*Radius))
+		return Retry;
+	Scale scale = s.math->lengths[idx];
+	invNorm = scale.rsqrt;
+	Vec dir = mul(delta, scale.inverse);
+	int signs = (__float_as_uint(dir.x) >> 31) | ((__float_as_uint(dir.y) >> 31) << 1)
+	          | ((__float_as_uint(dir.z) >> 31) << 2);
+	int first = __shfl_sync(mask, signs, 0, 4);
+	if (__any_sync(mask, signs != first || invalid(dir.x) || invalid(dir.y) || invalid(dir.z)))
+		return Retry;
+	return walk(s,mask,start,dir,scale.length,signs,s.skyFlag);
+}
+
+// Match AddToRayStream + FlushStreamEntry. The sign bucket was chosen
+// before normalization (negative zero is in the positive half). In
+// particular, hitting a sky triangle does *not* pass a transfer ray.
+__global__ void segments(Data s, const Vec *points, const SegmentPacket *packets,
+                         int count, unsigned char *output)
+{
+	int i = blockIdx.x*blockDim.x + threadIdx.x;
+	int j = i >> 2;
+	if (j >= count)
+		return;
+	const SegmentPacket &p = packets[j];
+	Vec start = points[p.from];
+	Vec delta = sub(points[p.to[i&3]],start);
+	float length = __fsqrt_rn(dot(delta,delta));
+	unsigned mask = 15u << (i&28);
+	int signs = (delta.x<0) | ((delta.y<0)<<1) | ((delta.z<0)<<2);
+	int result = Retry;
+	if (!__any_sync(mask, !(length>=1.e-12f && length<1.e12f)))
+	{
+		Vec dir = mul(delta,reciprocal(length,s.math));
+		if (!__any_sync(mask, invalid(dir.x) || invalid(dir.y) || invalid(dir.z)))
+			result = walk(s,mask,start,dir,length,signs,0);
+	}
+	unsigned bits = __ballot_sync(mask,result != 0);
+	if ((i & 3)==0)
+		output[j] = result == Retry ? Retry : ((bits & mask) >> (i & 28));
 }
 
 __global__ void visibility(Data s, const Probe *input, int count, int stride, unsigned char *output)
@@ -227,7 +261,7 @@ static bool makeTables(Tables &t, float length)
 
 struct Request
 {
-	const Probe *probe;
+	const void *input;
 	int count;
 	unsigned char *out;
 	Request *next = nullptr;
@@ -242,7 +276,9 @@ struct Context
 	SRWLOCK lock = SRWLOCK_INIT;
 	Request *head = nullptr, *tail = nullptr;
 	bool failed = false;
-	Probe *in = nullptr, *hostIn = nullptr;
+	const Vec *points = nullptr;
+	int capacity = MaxBatch, inSize = sizeof(Probe), outSize = Directions;
+	unsigned char *in = nullptr, *hostIn = nullptr;
 	unsigned char *out = nullptr, *hostOut = nullptr;
 	cudaStream_t stream = nullptr;
 
@@ -255,10 +291,18 @@ struct Context
 		dst = p;
 		return cudaMemcpy(p,src,size_t(count)*sizeof(T),cudaMemcpyHostToDevice)==cudaSuccess;
 	}
-	bool init(const Scene &s)
+	bool init(const Scene &s, const Vec *origins = nullptr, int count = 0)
 	{
+		if (origins)
+		{
+			if (!upload(points,origins,count))
+				return false;
+			capacity = MaxSegments;
+			inSize = sizeof(SegmentPacket);
+			outSize = 1;
+		}
 		Tables tables;
-		if (!makeTables(tables,s.length))
+		if (!makeTables(tables,origins ? 1.f : s.length))
 			return false;
 		data.mins=s.mins;
 		data.maxs=s.maxs;
@@ -269,12 +313,12 @@ struct Context
 		    && upload(data.nodes,s.nodes,s.nNodes)
 		    && upload(data.triangles,s.triangles,s.nTriangles)
 		    && upload(data.indices,s.indices,s.nIndices)
-		    && upload(data.directions,s.directions,Directions)
+		    && (origins || upload(data.directions,s.directions,Directions))
 		    && upload(data.math,&tables,1)
-		    && cudaMalloc(&in,MaxBatch*sizeof(Probe))==cudaSuccess
-		    && cudaMalloc(&out,MaxBatch*Directions)==cudaSuccess
-		    && cudaMallocHost(&hostIn,MaxBatch*sizeof(Probe))==cudaSuccess
-		    && cudaMallocHost(&hostOut,MaxBatch*Directions)==cudaSuccess;
+		    && cudaMalloc(&in,capacity*inSize)==cudaSuccess
+		    && cudaMalloc(&out,capacity*outSize)==cudaSuccess
+		    && cudaMallocHost(&hostIn,capacity*inSize)==cudaSuccess
+		    && cudaMallocHost(&hostOut,capacity*outSize)==cudaSuccess;
 	}
 	~Context()
 	{
@@ -287,6 +331,7 @@ struct Context
 		if (out) cudaFree(out);
 		if (hostIn) cudaFreeHost(hostIn);
 		if (hostOut) cudaFreeHost(hostOut);
+		if (points) cudaFree((void *)points);
 		if (data.nodes) cudaFree((void *)data.nodes);
 		if (data.triangles) cudaFree((void *)data.triangles);
 		if (data.indices) cudaFree((void *)data.indices);
@@ -295,12 +340,19 @@ struct Context
 	}
 	bool execute(int count)
 	{
-		if (cudaMemcpyAsync(in,hostIn,count*sizeof(Probe),cudaMemcpyHostToDevice,stream)!=cudaSuccess)
+		if (cudaMemcpyAsync(in,hostIn,count*inSize,cudaMemcpyHostToDevice,stream)!=cudaSuccess)
 			return false;
-		int stride = (count+7)&~7;
-		visibility<<<(Directions*stride*4+127)/128,128,0,stream>>>(data,in,count,stride,out);
+		if (points)
+			segments<<<(count*4+127)/128,128,0,stream>>>(data,points,
+				reinterpret_cast<const SegmentPacket *>(in),count,out);
+		else
+		{
+			int stride = (count+7)&~7;
+			visibility<<<(Directions*stride*4+127)/128,128,0,stream>>>(data,
+				reinterpret_cast<const Probe *>(in),count,stride,out);
+		}
 		return cudaGetLastError()==cudaSuccess
-		    && cudaMemcpyAsync(hostOut,out,count*Directions,cudaMemcpyDeviceToHost,stream)==cudaSuccess
+		    && cudaMemcpyAsync(hostOut,out,count*outSize,cudaMemcpyDeviceToHost,stream)==cudaSuccess
 		    && cudaStreamSynchronize(stream)==cudaSuccess;
 	}
 
@@ -323,9 +375,9 @@ struct Context
 		if (!r.done)
 		{
 			int n=0;
-			for (Request *q=head; q && n+q->count<=MaxBatch; q=q->next)
+			for (Request *q=head; q && n+q->count<=capacity; q=q->next)
 			{
-				memcpy(hostIn+n,q->probe,q->count*sizeof(Probe));
+				memcpy(hostIn+n*inSize,q->input,q->count*inSize);
 				n+=q->count;
 			}
 			ReleaseSRWLockExclusive(&lock);
@@ -338,7 +390,7 @@ struct Context
 			{
 				Request *q=head;
 				head=q->next;
-				if (ok) memcpy(q->out,hostOut+i*Directions,q->count*Directions);
+				if (ok) memcpy(q->out,hostOut+i*outSize,q->count*outSize);
 				i+=q->count;
 				q->done=true;
 				if (q!=&r) WakeConditionVariable(&q->ready);
@@ -365,7 +417,7 @@ extern "C" __declspec(dllexport) int TraceSkyV2(void *handle, const sky::Probe *
 	if (count <= 0 || count > sky::MaxBatch) return 0;
 	sky::Request r;
 	r.count=count;
-	r.probe=probe;
+	r.input=probe;
 	r.out=out;
 	return static_cast<sky::Context *>(handle)->submit(r);
 }
@@ -376,4 +428,23 @@ extern "C" __declspec(dllexport) int DestroySkyV1(void *handle, sky::Stats *stat
 	bool ok=!c->failed;
 	delete c;
 	return ok;
+}
+
+extern "C" __declspec(dllexport) void *CreateSegmentsV1(const sky::Scene *scene, const sky::Vec *points, int count)
+{
+	if (!points || count<=0) return nullptr;
+	auto *c = new(std::nothrow) sky::Context;
+	if (c && c->init(*scene,points,count)) return c;
+	delete c;
+	return nullptr;
+}
+
+extern "C" __declspec(dllexport) int TraceSegmentsV1(void *handle, const sky::SegmentPacket *packets, int count, unsigned char *out)
+{
+	if (count<=0 || count>sky::MaxSegments) return 0;
+	sky::Request r;
+	r.count=count;
+	r.input=packets;
+	r.out=out;
+	return static_cast<sky::Context *>(handle)->submit(r);
 }

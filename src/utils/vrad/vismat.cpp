@@ -35,61 +35,129 @@ Use the PVS to accelerate if available
 
 #define STREAM_SIZE 512
 
+// No patch depends on another patch's transfers until BounceLight.
+// Accumulate complete rows per worker to amortize CUDA submission. A last
+// row can have up to MAX_PATCHES candidates even when the batch is nearly
+// full; never split a row at an arbitrary ray and change its SIMD packets.
+enum { MaxRows = 128, TargetTests = 16384, TransferCapacity = MAX_PATCHES + TargetTests };
+struct TransferRange
+{
+	int patch, end;
+};
+
+#ifdef _WIN64
+#include "../hammer_cuda/transfer.inc"
+#endif
+
 class CTransferMaker
 {
 public:
-
-	CTransferMaker( transfer_t *all_transfers );
+	CTransferMaker(transfer_t *transfers);
 	~CTransferMaker();
 
-	FORCEINLINE void TestMakeTransfer( Vector start, Vector stop, int ndxShooter, int ndxReciever )
+	FORCEINLINE void TestMakeTransfer(const Vector &start, const Vector &stop, int receiver)
 	{
-		g_RtEnv.AddToRayStream( m_RayStream, start, stop, &m_pResults[m_nTests] );
-		m_pShooterPatches[m_nTests] = ndxShooter;
-		m_pRecieverPatches[m_nTests] = ndxReciever;
-		++m_nTests;
+		if (m_nTests >= TransferCapacity)
+			Error("Too many transfer candidates in one batch.\n");
+#ifdef _WIN64
+		if (!pass.context || pass.check)
+#endif
+			g_RtEnv.AddToRayStream(m_RayStream,start,stop,&m_pResults[m_nTests]);
+		m_pReceivers[m_nTests++] = receiver;
 	}
 
-	void Finish();
+	void FinishRow(int patch);
+	void Flush();
 
 private:
-
-	int m_nTests;
+	int m_nTests, m_nRows;
+	TransferRange m_Rows[MaxRows];
 	RayTracingSingleResult *m_pResults;
-	int *m_pShooterPatches;
-	int *m_pRecieverPatches;
+	int *m_pReceivers;
 	RayStream m_RayStream;
+#ifdef _WIN64
+	TransferBatch m_Batch;
+#endif
 	transfer_t *m_AllTransfers;
 };
 
-CTransferMaker::CTransferMaker( transfer_t *all_transfers ) :
-	m_AllTransfers( all_transfers ), m_nTests( 0 )
+CTransferMaker::CTransferMaker(transfer_t *transfers) :
+	m_nTests(0), m_nRows(0), m_AllTransfers(transfers)
 {
-	m_pResults = (RayTracingSingleResult *)calloc( 1, MAX_PATCHES * sizeof ( RayTracingSingleResult ) );
-	m_pShooterPatches = (int *)calloc( 1, MAX_PATCHES * sizeof( int ) );
-	m_pRecieverPatches = (int *)calloc( 1, MAX_PATCHES * sizeof( int ) );
+	m_pResults = (RayTracingSingleResult *)calloc(TransferCapacity,sizeof(*m_pResults));
+	m_pReceivers = (int *)malloc(TransferCapacity*sizeof(*m_pReceivers));
+	if (!m_pResults || !m_pReceivers)
+		Error("Out of memory preparing patch visibility.\n");
 }
 
 CTransferMaker::~CTransferMaker()
 {
-	free ( m_pResults );
-	free ( m_pShooterPatches );
-	free (m_pRecieverPatches );
+	free(m_pResults);
+	free(m_pReceivers);
 }
 
-void CTransferMaker::Finish()
+void CTransferMaker::FinishRow(int patch)
 {
-	g_RtEnv.FinishRayStream( m_RayStream );
-	for ( int i = 0; i < m_nTests; ++i )
-	{
-		if ( m_pResults[i].HitID == -1 || m_pResults[i].HitDistance >= m_pResults[i].ray_length )
-		{
-			MakeTransfer( m_pShooterPatches[i], m_pRecieverPatches[i], m_AllTransfers );
-		}
-	}
-	m_nTests = 0;
+	g_RtEnv.FinishRayStream(m_RayStream);
+	m_Rows[m_nRows].patch = patch;
+	m_Rows[m_nRows++].end = m_nTests;
+#ifdef _WIN64
+	if (pass.context && m_nRows < MaxRows && m_nTests < TargetTests)
+		return;
+#endif
+	// CPU/MPI needs the row immediately for the per-patch callback.
+	Flush();
 }
 
+void CTransferMaker::Flush()
+{
+	if (!m_nRows)
+		return;
+#ifdef _WIN64
+	bool traced = m_Batch.Trace(m_Rows,m_nRows,m_pReceivers);
+#endif
+	int first = 0;
+	for (int r=0; r<m_nRows; ++r)
+	{
+		int from = m_Rows[r].patch, end = m_Rows[r].end;
+#ifdef _WIN64
+		if (pass.context && !pass.check && !traced)
+		{
+			// Nothing was committed on submission failure. Replay the
+			// same stream and pad the same partial octants, row by row.
+			const CPatch &a = g_Patches[from];
+			for (int i=first; i<end; ++i)
+			{
+				const CPatch &b = g_Patches[m_pReceivers[i]];
+				g_RtEnv.AddToRayStream(m_RayStream,a.origin+a.normal,b.origin+b.normal,&m_pResults[i]);
+			}
+			g_RtEnv.FinishRayStream(m_RayStream);
+		}
+#endif
+		for (int i=first; i<end; ++i)
+		{
+			bool clear;
+#ifdef _WIN64
+			if (traced && !pass.check)
+				clear = m_Batch.Visible(i);
+			else
+#endif
+			{
+				clear = m_pResults[i].HitID == -1 || m_pResults[i].HitDistance >= m_pResults[i].ray_length;
+#ifdef _WIN64
+				if (traced && clear != m_Batch.Visible(i))
+					Error("CUDA transfer mismatch at %d -> %d (test %d, CPU %d).\n",
+						from,m_pReceivers[i],i-first,int(clear));
+#endif
+			}
+			if (clear)
+				MakeTransfer(from,m_pReceivers[i],m_AllTransfers);
+		}
+		MakeScales(from,m_AllTransfers);
+		first = end;
+	}
+	m_nTests = m_nRows = 0;
+}
 
 dleaf_t* PointInLeaf (int iNode, Vector const& point)
 {
@@ -192,7 +260,7 @@ void TestPatchToPatch( int ndxPatch1, int ndxPatch2, int head, transfer_t *trans
 		Vector p1, p2;
 		VectorAdd( patch->origin, patch->normal, p1 );
 		VectorAdd( patch2->origin, patch2->normal, p2 );
-		transferMaker.TestMakeTransfer( p1, p2, ndxPatch1, ndxPatch2 );
+		transferMaker.TestMakeTransfer(p1,p2,ndxPatch2);
 	}
 }
 
@@ -405,15 +473,13 @@ void BuildVisLeafs_Cluster(
 
 			// build to all other world clusters
 			BuildVisRow (patchnum, faces, head, transfers, transferMaker, threadnum );
-			transferMaker.Finish();
-			
-			// do the transfers
-			MakeScales( patchnum, transfers );
+			transferMaker.FinishRow(patchnum);
 
 			// Let MPI aggregate the data if it's being used.
 			if ( PatchCB )
 				PatchCB( threadnum, patchnum, patch );
 		}
+		transferMaker.Flush();
 	}
 }
 

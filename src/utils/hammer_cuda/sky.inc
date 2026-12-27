@@ -1,7 +1,7 @@
 // Included by lightmap.cpp. Only enabled around the non-incremental,
 // local BuildFacelights pass, never while the ray scene is being built.
 #include "module.h"
-#include "sky.h"
+#include "ray_geometry.h"
 
 namespace
 {
@@ -17,16 +17,8 @@ struct FinalSky
 };
 FinalSky skyGPU = {};
 
-sky::Vec SkyVec(const Vector &v)
-{
-	return { v.x, v.y, v.z };
-}
-
 bool UploadSky()
 {
-	static_assert(sizeof(TriIntersectData_t)==sizeof(sky::Triangle), "triangle layout");
-	static_assert(offsetof(TriIntersectData_t,m_nCoordSelect0)==offsetof(sky::Triangle,c0), "coordinates");
-	static_assert(sizeof(CacheOptimizedKDNode)==sizeof(sky::Node), "node layout");
 	static_assert(NUMVERTEXNORMALS*16==sky::Directions, "Final quality");
 	skyGPU.module = hammer_cuda::LoadCompanion();
 	if (!skyGPU.module)
@@ -37,26 +29,13 @@ bool UploadSky()
 	if (!create || !skyGPU.trace || !skyGPU.destroy)
 		return false;
 
-	sky::Scene scene = {};
-	scene.mins = SkyVec(g_RtEnv.m_MinBound);
-	scene.maxs = SkyVec(g_RtEnv.m_MaxBound);
-	scene.length = float(MAX_TRACE_LENGTH);
-	scene.epsilon = float(EQUAL_EPSILON);
-	scene.skyFlag = TRACE_ID_SKY;
-	scene.nNodes = g_RtEnv.OptimizedKDTree.Count();
-	scene.nTriangles = g_RtEnv.OptimizedTriangleList.Count();
-	scene.nIndices = g_RtEnv.TriangleIndexList.Count();
-	scene.indices = g_RtEnv.TriangleIndexList.Base();
-	// Flatten the SDK's block vector once, not per light or per face.
-	sky::Triangle *triangles = (sky::Triangle *)malloc(sizeof(sky::Triangle)*scene.nTriangles);
-	sky::Node *nodes = (sky::Node *)malloc(sizeof(sky::Node)*scene.nNodes);
-	if (nodes && triangles)
+	RayGeometry geometry;
+	sky::Scene &scene = geometry.scene;
+	if (scene.nodes)
 	{
-		memcpy(nodes, g_RtEnv.OptimizedKDTree.Base(), sizeof(sky::Node)*scene.nNodes);
-		for (int i=0; i<scene.nTriangles; ++i)
-			memcpy(&triangles[i], &g_RtEnv.OptimizedTriangleList[i].m_Data.m_IntersectData, sizeof(sky::Triangle));
-		scene.nodes = nodes;
-		scene.triangles = triangles;
+		scene.length = float(MAX_TRACE_LENGTH);
+		scene.epsilon = float(EQUAL_EPSILON);
+		scene.skyFlag = TRACE_ID_SKY;
 		sky::Vec directions[sky::Directions];
 		DirectionalSampler_t sampler;
 		for (int j=0; j<sky::Directions; ++j)
@@ -67,8 +46,6 @@ bool UploadSky()
 		scene.directions = directions;
 		skyGPU.context = create(&scene);
 	}
-	free(nodes);
-	free(triangles);
 	return skyGPU.context != NULL;
 }
 
