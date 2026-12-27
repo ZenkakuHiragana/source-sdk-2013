@@ -294,6 +294,19 @@ python src\utils\hammer_cuda\check_map.py --only vrad --final-sky --bin game\bin
 To verify transfer visibility, replace `-cuda_transfers` with
 `-cuda_transfers_check`. VRAD compares each ray with the SDK stream;
 no rays, a failed launch, a retry or disagreement fails the check.
+
+Two distinct patches can have identical endpoints after the normal
+offset (e.g. on gm_okinawa). A zero segment participates in the CPU's
+four-lane traversal; it is not removed from the packet. Nonzero deltas
+whose squared lengths underflow are still rejected. To test these cases
+and concurrent submissions without a BSP, run the following in an x64
+MSVC developer prompt, from this directory. Set BIN to the directory
+containing the compiled hammer_cuda.dll.
+
+```bat
+cl /nologo /std:c++17 /O2 /EHsc check_segments.cpp /Fo"%BIN%\check_segments.obj" /Fe:"%BIN%\check_segments.exe"
+"%BIN%\check_segments.exe"
+```
 The following checks both LDR and HDR in a new directory. Add
 `--final-sky` to check sky visibility too on a map with ambient sky light.
 

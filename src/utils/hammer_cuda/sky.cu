@@ -170,7 +170,12 @@ __global__ void segments(Data s, const Vec *points, const SegmentPacket *packets
 	unsigned mask = 15u << (i&28);
 	int signs = (delta.x<0) | ((delta.y<0)<<1) | ((delta.z<0)<<2);
 	int result = Retry;
-	if (!__any_sync(mask, !(length>=1.e-12f && length<1.e12f)))
+	// Distinct patches can share the same offset endpoint. FlushStreamEntry
+	// normalizes even a zero segment with ReciprocalSaturateSIMD(0) and
+	// keeps that lane in all tree decisions. Do not accept a nonzero delta
+	// merely because its squared length underflowed to zero.
+	bool coincident = delta.x == 0 && delta.y == 0 && delta.z == 0;
+	if (!__any_sync(mask, !coincident && !(length>=1.e-12f && length<1.e12f)))
 	{
 		Vec dir = mul(delta,reciprocal(length,s.math));
 		if (!__any_sync(mask, invalid(dir.x) || invalid(dir.y) || invalid(dir.z)))
