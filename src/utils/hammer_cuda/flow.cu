@@ -37,7 +37,7 @@ constexpr int SLOTS = 4;
 // This is a work limit for the scouting pass, never a depth limit or
 // a quality setting. In open spaces a few diverse paths often establish
 // the targets which otherwise keep millions of side paths alive.
-constexpr int SCOUT_PATHS = 12;
+constexpr int MIN_SCOUT_PATHS = 12;
 // Optional examples from earlier kernel launches in this batch.
 struct Window
 {
@@ -59,6 +59,7 @@ struct Queue
 	U *vis;
 	int *witness;
 	int *scouts;
+	int scoutPaths;
 	Stamp *examples;
 	U epoch;
 	Archive archive;
@@ -292,9 +293,9 @@ __global__ void advance(Map m, Queue q, Wave in, Wave out, int jobs)
 		// Only successful clips set bits, with the usual path witnesses.
 		// Limit children per (root, portal) in the first pass only.
 		int seen = more && q.scouts ? atomicAdd(q.scouts + row * m.n + id, 1) : 0;
-		if (seen == SCOUT_PATHS)
+		if (seen == q.scoutPaths)
 			atomicExch(&q.count->truncated, 1); // first omitted child of this pair
-		if (more && seen < SCOUT_PATHS)
+		if (more && seen < q.scoutPaths)
 		{
 			next = atomicAdd(&q.count->next, 1);
 			if (next < q.stateCap)
@@ -432,7 +433,10 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	GPU(flood.make(size_t(w) * n, m.flood));
 	GPU(output.make(size_t(width) * w));
 	GPU(witness.make(size_t(width) * n));
-	bool scout = cap / SCOUT_PATHS >= n;
+	// Spend at most one frontier on a single source's scout quota.
+	// Match the old availability threshold on large or memory-bound maps.
+	const int scoutPaths = std::max(MIN_SCOUT_PATHS, std::min(32, cap / n));
+	bool scout = cap / MIN_SCOUT_PATHS >= n;
 	if (scout)
 		GPU(scouts.make(size_t(width) * n));
 	GPU(nodes.make(size_t(2) * cap));
@@ -489,7 +493,7 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 		}
 		batch = std::min(batch, n - begin);
 		Queue q = {begin, cap, jobCap, linkCap, jobs.p, links.p, counts.p, output.p, witness.p,
-				   scout ? scouts.p : nullptr, examples.p, 0,
+				   scout ? scouts.p : nullptr, scoutPaths, examples.p, 0,
 				   {owner.p, windows.p, archived.p, std::min(choices, rows / batch)}};
 		if (q.archive.slots)
 			GPU(cudaMemset(owner.p, 0, size_t(q.archive.slots) * batch * n * sizeof(U)));

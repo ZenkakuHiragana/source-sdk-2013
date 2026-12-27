@@ -311,7 +311,9 @@ python src\utils\hammer_cuda\check_map.py --only vrad --final-sky --transfers --
 ## Failure handling
 
 On sufficiently large GPU queues, VVIS first explores a limited number
-of paths per source and portal. Only successful clips set visibility
+of paths per source and portal. The quota ranges from 12 to 32
+according to queue capacity divided by the directed portal count;
+below 12, go directly to exhaustive traversal. Only successful clips set visibility
 bits. If this limit withheld any continuation in the batch, restart
 an exhaustive search from all its roots, retaining witnesses and bits
 but never partial coverage entries. Otherwise the first pass was itself
