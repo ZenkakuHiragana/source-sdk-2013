@@ -30,6 +30,8 @@ def run(tool, options, args):
         match = re.search(rb"CUDA verified ([1-9][0-9]*) ordered PortalFlow rows", data)
         if not match:
             raise RuntimeError(f"No verified PortalFlow rows: {log}")
+        if args.radius_bounds and b"Portal radius bounds: active at" not in data:
+            raise RuntimeError(f"No active visibility radius: {log}")
         print(f"Verified {int(match[1])} directed portals")
     else:
         # VRAD can exit successfully even if a prop was absent from both solves.
@@ -63,7 +65,7 @@ def run(tool, options, args):
         print(f"Verified {sum(counts)} bounces across LDR and HDR")
 
 
-def check_viscache(prt, args):
+def check_viscache(prt, args, options):
     # Never seed the cache with the verifier's result. Exercise the actual
     # automatic solver, hit, corruption recovery and subsequent hit.
     slot = (args.output / "viscache").resolve()
@@ -81,12 +83,14 @@ def check_viscache(prt, args):
         directory.mkdir()
         shutil.copyfile(args.bsp, directory / args.bsp.name)
         shutil.copyfile(prt, directory / prt.name)
-        command = [str(args.bin / "vvis.exe"), "-cuda_auto", "-viscache", str(slot),
+        command = [str(args.bin / "vvis.exe"), "-cuda_auto", *options, "-viscache", str(slot),
                    "-threads", str(args.threads), "-game", str(args.game), args.bsp.name]
         log = directory / "vvis.txt"
         with log.open("xb") as stream:
             subprocess.run(command, cwd=directory, stdout=stream, stderr=subprocess.STDOUT, check=True)
         data = log.read_bytes()
+        if args.radius_bounds and b"Portal radius bounds: active at" not in data:
+            raise RuntimeError(f"Inactive radius bounds in automatic run: {log}")
         if b"trying GPU" not in data:
             raise RuntimeError(f"Use a map large enough for automatic CUDA selection: {log}")
         if (data.count(b"PortalFlow cache: hit,") != int(hit)
@@ -164,12 +168,16 @@ def main():
                         help="check Final leaf ambient hits instead of bounces; can combine with sky or transfers")
     parser.add_argument("--reuse", action="store_true",
                         help="also require cache hits and byte-identical VRAD output from a second copy")
+    parser.add_argument("--radius-bounds", action="store_true",
+                        help="require active VVIS bounds on a map with a fog visibility radius")
     parser.add_argument("--viscache", action="store_true",
                         help="also check VVIS cache reuse and corruption recovery on an auto-CUDA map")
     parser.add_argument("--only", choices=("vvis", "vrad"))
     parser.add_argument("bsp", type=Path, help="input BSP (needs matching PRT for VVIS)")
     parser.add_argument("output", type=Path, help="new, non-existing directory for copies and logs")
     args = parser.parse_args()
+    if args.radius_bounds and args.only == "vrad":
+        parser.error("--radius-bounds requires VVIS")
     if args.viscache and args.only == "vrad":
         parser.error("--viscache requires VVIS")
     if args.reuse and not (args.final_sky or args.transfers):
@@ -195,9 +203,10 @@ def main():
     shutil.copyfile(args.bsp, args.output / args.bsp.name)
     if args.only != "vrad":
         shutil.copyfile(prt, args.output / prt.name)
-        run("vvis", [], args)
+        options = ["-radius_bounds"] if args.radius_bounds else []
+        run("vvis", options, args)
         if args.viscache:
-            check_viscache(prt, args)
+            check_viscache(prt, args, options)
     if args.only != "vvis":
         options = ["-both"]
         if args.final_sky or args.transfers or args.leaf:

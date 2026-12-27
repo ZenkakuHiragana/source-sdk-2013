@@ -96,6 +96,25 @@ changes a fast or trace job into full VIS. Remove the switches to use
 the SDK CPU path or select your original configuration to restore the
 game's toolchain.
 
+### Visibility radius at wide openings (optional)
+
+A map can set a visibility radius using the first `env_fog_controller`'s
+positive `farz`. The SDK normally compares one portal's center to the other
+portal's vertices. This can reject a line through the edges of both
+openings even when the endpoints are within the radius. Pass `-radius_bounds`
+to **VVIS** to keep a rejected candidate if the two portal bounding boxes
+are within that radius (with clipping tolerance). This is a lower bound
+only; it does not declare anything visible or disable distance culling.
+The existing `-radius_override <units>` still takes precedence over the map.
+
+This changes the CPU candidate masks *before* CPU/CUDA selection. It can
+change the PVS, PAS, lighting, file size, and compile and rendering costs.
+It is off by default, including under `-cuda_auto`. It has no effect without
+a visibility radius. For a regression check on a map with a positive
+`farz`, add `--radius-bounds` to the VVIS check below. It requires an active
+radius and checks CUDA against the same modified CPU policy, **not** the
+stock game. Check the actual map in game as well.
+
 ## Garry's Mod lighting (optional, experimental)
 
 Start with the game's own VRAD. For separate tests of this SDK's VRAD,

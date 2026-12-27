@@ -19,6 +19,8 @@
 extern bool g_bUseRadius;			// prototyping TF2, "radius vis" solution
 extern double g_VisRadius;			// the radius for the TF2 "radius vis"
 
+void PrepareRadiusBounds( bool requested );
+
 struct plane_t
 {
 	Vector		normal;

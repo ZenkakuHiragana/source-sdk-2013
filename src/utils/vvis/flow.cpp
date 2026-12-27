@@ -715,6 +715,60 @@ void SimpleFlood (portal_t *srcportal, int leafnum)
 	}
 }
 
+// A center-to-vertex distance is not a lower bound on how close
+// two openings can get. Build boxes once, before BasePortalVis workers
+// start. Both the CPU and CUDA solvers consume the resulting flood masks.
+struct PortalBounds
+{
+	Vector mins, maxs;
+};
+static CUtlVector<PortalBounds> s_RadiusBounds;
+
+void PrepareRadiusBounds( bool requested )
+{
+	s_RadiusBounds.Purge();
+	if ( !requested )
+		return;
+	if ( !g_bUseRadius )
+	{
+		Msg( "Portal radius bounds: inactive (no visibility radius).\n" );
+		return;
+	}
+
+	Msg( "Portal radius bounds: active at %.3f units.\n", sqrt( g_VisRadius ) );
+	s_RadiusBounds.SetCount( g_numportals * 2 );
+	for ( int i = 0; i < s_RadiusBounds.Count(); ++i )
+	{
+		const winding_t *w = portals[i].winding;
+		PortalBounds &box = s_RadiusBounds[i];
+		box.mins = box.maxs = w->points[0];
+		for ( int j = 1; j < w->numpoints; ++j )
+		{
+			VectorMin( box.mins, w->points[j], box.mins );
+			VectorMax( box.maxs, w->points[j], box.maxs );
+		}
+	}
+}
+
+static bool BoundsWithinRadius( int source, int target )
+{
+	if ( !s_RadiusBounds.Count() )
+		return false;
+	const PortalBounds &a = s_RadiusBounds[source];
+	const PortalBounds &b = s_RadiusBounds[target];
+	double distanceSquared = 0.0;
+	for ( int axis = 0; axis < 3; ++axis )
+	{
+		const double left = double( a.mins[axis] ) - b.maxs[axis];
+		const double right = double( b.mins[axis] ) - a.maxs[axis];
+		// Round toward keeping candidates at a touching boundary.
+		const double gap = ( left > right ? left : right ) - ON_VIS_EPSILON;
+		if ( gap > 0 )
+			distanceSquared += gap * gap;
+	}
+	return distanceSquared <= g_VisRadius;
+}
+
 /*
 ==============
 BasePortalVis
@@ -797,7 +851,7 @@ void BasePortalVis (int iThread, int portalnum)
 				}
 			}
 
-			if( minDist2 > g_VisRadius )
+			if ( minDist2 > g_VisRadius && !BoundsWithinRadius( portalnum, j ) )
 				continue;
 		}
 

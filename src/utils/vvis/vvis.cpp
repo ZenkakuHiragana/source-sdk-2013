@@ -50,6 +50,7 @@ int			totalvis;
 portal_t	*sorted_portals[MAX_MAP_PORTALS*2];
 
 bool		g_bUseRadius = false;
+static bool g_bRadiusBounds = false;
 double		g_VisRadius = 4096.0f * 4096.0f;
 
 bool		g_bLowPriority = false;
@@ -960,10 +961,19 @@ int ParseCommandLine( int argc, char **argv )
 			Msg ("verbose = true\n");
 			verbose = true;
 		}
+		else if ( !Q_stricmp( argv[i], "-radius_bounds" ) )
+		{
+			g_bRadiusBounds = true;
+		}
 		else if( !Q_stricmp( argv[i], "-radius_override" ) )
 		{
+			if ( i + 2 >= argc )
+				Error( "-radius_override requires a radius before the map." );
+			char *end = NULL;
+			g_VisRadius = strtod( argv[i+1], &end );
+			if ( end == argv[i+1] || *end || !IsFinite( (float)g_VisRadius ) )
+				Error( "-radius_override requires a finite number." );
 			g_bUseRadius = true;
-			g_VisRadius = atof( argv[i+1] );
 			i++;
 			Msg( "Vis Radius = %4.2f\n", g_VisRadius );
 			g_VisRadius = g_VisRadius * g_VisRadius;   // so distance check can be squared
@@ -1066,14 +1076,14 @@ void PrintUsage( int argc, char **argv )
 		"  -mpi            : Use VMPI to distribute computations.\n"
 #endif
 		"  -low            : Run as an idle-priority process.\n"
-		"                    env_fog_controller specifies one.\n"
 		"\n"
 		"  -vproject <directory> : Override the VPROJECT environment variable.\n"
 		"  -game <directory>     : Same as -vproject.\n"
 		"\n"
 		"Other options:\n"
 		"  -novconfig      : Don't bring up graphical UI on vproject errors.\n"
-		"  -radius_override: Force a vis radius, regardless of whether an\n"
+		"  -radius_override <units>: Override the env_fog_controller visibility radius.\n"
+		"  -radius_bounds  : Keep nearby portal edges when distance culling is active.\n"
 #ifdef MPI
 		"  -mpi_pw <pw>    : Use a password to choose a specific set of VMPI workers.\n"
 #endif
@@ -1128,6 +1138,8 @@ int RunVVis( int argc, char **argv )
 
 	Msg( "Valve Software - vvis.exe (%s)\n", __DATE__ );
 	g_cudaFlowMode = FlowCPU;
+	g_bUseRadius = false;
+	g_bRadiusBounds = false;
 #ifdef _WIN64
 	g_flowCacheDir = NULL;
 #endif
@@ -1222,6 +1234,7 @@ int RunVVis( int argc, char **argv )
 
 	Msg ("reading %s\n", portalfile);
 	LoadPortals (portalfile);
+	PrepareRadiusBounds( g_bRadiusBounds );
 
 	// don't write out results when simply doing a trace
 	if ( g_TraceClusterStart < 0 )
