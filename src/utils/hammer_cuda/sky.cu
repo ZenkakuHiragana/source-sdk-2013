@@ -252,6 +252,39 @@ struct Request
 	bool done = false;
 };
 
+struct Lane
+{
+	unsigned char *in = nullptr, *hostIn = nullptr;
+	unsigned char *out = nullptr, *hostOut = nullptr;
+	cudaStream_t stream = nullptr;
+	bool busy = false;
+
+	cudaError_t init(int inputBytes, int outputBytes)
+	{
+		cudaError_t rc = cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking);
+		if (rc == cudaSuccess) rc = cudaMalloc(&in,inputBytes);
+		if (rc == cudaSuccess) rc = cudaMalloc(&out,outputBytes);
+		if (rc == cudaSuccess) rc = cudaMallocHost(&hostIn,inputBytes);
+		if (rc == cudaSuccess) rc = cudaMallocHost(&hostOut,outputBytes);
+		return rc;
+	}
+
+	void release()
+	{
+		if (stream)
+		{
+			cudaStreamSynchronize(stream);
+			cudaStreamDestroy(stream);
+		}
+		if (in) cudaFree(in);
+		if (out) cudaFree(out);
+		if (hostIn) cudaFreeHost(hostIn);
+		if (hostOut) cudaFreeHost(hostOut);
+		stream = nullptr;
+		in = out = hostIn = hostOut = nullptr;
+	}
+};
+
 struct Context
 {
 	Data data = {};
@@ -261,9 +294,8 @@ struct Context
 	bool failed = false;
 	const Vec *points = nullptr;
 	int capacity = MaxBatch, inSize = sizeof(Probe), outSize = Directions;
-	unsigned char *in = nullptr, *hostIn = nullptr;
-	unsigned char *out = nullptr, *hostOut = nullptr;
-	cudaStream_t stream = nullptr;
+	Lane lanes[2];
+	int slots = 0;
 
 	template<typename T>
 	bool upload(const T *&dst, const T *src, int count)
@@ -292,28 +324,33 @@ struct Context
 		data.length=s.length;
 		data.epsilon=s.epsilon;
 		data.skyFlag=s.skyFlag;
-		return cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking)==cudaSuccess
-		    && upload(data.nodes,s.nodes,s.nNodes)
+		if (!(upload(data.nodes,s.nodes,s.nNodes)
 		    && upload(data.triangles,s.triangles,s.nTriangles)
 		    && upload(data.indices,s.indices,s.nIndices)
 		    && (origins || upload(data.directions,s.directions,Directions))
-		    && upload(data.math,&tables,1)
-		    && cudaMalloc(&in,capacity*inSize)==cudaSuccess
-		    && cudaMalloc(&out,capacity*outSize)==cudaSuccess
-		    && cudaMallocHost(&hostIn,capacity*inSize)==cudaSuccess
-		    && cudaMallocHost(&hostOut,capacity*outSize)==cudaSuccess;
+		    && upload(data.math,&tables,1)))
+			return false;
+		// A second in-flight batch can overlap a copy or CPU packing
+		// with a launch. The tree and sample directions remain read-only.
+		for (Lane &lane : lanes)
+		{
+			cudaError_t rc = lane.init(capacity*inSize,capacity*outSize);
+			if (rc != cudaSuccess)
+			{
+				if (!slots || rc != cudaErrorMemoryAllocation)
+					return false;
+				cudaGetLastError();
+				lane.release();
+				break;
+			}
+			++slots;
+		}
+		return true;
 	}
 	~Context()
 	{
-		if (stream)
-		{
-			cudaStreamSynchronize(stream);
-			cudaStreamDestroy(stream);
-		}
-		if (in) cudaFree(in);
-		if (out) cudaFree(out);
-		if (hostIn) cudaFreeHost(hostIn);
-		if (hostOut) cudaFreeHost(hostOut);
+		for (Lane &lane : lanes)
+			lane.release();
 		if (points) cudaFree((void *)points);
 		if (data.nodes) cudaFree((void *)data.nodes);
 		if (data.triangles) cudaFree((void *)data.triangles);
@@ -321,27 +358,35 @@ struct Context
 		if (data.directions) cudaFree((void *)data.directions);
 		if (data.math) cudaFree((void *)data.math);
 	}
-	bool execute(int count)
+	bool execute(Lane &lane, int count)
 	{
-		if (cudaMemcpyAsync(in,hostIn,count*inSize,cudaMemcpyHostToDevice,stream)!=cudaSuccess)
+		if (cudaMemcpyAsync(lane.in,lane.hostIn,count*inSize,cudaMemcpyHostToDevice,lane.stream)!=cudaSuccess)
 			return false;
 		if (points)
-			segments<<<(count*4+127)/128,128,0,stream>>>(data,points,
-				reinterpret_cast<const SegmentPacket *>(in),count,out);
+			segments<<<(count*4+127)/128,128,0,lane.stream>>>(data,points,
+				reinterpret_cast<const SegmentPacket *>(lane.in),count,lane.out);
 		else
 		{
 			int stride = (count+7)&~7;
-			visibility<<<(Directions*stride*4+127)/128,128,0,stream>>>(data,
-				reinterpret_cast<const Probe *>(in),count,stride,out);
+			visibility<<<(Directions*stride*4+127)/128,128,0,lane.stream>>>(data,
+				reinterpret_cast<const Probe *>(lane.in),count,stride,lane.out);
 		}
 		return cudaGetLastError()==cudaSuccess
-		    && cudaMemcpyAsync(hostOut,out,count*outSize,cudaMemcpyDeviceToHost,stream)==cudaSuccess
-		    && cudaStreamSynchronize(stream)==cudaSuccess;
+		    && cudaMemcpyAsync(lane.hostOut,lane.out,count*outSize,cudaMemcpyDeviceToHost,lane.stream)==cudaSuccess
+		    && cudaStreamSynchronize(lane.stream)==cudaSuccess;
 	}
 
-	// The head worker is the GPU driver for this batch. Its request stays
-	// linked during the launch; arrivals join the next batch, never the
-	// in-flight one. Even the last worker on a map can make progress alone.
+	Lane *available()
+	{
+		for (int i=0; i<slots; ++i)
+			if (!lanes[i].busy)
+				return &lanes[i];
+		return nullptr;
+	}
+
+	// A request's stack storage stays alive until its driver signals it.
+	// Only queued requests are reachable from head. Never release another
+	// driver's in-flight requests if one of the streams fails.
 	bool submit(Request &r)
 	{
 		AcquireSRWLockExclusive(&lock);
@@ -353,33 +398,62 @@ struct Context
 		if (tail) tail->next = &r;
 		else head = &r;
 		tail = &r;
-		while (!r.done && head != &r)
+		Lane *lane = nullptr;
+		while (!r.done && (head != &r || !(lane = available())))
 			SleepConditionVariableSRW(&r.ready,&lock,INFINITE,0);
 		if (!r.done)
 		{
+			lane->busy = true;
 			int n=0;
-			for (Request *q=head; q && n+q->count<=capacity; q=q->next)
+			Request *last = nullptr;
+			while (head && n+head->count<=capacity)
 			{
-				memcpy(hostIn+n*inSize,q->input,q->count*inSize);
-				n+=q->count;
+				n+=head->count;
+				last=head;
+				head=head->next;
 			}
+			// The exports reject requests larger than the lane, so this
+			// prefix always contains at least the head request.
+			last->next = nullptr;
+			if (!head) tail=nullptr;
+			else if (available()) WakeConditionVariable(&head->ready);
 			ReleaseSRWLockExclusive(&lock);
-			bool ok=execute(n);
+
+			int i=0;
+			for (Request *q=&r; q; q=q->next)
+			{
+				memcpy(lane->hostIn+i*inSize,q->input,q->count*inSize);
+				i+=q->count;
+			}
+			bool ok=execute(*lane,n);
+			if (ok)
+			{
+				i=0;
+				for (Request *q=&r; q; q=q->next)
+				{
+					memcpy(q->out,lane->hostOut+i*outSize,q->count*outSize);
+					i+=q->count;
+				}
+			}
 			AcquireSRWLockExclusive(&lock);
-			failed = !ok;
+			lane->busy = false;
 			++stats.batches;
 			stats.packets += n;
-			for (int i=0; head && (!ok || i<n); )
+			if (!ok)
 			{
-				Request *q=head;
-				head=q->next;
-				if (ok) memcpy(q->out,hostOut+i*outSize,q->count*outSize);
-				i+=q->count;
+				failed = true;
+				// Finish this list and cancel the queue. A different
+				// driver still owns any other detached list and will
+				// observe failed before allowing those callers to return.
+				last->next = head;
+				head = tail = nullptr;
+			}
+			for (Request *q=&r; q; q=q->next)
+			{
 				q->done=true;
 				if (q!=&r) WakeConditionVariable(&q->ready);
 			}
 			if (head) WakeConditionVariable(&head->ready);
-			else tail=nullptr;
 		}
 		bool ok=!failed;
 		ReleaseSRWLockExclusive(&lock);

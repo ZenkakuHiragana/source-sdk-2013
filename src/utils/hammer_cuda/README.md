@@ -194,6 +194,12 @@ transfers, no cache is shared through a file or with an alternate DLL.
 Use `-no_sky_reuse` to trace all groups independently. `-cuda_sky_check`
 always checks both passes without sky reuse.
 
+Sky and transfer workers share up to two CUDA streams per context.
+Each batch keeps its own upload and download buffers; four-ray groups
+and CPU accumulation order do not change. If the second stream runs
+out of memory at setup, the first remains usable. This does not relax
+the checks below.
+
 ## Reusing patch transfers across -both
 
 With the matching Windows x64 launcher, `-cuda_transfers` can reuse the
