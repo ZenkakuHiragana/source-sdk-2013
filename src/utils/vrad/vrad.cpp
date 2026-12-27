@@ -1560,6 +1560,15 @@ static void ReceiverNormals( CPatch *patch, Vector *normals )
 #ifdef _WIN64
 bool g_cudaProps, g_checkProps;
 static bool g_autoCuda, g_cudaSky, g_checkSky, g_noSkyReuse;
+
+bool UseSparsePatchLookup()
+{
+	return g_autoCuda && !g_pIncremental
+#ifdef MPI
+		&& !g_bUseMPI
+#endif
+		;
+}
 static bool g_cudaTransfers, g_checkTransfers, g_noTransferReuse;
 bool RestoreTransferTable();
 void SaveTransferTable();

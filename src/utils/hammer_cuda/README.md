@@ -85,6 +85,14 @@ threads. Blocks of 64 are merged in prop order, including any lightstyle
 records. This does not require the GPU to be available. Individual CUDA
 switches alone keep the serial detail pass.
 
+During local non-incremental FinalLightFace work, auto mode also
+indexes the occupied displacement patch cells by face on the CPU. It
+visits just the face and its neighbors, retaining the SDK voxel order
+and insertion order within each cell. This applies to the default
+point-hash configuration. Without auto mode the original lookup is used,
+except that `-cuda_leaf_check` compares both ordered patch lists whenever
+the lookup runs. A leaf-only run does not assemble new face lightmaps.
+
 ### Optional static prop vertex lighting
 
 For a local, non-incremental build with `-staticproplighting`, `-cuda_auto`
@@ -439,6 +447,14 @@ truncated buffers, and tests sky growth and misses under a tight budget.
 
 ```bat
 cl /nologo /O2 /EHsc /MT /DWIN32 /DWIN64 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /DNDEBUG /DVRAD /DPROTECTED_THINGS_DISABLE /D_CRT_SECURE_NO_WARNINGS /I. /I..\vrad /I..\common /I..\..\common /I..\..\public /I..\..\public\tier0 /I..\..\public\tier1 check_pair.cpp /Fo"%BIN%\pair.obj" /Fe:"%BIN%\pair.exe" /link /libpath:..\..\lib\public\x64 raytrace.lib mathlib.lib tier1.lib tier0.lib vstdlib.lib user32.lib advapi32.lib /OPT:REF && "%BIN%\pair.exe"
+```
+
+With the same SDK runtime and build prompt, test the CPU patch lookup.
+The fixture links the actual SDK sample hash and checks negative cells,
+a disconnected query, slot order, reset and out-of-range fallback.
+
+```bat
+cl /nologo /O2 /EHsc /MT /DWIN32 /DWIN64 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /DNDEBUG /DVRAD /DPROTECTED_THINGS_DISABLE /D_CRT_SECURE_NO_WARNINGS /I. /I..\vrad /I..\common /I..\..\common /I..\..\public /I..\..\public\tier0 /I..\..\public\tier1 check_patches.cpp ..\vrad\samplehash.cpp /Fo"%BIN%\\" /Fe:"%BIN%\patches.exe" /link /libpath:..\..\lib\public\x64 mathlib.lib tier1.lib tier0.lib vstdlib.lib user32.lib advapi32.lib /OPT:REF && "%BIN%\patches.exe"
 ```
 
 To verify transfer visibility, replace `-cuda_transfers` with

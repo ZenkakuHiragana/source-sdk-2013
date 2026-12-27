@@ -22,6 +22,13 @@
 #include "../hammer_cuda/leaf.h"
 #endif
 
+#if defined(_WIN64) && defined(SAMPLEHASH_QUERY_ONCE) && !defined(SAMPLEHASH_USE_AREA_PATCHES)
+#define VRAD_POINT_PATCH_INDEX
+#include "lit_patches.h"
+extern bool UseSparsePatchLookup();
+extern bool g_checkLeaf;
+#endif
+
 class CBSPDispRayDistanceEnumerator;
 
 //=============================================================================
@@ -205,6 +212,10 @@ private:
 		float patchSampleRadius );
 
 private:
+
+#ifdef VRAD_POINT_PATCH_INDEX
+	LitPatchIndex m_litPatches;
+#endif
 
 	struct DispCollTree_t
 	{
@@ -1465,7 +1476,26 @@ void CVRadDispMgr::RadialPatchBuild( CVRADDispColl *pDispTree, radial_t *pRadial
 
 	CUtlVector<CPatch*> interestingPatches;
 #ifdef SAMPLEHASH_QUERY_ONCE
-	GetInterestingPatchesForLuxels( ndxFace, interestingPatches, radius );
+#ifdef VRAD_POINT_PATCH_INDEX
+	if ( m_litPatches.Active() && m_litPatches.Query( ndxFace, radius, interestingPatches ) )
+	{
+		if ( g_checkLeaf )
+		{
+			CUtlVector<CPatch*> reference;
+			GetInterestingPatchesForLuxels( ndxFace, reference, radius );
+			if ( reference.Count() != interestingPatches.Count() )
+				Error( "Displacement patch count mismatch on face %d (%d vs %d).\n",
+					ndxFace, reference.Count(), interestingPatches.Count() );
+			for ( int i = 0; i < reference.Count(); ++i )
+				if ( reference[i] != interestingPatches[i] )
+					Error( "Displacement patch order mismatch on face %d at %d.\n", ndxFace, i );
+		}
+	}
+	else
+#endif
+	{
+		GetInterestingPatchesForLuxels( ndxFace, interestingPatches, radius );
+	}
 #endif
 
 	int radialSize = pRadial->w * pRadial->h;
@@ -1576,6 +1606,9 @@ void CVRadDispMgr::InsertSamplesDataIntoHashTable( void )
 //-----------------------------------------------------------------------------
 void CVRadDispMgr::InsertPatchSampleDataIntoHashTable( void )
 {
+#ifdef VRAD_POINT_PATCH_INDEX
+	m_litPatches.Reset();
+#endif
 	// don't insert patch samples if we are not bouncing light
 	if( numbounce <= 0 )
 		return;
@@ -1618,6 +1651,18 @@ void CVRadDispMgr::InsertPatchSampleDataIntoHashTable( void )
 			}
 		}
 	}
+#ifdef VRAD_POINT_PATCH_INDEX
+	if ( m_DispTrees.Count() && ( UseSparsePatchLookup() || g_checkLeaf ) )
+	{
+		m_litPatches.Build();
+		if ( !m_litPatches.Active() )
+		{
+			Warning( "Displacement keys outside sparse range; using SDK lookup.\n" );
+			return;
+		}
+		Msg( "Displacement patch lookup: %s.\n", g_checkLeaf ? "checking against SDK" : "sparse" );
+	}
+#endif
 }
 
 
