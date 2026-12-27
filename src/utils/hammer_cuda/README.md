@@ -128,6 +128,11 @@ per source cluster.
 
 ## Reusing Final sky samples across -both
 
+Regular and adaptive samples share one scratch buffer per worker.
+Within one gradient pass VRAD can trace the sky for several selected
+groups together. The winding test, the grouping of four lanes and
+the order of lighting accumulation are unchanged.
+
 A matching x64 launcher and `-cuda_sky` let the HDR pass reuse the
 **uncolored** result of LDR sky integration. VRAD first compares
 the ray scene and sampling directions. Each group of four must then match

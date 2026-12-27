@@ -2666,7 +2666,7 @@ static void GatherSampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIdx, i
 //-----------------------------------------------------------------------------
 // Iterates over all lights and computes lighting at a sample point
 //-----------------------------------------------------------------------------
-static void ResampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIndex, int lightStyleIndex, int flags, LightingValue_t pLightmap[4][NUM_BUMP_VECTS+1] )
+static void ResampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIndex, int lightStyleIndex, int flags, LightingValue_t pLightmap[4][NUM_BUMP_VECTS+1], const byte *skyVisibility = NULL )
 {
 	SSE_sampleLightOutput_t out;
 
@@ -2727,7 +2727,8 @@ static void ResampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIndex, int
 		else
 #endif
 		{
-			GatherSampleLightSSE( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread );
+			GatherSampleLightSSE( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount,
+				info.m_iThread, 0, -1, 0.0f, dl == gAmbient ? skyVisibility : NULL );
 #ifdef _WIN64
 			if ( term && !g_bHDR )
 			{
@@ -2802,35 +2803,78 @@ bool PointsInWinding ( FourVectors const & point, winding_t *w, int &invalidBits
 //-----------------------------------------------------------------------------
 // Perform supersampling at a particular point
 //-----------------------------------------------------------------------------
-static int SupersampleLightAtPoint( lightinfo_t& l, SSE_SampleInfo_t& info, 
-									int sampleIndex, int lightStyleIndex, LightingValue_t *pLight, int flags )
+// A prepared quartet still uses the original per-lane winding test.
+struct AmbientInput
+{
+	int invalidBits;
+	const byte *masks;
+};
+
+static int PrepareAmbientPoint( lightinfo_t& l, SSE_SampleInfo_t& info, int sampleIndex )
 {
 	sample_t& sample = info.m_pFaceLight->sample[sampleIndex];
-
-	// Get the position of the original sample in lightmapspace
 	Vector2D temp;
 	WorldToLuxelSpace( &l, sample.pos, temp );
 	Vector sampleLightOrigin( temp[0], temp[1], 0.0f );
+	const float cscale = 0.5f, csshift = -0.25f;
+	FourVectors superSampleNormal, superSamplePosition, superSampleLightCoord;
+	superSampleNormal.DuplicateVector( sample.normal );
+	FourVectors superSampleOffsets;
+	superSampleOffsets.LoadAndSwizzle( Vector( csshift, csshift, 0 ), Vector( csshift, csshift + cscale, 0),
+	                                   Vector( csshift + cscale, csshift, 0 ), Vector( csshift + cscale, csshift + cscale, 0 ) );
+	superSampleLightCoord.DuplicateVector( sampleLightOrigin );
+	superSampleLightCoord += superSampleOffsets;
 
-	// Some parameters related to supersampling
-	float sampleWidth = ( flags & NON_AMBIENT_ONLY ) ? 4 : 2;
-	float cscale = 1.0f / sampleWidth;
-	float csshift = -((sampleWidth - 1) * cscale) / 2.0;
+	LuxelSpaceToWorld( &l, superSampleLightCoord[0], superSampleLightCoord[1], superSamplePosition );
 
+	int invalidBits = 0;
+	if ( sample.w && !PointsInWinding( superSamplePosition, sample.w, invalidBits ) )
+		return 15;
+
+	ComputeIlluminationPointAndNormalsSSE( l, superSamplePosition, superSampleNormal, &info, 4 );
+
+	return invalidBits;
+}
+
+static bool NeedsSupersample( const bool *processed, const float *gradient, int i )
+{
+	return !processed[i] && !(gradient[i] < 0.0625);
+}
+
+#ifdef _WIN64
+#include "../hammer_cuda/face_sky.inc"
+#endif
+
+static int SupersampleLightAtPoint( lightinfo_t& l, SSE_SampleInfo_t& info,
+									int sampleIndex, int lightStyleIndex, LightingValue_t *pLight, int flags,
+									const AmbientInput *prepared = NULL )
+{
 	// Clear out the light values
 	for (int i = 0; i < info.m_NormalCount; ++i )
 		pLight[i].Zero();
 
 	int subsampleCount = 0;
 
-	FourVectors superSampleNormal;
-	superSampleNormal.DuplicateVector( sample.normal );
-
-	FourVectors superSampleLightCoord;
-	FourVectors superSamplePosition;
-
 	if ( flags & NON_AMBIENT_ONLY )
 	{
+		sample_t& sample = info.m_pFaceLight->sample[sampleIndex];
+
+		// Get the position of the original sample in lightmapspace
+		Vector2D temp;
+		WorldToLuxelSpace( &l, sample.pos, temp );
+		Vector sampleLightOrigin( temp[0], temp[1], 0.0f );
+
+		// Some parameters related to supersampling
+		float sampleWidth = 4;
+		float cscale = 1.0f / sampleWidth;
+		float csshift = -((sampleWidth - 1) * cscale) / 2.0;
+
+		FourVectors superSampleNormal;
+		superSampleNormal.DuplicateVector( sample.normal );
+
+		FourVectors superSampleLightCoord;
+		FourVectors superSamplePosition;
+
 		float aRow[4];
 		for ( int coord = 0; coord < 4; ++coord )
 			aRow[coord] = csshift + coord * cscale;
@@ -2878,22 +2922,12 @@ static int SupersampleLightAtPoint( lightinfo_t& l, SSE_SampleInfo_t& info,
 	}
 	else
 	{
-		FourVectors superSampleOffsets;
-		superSampleOffsets.LoadAndSwizzle( Vector( csshift, csshift, 0 ), Vector( csshift, csshift + cscale, 0),
-		                                   Vector( csshift + cscale, csshift, 0 ), Vector( csshift + cscale, csshift + cscale, 0 ) );
-		superSampleLightCoord.DuplicateVector( sampleLightOrigin );
-		superSampleLightCoord += superSampleOffsets;
-
-		LuxelSpaceToWorld( &l, superSampleLightCoord[0], superSampleLightCoord[1], superSamplePosition );
-
-		int invalidBits = 0;
-		if ( sample.w && !PointsInWinding( superSamplePosition, sample.w, invalidBits ) )
+		const int invalidBits = prepared ? prepared->invalidBits : PrepareAmbientPoint( l, info, sampleIndex );
+		if ( invalidBits == 15 )
 			return 0;
 
-		ComputeIlluminationPointAndNormalsSSE( l, superSamplePosition, superSampleNormal, &info, 4 );
-
 		LightingValue_t result[4][NUM_BUMP_VECTS+1];
-		ResampleLightAt4Points( info, sampleIndex, lightStyleIndex, AMBIENT_ONLY, result );
+		ResampleLightAt4Points( info, sampleIndex, lightStyleIndex, AMBIENT_ONLY, result, prepared ? prepared->masks : NULL );
 
 		// Got more subsamples
 		for ( int i = 0; i < 4; i++ )
@@ -2987,7 +3021,11 @@ static void ComputeSampleIntensities( SSE_SampleInfo_t& info, LightingValue_t **
 //-----------------------------------------------------------------------------
 // Perform supersampling on a particular lightstyle
 //-----------------------------------------------------------------------------
-static void BuildSupersampleFaceLights( lightinfo_t& l, SSE_SampleInfo_t& info, int lightstyleIndex )
+static void BuildSupersampleFaceLights( lightinfo_t& l, SSE_SampleInfo_t& info, int lightstyleIndex
+#ifdef _WIN64
+									 , FaceSkyBatch &batch
+#endif
+									 )
 {
 	LightingValue_t pAmbientLight[NUM_BUMP_VECTS+1];
 	LightingValue_t pDirectLight[NUM_BUMP_VECTS+1];
@@ -3035,16 +3073,14 @@ static void BuildSupersampleFaceLights( lightinfo_t& l, SSE_SampleInfo_t& info, 
 
 		do_anotherpass = false;
 
+#ifdef _WIN64
+		batch.BeginGradientPass();
+#endif
 		// Now check all of the samples and supersample those which we have
 		// marked as having high gradients
 		for (int i=0 ; i<info.m_pFaceLight->numsamples; ++i)
 		{
-			// Don't supersample the same sample twice
-			if (pHasProcessedSample[i])
-				continue;
-
-			// Don't supersample if the lighting is pretty uniform near the sample
-			if (pGradient[i] < 0.0625)
+			if ( !NeedsSupersample( pHasProcessedSample, pGradient, i ) )
 				continue;
 
 			// Joy! We're supersampling now, and we therefore must do another pass
@@ -3062,7 +3098,12 @@ static void BuildSupersampleFaceLights( lightinfo_t& l, SSE_SampleInfo_t& info, 
 			}
 
 			// Supersample the ambient light for each bump direction vector
-			int ambientSupersampleCount = SupersampleLightAtPoint( l, info, i, lightstyleIndex, pAmbientLight, AMBIENT_ONLY );
+			const AmbientInput *prepared = NULL;
+#ifdef _WIN64
+			if ( skyGPU.context && !(g_bHDR && skyReuse.faces) && gAmbient->light.style == info.m_pFace->styles[lightstyleIndex] )
+				prepared = batch.Next( l, info, i, pHasProcessedSample, pGradient );
+#endif
+			int ambientSupersampleCount = SupersampleLightAtPoint( l, info, i, lightstyleIndex, pAmbientLight, AMBIENT_ONLY, prepared );
 
 			// Supersample the non-ambient light for each bump direction vector
 			int directSupersampleCount = SupersampleLightAtPoint( l, info, i, lightstyleIndex, pDirectLight, NON_AMBIENT_ONLY );
@@ -3182,79 +3223,6 @@ static void InitSampleInfo( lightinfo_t const& l, int iThread, SSE_SampleInfo_t&
 		}
 	}
 }
-
-#ifdef _WIN64
-// Preserve the order of all lights and the original groups of four. Only
-// independent positions and normals are prepared ahead of the light loop.
-struct FaceSkyBatch
-{
-	struct Group
-	{
-		FourVectors points, normals[NUM_BUMP_VECTS + 1];
-		int start, clusters[4], probe;
-		SkyTerm *term;
-	};
-	Group groups[sky::Chunk];
-	SkyTerm *entries;
-	sky::Probe probes[sky::Chunk];
-	byte masks[sky::Chunk * sky::Directions];
-	int count, numProbes;
-
-	void Add(SSE_SampleInfo_t &info, int start, int numSamples, bool last)
-	{
-		Group &group = groups[count++];
-		group.start = start;
-		group.points = info.m_Points;
-		for (int i = 0; i < info.m_NormalCount; ++i)
-			group.normals[i] = info.m_PointNormals[i];
-		memcpy(group.clusters, info.m_Clusters, sizeof(group.clusters));
-
-		// Same gate as GatherSampleLightAt4Points. Edge groups contain
-		// duplicate lanes for SSE, but only real samples count for PVS.
-		group.probe = -1;
-		group.term = NULL;
-		for (int i = 0; i < numSamples; ++i)
-		{
-			if (PVSCheck(gAmbient->pvs, group.clusters[i]))
-			{
-				sky::Probe &probe=probes[numProbes];
-				MakeSkyProbe(group.points,group.normals[0],probe);
-				if (entries)
-				{
-					SkyTerm &entry=entries[start/4];
-					if (!g_bHDR)
-					{
-						entry.SetProbe(probe,group.normals,info.m_NormalCount);
-						group.term=&entry;
-					}
-					else if (entry.Matches(probe,group.normals,info.m_NormalCount))
-					{
-						group.term=&entry;
-						break;
-					}
-				}
-				group.probe=numProbes++;
-				break;
-			}
-		}
-		if (count < sky::Chunk && !last)
-			return;
-
-		bool ready = numProbes && SkyMasks(probes, numProbes, masks);
-		for (int j = 0; j < count; ++j)
-		{
-			const Group &g = groups[j];
-			info.m_Points = g.points;
-			for (int i = 0; i < info.m_NormalCount; ++i)
-				info.m_PointNormals[i] = g.normals[i];
-			memcpy(info.m_Clusters, g.clusters, sizeof(g.clusters));
-			const byte *mask = ready && g.probe >= 0 ? masks + g.probe * sky::Directions : NULL;
-			GatherSampleLightAt4Points(info, g.start, min(4, info.m_NumSamples - g.start), mask, g.term);
-		}
-		count = numProbes = 0;
-	}
-};
-#endif
 
 void BuildFacelights (int iThread, int facenum)
 {
@@ -3380,7 +3348,11 @@ void BuildFacelights (int iThread, int facenum)
 			if (f->styles[i] == 255)
 				break;
 
-			BuildSupersampleFaceLights( l, sampleInfo, i );
+			BuildSupersampleFaceLights( l, sampleInfo, i
+#ifdef _WIN64
+									  , batch
+#endif
+									  );
 		}
 	}
 
