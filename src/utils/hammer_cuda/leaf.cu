@@ -266,6 +266,8 @@ struct Context
 			&& upload(scene.indices,s.indices,s.indexCount)
 			&& upload(scene.edges,s.edges,s.edgeCount)
 			&& upload(scene.offsets,s.offsets,Directions)
+			// The nonblocking stream does not wait on default-stream uploads.
+			&& cudaStreamSynchronize(nullptr)==cudaSuccess
 			&& cudaMalloc(&origins,sizeof(Vec)*MaxSamples)==cudaSuccess
 			&& cudaMalloc(&result,bytes)==cudaSuccess
 			&& cudaMallocHost(&staging,bytes)==cudaSuccess;
@@ -330,6 +332,10 @@ extern "C" __declspec(dllexport) int TraceLeafV3(void *handle, const leafgpu::Ve
 	auto *c=static_cast<leafgpu::Context *>(handle);
 	AcquireSRWLockExclusive(&c->lock);
 	bool ok=!c->failed && c->execute(in,count,out);
+	// A launch or download can fail after an asynchronous copy from
+	// the caller's input. Drain it before that storage can be reused.
+	if (!ok && !c->failed)
+		cudaStreamSynchronize(c->stream);
 	c->failed=!ok;
 	ReleaseSRWLockExclusive(&c->lock);
 	return ok;

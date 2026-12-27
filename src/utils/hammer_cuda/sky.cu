@@ -330,6 +330,10 @@ struct Context
 		    && (origins || upload(data.directions,s.directions,Directions))
 		    && upload(data.math,&tables,1)))
 			return false;
+		// A pageable H2D copy may return after staging. Publish the
+		// whole scene before any nonblocking stream can read it.
+		if (cudaStreamSynchronize(nullptr) != cudaSuccess)
+			return false;
 		// A second in-flight batch can overlap a copy or CPU packing
 		// with a launch. The tree and sample directions remain read-only.
 		for (Lane &lane : lanes)
