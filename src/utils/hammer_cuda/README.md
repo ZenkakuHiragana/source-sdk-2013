@@ -246,7 +246,9 @@ packets to add to the total.
 
 Look for `Sky reuse saved:` and `Sky reuse matched:`. The optional buffer
 lasts only for this process and uses up to 512 MiB of RAM, also capped at
-one tenth of available physical and commit memory at allocation. As for
+one tenth of available physical and commit memory at allocation. If the
+initial grid estimate is too small, it commits additional pages within
+that budget. Groups that do not fit are traced again as usual. As for
 transfers, no cache is shared through a file or with an alternate DLL.
 Use `-no_sky_reuse` to trace all groups independently. `-cuda_sky_check`
 always checks both passes without sky reuse.

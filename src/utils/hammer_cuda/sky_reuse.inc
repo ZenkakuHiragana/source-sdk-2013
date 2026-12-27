@@ -61,7 +61,44 @@ struct SkyReuse
 	SkyTerm *terms;
 	volatile LONG64 next;
 	volatile LONG hits, adaptiveHits;
-	int capacity;
+	int capacity; // initially committed prefix; immutable while workers run
+	size_t reserved;
+	SRWLOCK growth; // zero-initialized (SRWLOCK_INIT)
+	bool growthFailed;
+
+	// Regular and adaptive packets compete for the same arena. Dense
+	// displacement gradients can exceed the estimate before the final
+	// faces even start. Extend the committed prefix without moving any
+	// worker's entries or raising the per-pass memory ceiling.
+	bool EnsureSpace(LONG64 end)
+	{
+		if (end<=capacity)
+			return true;
+		if (end>LONG64(reserved/sizeof(SkyTerm)))
+			return false;
+		size_t need=size_t(reinterpret_cast<byte *>(terms)-static_cast<byte *>(buffer->data))
+			+size_t(end)*sizeof(SkyTerm);
+		if (need>reserved)
+			return false;
+
+		AcquireSRWLockExclusive(&growth);
+		if (need>buffer->bytes && !growthFailed)
+		{
+			const size_t step=4*1024*1024;
+			size_t target=min(reserved, (need+step-1)&~(step-1));
+			MEMORYSTATUSEX mem={sizeof(mem)};
+			if (GlobalMemoryStatusEx(&mem) &&
+				target<=min(mem.ullAvailPhys,mem.ullAvailPageFile)/10 &&
+				VirtualAlloc(static_cast<byte *>(buffer->data)+buffer->bytes,
+					target-buffer->bytes,MEM_COMMIT,PAGE_READWRITE))
+				buffer->bytes=target;
+			else
+				growthFailed=true;
+		}
+		bool ok=need<=buffer->bytes;
+		ReleaseSRWLockExclusive(&growth);
+		return ok;
+	}
 
 	void Begin(const sky::Scene &s)
 	{
@@ -94,7 +131,17 @@ struct SkyReuse
 			// Use the same bounded allocator: either kind of miss just retraces.
 			groups+=groups/4;
 			size_t bytes=header+min(groups,(limit-header)/sizeof(SkyTerm))*sizeof(SkyTerm);
-			buffer->data=VirtualAlloc(NULL,bytes,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);
+			// Reserve address space only. As before, maps that fit the
+			// estimate commit only the initial allocation.
+			void *data=VirtualAlloc(NULL,limit,MEM_RESERVE,PAGE_READWRITE);
+			if (data && !VirtualAlloc(data,bytes,MEM_COMMIT,PAGE_READWRITE))
+			{
+				VirtualFree(data,0,MEM_RELEASE);
+				return;
+			}
+			buffer->data=data;
+			reserved=limit;
+			growthFailed=false;
 			if (!buffer->data)
 				return;
 			buffer->bytes=bytes;
@@ -125,7 +172,7 @@ struct SkyReuse
 		if (!g_bHDR)
 		{
 			LONG64 start=InterlockedExchangeAdd64(&next,count);
-			if (start+count>capacity)
+			if (!EnsureSpace(start+count))
 				return NULL;
 			range.first=int(start);
 			range.count=count;
@@ -146,7 +193,7 @@ struct SkyReuse
 		if (!g_bHDR && !index)
 		{
 			LONG64 start=InterlockedExchangeAdd64(&next,1);
-			if (start>=capacity)
+			if (!EnsureSpace(start+1))
 				return NULL;
 			index=int(start)+1;
 		}
