@@ -1340,7 +1340,7 @@ bool CanLeafTraceToSky( int iLeaf )
 	return false;
 }
 
-void BuildVisForLightEnvironment( void )
+static void BuildVisForLightEnvironment( directlight_t *sun, directlight_t *ambient )
 {
 	// Create the vis.
 	for ( int iLeaf = 0; iLeaf < numleafs; ++iLeaf )
@@ -1362,8 +1362,9 @@ void BuildVisForLightEnvironment( void )
 				{
 					dleafs[iLeaf].flags |= LEAF_FLAGS_SKY;
 				}
-				MergeDLightVis( gSkyLight, dleafs[iLeaf].cluster );
-				MergeDLightVis( gAmbient, dleafs[iLeaf].cluster );
+				MergeDLightVis( sun, dleafs[iLeaf].cluster );
+				if ( ambient )
+					MergeDLightVis( ambient, dleafs[iLeaf].cluster );
 				break;
 			}
 		}
@@ -1471,15 +1472,26 @@ static char *ValueForKeyWithDefault (entity_t *ent, char *key, char *default_val
 	return default_value;
 }
 
-static void ParseLightEnvironment( entity_t* e, directlight_t* dl )
+static void ParseSkyLight( entity_t* e, bool directional )
 {
 	Vector dest;
 	GetVectorForKey (e, "origin", dest );
-	dl = AllocDLight( dest, false );
+	directlight_t *dl = AllocDLight( dest, false );
 
 	ParseLightGeneric( e, dl );
 
 	char *angle_str=ValueForKeyWithDefault( e, "SunSpreadAngle" );
+	if ( directional )
+	{
+		// An independent sun: no synthetic ambient and no replacement
+		// of the singleton light_environment or its spread angle.
+		dl->light.type = emit_skylight;
+		dl->m_bDirectional = true;
+		dl->m_flSunAngularExtent = angle_str ? (float)sin( (M_PI / 180.0) * atof( angle_str ) ) : 0.0f;
+		BuildVisForLightEnvironment( dl, NULL );
+		AddDLightToActiveList( dl );
+		return;
+	}
 	if (angle_str)
 	{
 		g_SunAngularExtent=atof(angle_str);
@@ -1510,7 +1522,7 @@ static void ParseLightEnvironment( entity_t* e, directlight_t* dl )
 						 gAmbient->light.intensity );
 		}
 		
-		BuildVisForLightEnvironment();
+		BuildVisForLightEnvironment( gSkyLight, gAmbient );
  
 		// Add sky and sky ambient lights to the list.
 		AddDLightToActiveList( gSkyLight );
@@ -1600,7 +1612,11 @@ void CreateDirectLights (void)
 		}
 		else if (!strcmp(name, "light_environment")) 
 		{
-			ParseLightEnvironment( e, dl );
+			ParseSkyLight( e, false );
+		}
+		else if ( g_bGModLights && !strcmp( name, "light_directional" ) )
+		{
+			ParseSkyLight( e, true );
 		}
 		else if (!strcmp(name, "light")) 
 		{
@@ -1690,7 +1706,8 @@ void GatherSampleSkyLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, i
 		return;
 
 	int nsamples = 1;
-	if ( g_SunAngularExtent > 0.0f )
+	const float spread = dl->m_bDirectional ? dl->m_flSunAngularExtent : g_SunAngularExtent;
+	if ( spread > 0.0f )
 	{
 		nsamples = NSAMPLES_SUN_AREA_LIGHT;
 		if ( do_fast || force_fast )
@@ -1712,7 +1729,7 @@ void GatherSampleSkyLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, i
 		{
 			// jitter light source location
 			Vector ofs = sampler.NextValue();
-			ofs *= MAX_TRACE_LENGTH * g_SunAngularExtent;
+			ofs *= MAX_TRACE_LENGTH * spread;
 			delta += ofs;
 		}
 		FourVectors delta4;

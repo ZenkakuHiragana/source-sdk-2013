@@ -55,6 +55,25 @@ changes a fast or trace job into full VIS. Remove the switches to use
 the SDK CPU path or select your original configuration to restore the
 game's toolchain. Do not pass `-cuda_auto` to VRAD.
 
+## Garry's Mod lighting (optional, experimental)
+
+Start with the game's own VRAD. For separate tests of this SDK's VRAD,
+`-gmod_lights` enables `light_directional` on both CPU and GPU builds.
+Each is an additional sun using the sky visibility test and its own
+`SunSpreadAngle`. It does not create a sky ambient light or consume the
+map's `light_environment` slot. This switch is independent of `-cuda`.
+
+**This is not a full GMod compatibility mode.** The stock SDK normally
+resolves relative search paths from the installation containing the tools,
+not from the parent of the directory named by `-game`. A private build
+can therefore open the correct BSP but silently miss models, materials or
+lighting definitions. Use a private mod profile with absolute search paths
+to your game, addons and VPKs, and check the log for missing assets. The
+game's mount configuration is not reproduced automatically. In particular,
+matching CUDA and CPU bounces cannot validate content common to both.
+Use `--gmod-lights` with the smoke test below to pass the VRAD switch.
+The test treats an unavailable model reported by VRAD as a failure.
+
 ## What is accelerated
 
 - **VVIS**: the full PortalFlow search. BasePortalVis, sorting, cluster merge,

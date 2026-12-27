@@ -84,6 +84,7 @@ IIncremental *g_pIncremental = 0;
 bool		g_bInterrupt = false;	// Wsed with background lighting in WC. Tells VRAD
 									// to stop lighting.
 float g_SunAngularExtent=0.0;
+bool g_bGModLights = false;
 
 float g_flSkySampleScale = 1.0;
 
@@ -2395,6 +2396,7 @@ void VRAD_Init()
 int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 {
 	*onlydetail = false;
+	g_bGModLights = false;
 
 	int mapArg = -1;
 
@@ -2412,7 +2414,11 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 			continue;
 		}
 #endif
-		if ( !Q_stricmp( argv[i], "-StaticPropLighting" ) )
+		if ( !Q_stricmp( argv[i], "-gmod_lights" ) )
+		{
+			g_bGModLights = true;
+		}
+		else if ( !Q_stricmp( argv[i], "-StaticPropLighting" ) )
 		{
 			g_bStaticPropLighting = true;
 		}
@@ -2844,11 +2850,12 @@ void PrintUsage( int argc, char **argv )
 		"\n"
 		"Common options:\n"
 		"\n"
-		"  -v (or -verbose): Turn on verbose output (also shows more command\n"
+		"  -v (or -verbose): Turn on verbose output.\n"
 #ifdef _WIN64
 		"  -cuda           : Experimental CUDA indirect light gathering.\n"
 		"  -cuda_check     : Also verify each CUDA gather against the CPU.\n"
 #endif
+		"  -gmod_lights    : Enable Garry's Mod light_directional entities.\n"
 		"  -bounce #       : Set max number of bounces (default: 100).\n"
 		"  -fast           : Quick and dirty lighting.\n"
 		"  -fastambient    : Per-leaf ambient sampling is lower quality to save compute time.\n"

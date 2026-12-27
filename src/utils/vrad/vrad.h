@@ -70,6 +70,10 @@ struct directlight_t
 	directlight_t *next;
 	dworldlight_t light;
 
+	// Private to VRAD; dworldlight_t on disk is unchanged.
+	bool	m_bDirectional;
+	float	m_flSunAngularExtent;
+
 	byte	*pvs;		// accumulated domain of the light
 	int		facenum;	// domain of attached lights
 	int		texdata;	// texture source of traced lights
@@ -343,6 +347,7 @@ extern	int		dlight_map;
 
 extern float	g_flMaxDispSampleSize;
 extern float	g_SunAngularExtent;
+extern bool	g_bGModLights;
 
 extern char		source[MAX_PATH];
 
