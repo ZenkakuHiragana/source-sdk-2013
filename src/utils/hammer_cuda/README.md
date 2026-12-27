@@ -276,6 +276,14 @@ source and portal avoids an exhaustive search for duplicates. Missing a
 match costs time only. Masks are never combined and every proposed bit
 must still pass the ordered proof or replay described below.
 
+Across tiles in the same batch, VVIS can also retain up to eight
+earlier examples per source and entry. A slot is written once, then
+read only in later kernel launches. A hash chooses where to look;
+both polygons and the full mask containment test still have to pass.
+The archive uses at most 64 MiB of spare capacity within the existing
+device budget. It does not reduce the frontier size. Zero archive rows
+are valid. Each batch or retry starts with no earlier examples.
+
 A batch
 may use an upper bound for unresolved earlier rows. Every new visible bit
 retains a path witness; the host validates the unresolved dependencies in

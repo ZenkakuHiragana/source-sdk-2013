@@ -33,6 +33,18 @@ struct Wave
 };
 using Stamp = unsigned long long;
 constexpr int SLOTS = 4;
+// Optional examples from earlier kernel launches in this batch.
+struct Window
+{
+	Shape src, pass;
+};
+struct Archive
+{
+	U *epoch;
+	Window *windows;
+	U *masks;
+	int slots;
+};
 struct Queue
 {
 	int begin, stateCap, jobCap, linkCap;
@@ -43,6 +55,7 @@ struct Queue
 	int *witness;
 	Stamp *examples;
 	U epoch;
+	Archive archive;
 };
 DEV bool bit(const U *row, int i)
 {
@@ -76,6 +89,76 @@ DEV bool sameShape(const Shape &x, const Shape &y)
 					__float_as_uint(a.z) != __float_as_uint(b.z);
 	}
 	return !__any_sync(ALL, different);
+}
+
+DEV bool covers(const State &s, const U *mask, int words, const Shape &source, const Shape &pass, const U *other)
+{
+	if (!sameShape(s.src, source) || !sameShape(s.pass, pass))
+		return false;
+	U extra = 0;
+	for (int k = lane(); k < words; k += 32)
+		extra |= mask[k] & ~other[k];
+	return !__any_sync(ALL, extra != 0);
+}
+
+// Just an index hint. A collision can cost an opportunity, never a bit:
+// the actual test compares both polygons and the entire candidate mask.
+DEV U windowSlot(const Shape &pass, int slots)
+{
+	U h = 0;
+	if (pass.n <= FIXED && lane() < pass.n)
+	{
+		const V &v = pass.v[lane()];
+		h = (__float_as_uint(v.x) + 33u * __float_as_uint(v.y)) ^ __float_as_uint(v.z);
+	}
+	// Inline shapes have at most 12 vertices, all in the low half-warp.
+	for (int stride = 1; stride < 16; stride *= 2)
+		h ^= __shfl_xor_sync(ALL, h, stride);
+	h = __shfl_sync(ALL, h, 0);
+	h ^= h >> 16;
+	h *= 0x85ebca6bu;
+	h ^= h >> 13;
+	return __umulhi(h, U(slots));
+}
+
+DEV void copyShape(Shape &dst, const Shape &src)
+{
+	if (!lane())
+		dst.n = src.n;
+	if (src.n <= FIXED && lane() < src.n)
+		dst.v[lane()] = src.v[lane()];
+}
+
+DEV bool coveredEarlier(Map m, Queue q, const State &s, const U *mask)
+{
+	const Archive &a = q.archive;
+	if (!a.slots)
+		return false;
+	int index = (s.row * m.n + s.prev) * a.slots + windowSlot(s.pass, a.slots);
+	U stamp = 0;
+	if (!lane())
+	{
+		U *owner = a.epoch + index;
+		stamp = cuda::atomic_ref<U, cuda::thread_scope_device>(*owner).load(cuda::memory_order_relaxed);
+		if (!stamp)
+			stamp = atomicCAS(owner, 0u, q.epoch);
+	}
+	stamp = __shfl_sync(ALL, stamp, 0);
+	// Write once, and NEVER read this launch's stores. A later kernel
+	// can inspect the immutable entry after the kernel boundary. Repeated
+	// epoch values after wrap merely suppress a lookup. Every retry clears
+	// all owners for its own batch, including any uncommitted entries.
+	if (stamp == q.epoch)
+		return false;
+	Window &w = a.windows[index];
+	U *bits = a.masks + size_t(index) * m.words;
+	if (stamp)
+		return covers(s, mask, m.words, w.src, w.pass, bits);
+	copyShape(w.src, s.src);
+	copyShape(w.pass, s.pass);
+	for (int k = lane(); k < m.words; k += 32)
+		bits[k] = mask[k];
+	return false;
 }
 
 // One writer lane per warp. Keep the first few examples, then rotate
@@ -119,15 +202,10 @@ DEV bool covered(Map m, Queue q, Wave wave, int i, const U *mask)
 		if (prev < 0)
 			break;
 		const State &a = wave.nodes[prev];
-		if (!sameShape(s.src, a.src) || !sameShape(s.pass, a.pass))
-			continue;
-		U extra = 0;
-		for (int k = lane(); k < m.words; k += 32)
-			extra |= mask[k] & ~wave.might[prev * m.words + k];
-		if (!__any_sync(ALL, extra != 0))
+		if (covers(s, mask, m.words, a.src, a.pass, wave.might + prev * m.words))
 			return true;
 	}
-	return false;
+	return coveredEarlier(m, q, s, mask);
 }
 
 __global__ void expand(Map m, Queue q, Wave wave, int count)
@@ -242,10 +320,12 @@ template <class T> struct Buffer
 	Buffer(const Buffer &) = delete;
 	Buffer &operator=(const Buffer &) = delete;
 	T *p = nullptr;
-	~Buffer()
+	~Buffer() { clear(); }
+	void clear()
 	{
 		if (p)
 			cudaFree(p);
+		p = nullptr;
 	}
 	cudaError_t make(size_t n, const T *src = nullptr)
 	{
@@ -346,6 +426,39 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	GPU(jobs.make(jobCap));
 	GPU(links.make(linkCap));
 	GPU(counts.make(1));
+
+	// Keep both working frontiers unchanged. Only use space left inside
+	// the existing memory budget, up to 64 MiB for complete rows.
+	const size_t slack = freeBytes / 2 - persistent - perState * cap;
+	const size_t rowBytes = size_t(n) * (sizeof(Window) + (w + 1) * sizeof(U));
+	constexpr int choices = 8;
+	int rows = int(std::min<size_t>(choices * width, std::min<size_t>(64u << 20, slack) / rowBytes));
+	Buffer<Window> windows;
+	Buffer<U> owner, archived;
+	if (rows)
+	{
+		const size_t entries = size_t(rows) * n;
+		cudaError_t rc = windows.make(entries);
+		if (rc == cudaSuccess)
+			rc = owner.make(entries);
+		if (rc == cudaSuccess)
+			rc = archived.make(entries * w);
+		// This table is optional. A transient allocation failure must not
+		// discard the already allocated GPU solver and restart on the CPU.
+		if (rc == cudaErrorMemoryAllocation)
+		{
+			cudaError_t last = cudaGetLastError();
+			if (last != cudaErrorMemoryAllocation)
+				GPU(last);
+			windows.clear();
+			owner.clear();
+			archived.clear();
+			rows = 0;
+		}
+		else
+			GPU(rc);
+	}
+	fprintf(stderr, "PortalFlow: prior tile archive: %d rows, %.1f MiB.\n", rows, rows * rowBytes / 1048576.0);
 	Map d = {n, m.leaves, w, p.p, xyz.p, start.p, edges.p, order.p, flood.p};
 	std::vector<U> results(size_t(width) * w);
 	std::vector<int> proofs(size_t(width) * n);
@@ -361,7 +474,10 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 			printAt = begin + std::max(1, n / 50);
 		}
 		batch = std::min(batch, n - begin);
-		Queue q = {begin, cap, jobCap, linkCap, jobs.p, links.p, counts.p, output.p, witness.p, examples.p, 0};
+		Queue q = {begin, cap, jobCap, linkCap, jobs.p, links.p, counts.p, output.p, witness.p, examples.p, 0,
+				   {owner.p, windows.p, archived.p, std::min(choices, rows / batch)}};
+		if (q.archive.slots)
+			GPU(cudaMemset(owner.p, 0, size_t(q.archive.slots) * batch * n * sizeof(U)));
 		Wave in = {nodes.p, masks.p}, out = {nodes.p + cap, masks.p + size_t(cap) * w};
 		GPU(cudaMemset(output.p, 0, batch * w * sizeof(U)));
 		GPU(cudaMemset(witness.p, 0x7f, batch * n * sizeof(int)));
