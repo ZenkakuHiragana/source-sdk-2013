@@ -226,6 +226,19 @@ can exceed the saving. Time the same input with and without just this
 switch. Remove it if it is slower; the CPU path still caches visible faces
 per source cluster.
 
+## Reusing the ray tree across -both
+
+With the matching x64 launcher, `-cuda_auto` can also skip building the
+same CPU ray-tracing tree twice. On local, non-incremental jobs requesting
+both sky and transfer acceleration, check for `Ray tree reuse saved:`
+and `Ray tree reuse matched:`. The ordered triangle IDs, vertices and
+flags must match exactly. VRAD copies only the bounds, nodes and index
+list, converts the current triangles for intersection, and still uses
+the current materials and colors. The extra snapshot is limited to
+128 MiB and 1/32 of available physical and commit memory at setup.
+A miss, a missing launcher interface, a strict check, `-no_sky_reuse`
+or `-no_transfer_reuse` means independent tree builds.
+
 ## Reusing Final sky samples across -both
 
 Regular and adaptive samples share one scratch buffer per worker.
@@ -380,6 +393,17 @@ one representable float above or below it. It checks four-lane masks,
 including sky recursion and skipped directions, not GMod's choice of
 lightmap sample positions. A mismatch, missing DLL or failed trace
 returns a nonzero exit code.
+
+To exercise the process-local ray tree and sky buffers without a map or
+GPU, use the same x64 prompt in `src\utils\hammer_cuda`. Set `BIN` to a
+private writable directory containing the SDK x64 runtime DLLs (including
+`tier0.dll` and `vstdlib.dll`). The test links against the SDK libraries.
+It compares a restored tree to a fresh build, rejects input changes and
+truncated buffers, and tests sky growth and misses under a tight budget.
+
+```bat
+cl /nologo /O2 /EHsc /MT /DWIN32 /DWIN64 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /DNDEBUG /DVRAD /DPROTECTED_THINGS_DISABLE /D_CRT_SECURE_NO_WARNINGS /I. /I..\vrad /I..\common /I..\..\common /I..\..\public /I..\..\public\tier0 /I..\..\public\tier1 check_pair.cpp /Fo"%BIN%\pair.obj" /Fe:"%BIN%\pair.exe" /link /libpath:..\..\lib\public\x64 raytrace.lib mathlib.lib tier1.lib tier0.lib vstdlib.lib user32.lib advapi32.lib /OPT:REF && "%BIN%\pair.exe"
+```
 
 To verify transfer visibility, replace `-cuda_transfers` with
 `-cuda_transfers_check`. VRAD compares each ray with the SDK stream;

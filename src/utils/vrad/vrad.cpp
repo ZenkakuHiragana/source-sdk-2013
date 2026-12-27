@@ -1568,6 +1568,7 @@ void BeginTransferRays(bool check);
 void EndTransferRays();
 void BeginFinalSky(bool check, bool reuse);
 void EndFinalSky();
+#include "../hammer_cuda/rt_reuse.inc"
 #endif
 
 void GatherLight (int threadnum, void *pUserData)
@@ -2341,7 +2342,17 @@ void VRAD_LoadBSP( char const *pFilename )
 	// Build acceleration structure
 	printf ( "Setting up ray-trace acceleration structure... ");
 	float start = Plat_FloatTime();
+#ifdef _WIN64
+	// Strict checks and explicit reuse opt-outs always build both trees.
+	BuildRayTree( g_RtEnv, g_autoCuda && g_cudaSky && g_cudaTransfers && !g_pIncremental
+#ifdef MPI
+		&& !g_bUseMPI
+#endif
+		&& !g_noSkyReuse && !g_noTransferReuse && !g_checkSky && !g_checkLeaf
+		&& !g_checkTransfers && !g_checkCudaBounces );
+#else
 	g_RtEnv.SetupAccelerationStructure();
+#endif
 	float end = Plat_FloatTime();
 	printf ( "Done (%.2f seconds)\n", end-start );
 

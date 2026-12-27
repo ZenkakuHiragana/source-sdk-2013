@@ -23,5 +23,5 @@ struct PassBuffer
 
 struct BothPass
 {
-	PassBuffer transfers, sky;
+	PassBuffer transfers, sky, treeInputs, tree;
 };

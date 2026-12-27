@@ -20,7 +20,7 @@
 // slot without extending IVRadDLL or exposing an address on the command line.
 static BothPass *s_pair;
 static int s_pass;
-extern "C" __declspec(dllexport) BothPass *VradBothPassV1(int pass)
+extern "C" __declspec(dllexport) BothPass *VradBothPassV2(int pass)
 {
 	return pass == s_pass ? s_pair : NULL;
 }

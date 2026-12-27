@@ -7,7 +7,7 @@ namespace
 BothPass *CurrentPair()
 {
 	using GetPair = BothPass *(*)(int);
-	auto get = reinterpret_cast<GetPair>(GetProcAddress(GetModuleHandleW(NULL),"VradBothPassV1"));
+	auto get = reinterpret_cast<GetPair>(GetProcAddress(GetModuleHandleW(NULL),"VradBothPassV2"));
 	return get ? get(g_bHDR ? 1 : 0) : NULL;
 }
 
