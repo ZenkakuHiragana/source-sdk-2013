@@ -33,6 +33,10 @@ struct Wave
 };
 using Stamp = unsigned long long;
 constexpr int SLOTS = 4;
+// This is a work limit for the scouting pass, never a depth limit or
+// a quality setting. In open spaces a few diverse paths often establish
+// the targets which otherwise keep millions of side paths alive.
+constexpr int SCOUT_PATHS = 12;
 // Optional examples from earlier kernel launches in this batch.
 struct Window
 {
@@ -53,6 +57,7 @@ struct Queue
 	Counts *count;
 	U *vis;
 	int *witness;
+	int *scouts;
 	Stamp *examples;
 	U epoch;
 	Archive archive;
@@ -283,7 +288,9 @@ __global__ void advance(Map m, Queue q, Wave in, Wave out, int jobs)
 		atomicMin(q.witness + row * m.n + id, s.trail);
 		cuda::atomic_ref<U, cuda::thread_scope_device>(vis[id / 32])
 			.fetch_or(mark, cuda::memory_order_relaxed);
-		if (more)
+		// Only successful clips set bits, with the usual path witnesses.
+		// Limit children per (root, portal) in the first pass only.
+		if (more && (!q.scouts || atomicAdd(q.scouts + row * m.n + id, 1) < SCOUT_PATHS))
 		{
 			next = atomicAdd(&q.count->next, 1);
 			if (next < q.stateCap)
@@ -392,7 +399,7 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	// Two frontiers plus transient transitions and proof paths. Leave half of
 	// available memory for other users. cudaMalloc failure also selects CPU.
 	const size_t exampleCount = size_t(width) * n * SLOTS;
-	const size_t persistent = (size_t(n) * w + size_t(width) * (n + w)) * sizeof(U)
+	const size_t persistent = (size_t(n) * w + size_t(width) * (2 * n + w)) * sizeof(U)
 							  + exampleCount * sizeof(Stamp);
 	const size_t perState = 2 * (sizeof(State) + w * sizeof(U)) + 8 * sizeof(Job) + 16 * sizeof(Link);
 	if (freeBytes / 2 <= persistent)
@@ -403,7 +410,7 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	int jobCap = cap * 8, linkCap = cap * 16;
 	Buffer<Portal> p;
 	Buffer<V> xyz;
-	Buffer<int> start, edges, order, witness;
+	Buffer<int> start, edges, order, witness, scouts;
 	Buffer<U> flood, output, masks;
 	Buffer<State> nodes;
 	Buffer<Job> jobs;
@@ -421,6 +428,9 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	GPU(flood.make(size_t(w) * n, m.flood));
 	GPU(output.make(size_t(width) * w));
 	GPU(witness.make(size_t(width) * n));
+	bool scout = cap / SCOUT_PATHS >= n;
+	if (scout)
+		GPU(scouts.make(size_t(width) * n));
 	GPU(nodes.make(size_t(2) * cap));
 	GPU(masks.make(size_t(2) * cap * w));
 	GPU(jobs.make(jobCap));
@@ -474,12 +484,15 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 			printAt = begin + std::max(1, n / 50);
 		}
 		batch = std::min(batch, n - begin);
-		Queue q = {begin, cap, jobCap, linkCap, jobs.p, links.p, counts.p, output.p, witness.p, examples.p, 0,
+		Queue q = {begin, cap, jobCap, linkCap, jobs.p, links.p, counts.p, output.p, witness.p,
+				   scout ? scouts.p : nullptr, examples.p, 0,
 				   {owner.p, windows.p, archived.p, std::min(choices, rows / batch)}};
 		if (q.archive.slots)
 			GPU(cudaMemset(owner.p, 0, size_t(q.archive.slots) * batch * n * sizeof(U)));
 		Wave in = {nodes.p, masks.p}, out = {nodes.p + cap, masks.p + size_t(cap) * w};
 		GPU(cudaMemset(output.p, 0, batch * w * sizeof(U)));
+		if (q.scouts)
+			GPU(cudaMemset(q.scouts, 0, size_t(batch) * n * sizeof(int)));
 		GPU(cudaMemset(witness.p, 0x7f, batch * n * sizeof(int)));
 		GPU(cudaMemset(counts.p, 0, sizeof(Counts)));
 		init<<<batch, BLOCK>>>(d, in, begin);
@@ -488,8 +501,21 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 		Counts c = {};
 		bool retry = false;
 		int active = batch, peak = 0;
-		while (active)
+		while (active || q.scouts)
 		{
+			if (!active)
+			{
+				// Scouting is only a lower bound on the speculative row. Start
+				// the complete traversal from every root, retaining the visible
+				// bits, witnesses and links, NOT coverage of partial subtrees.
+				// The intra-tile table is invalidated by the next epoch.
+				q.scouts = nullptr;
+				if (q.archive.slots)
+					GPU(cudaMemset(owner.p, 0, size_t(q.archive.slots) * batch * n * sizeof(U)));
+				init<<<batch, BLOCK>>>(d, in, begin);
+				GPU(cudaGetLastError());
+				active = batch;
+			}
 			// For a single root use a stack of *tiles*. Consume the top tile,
 			// then put only its successors back. No partial write can overwrite
 			// its own input. For larger batches let the host split on pressure.
@@ -541,6 +567,13 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 		if (retry)
 		{
 			++stats.overflow;
+			if (batch == 1 && scout)
+			{
+				// Discard this whole attempt. Do not let an optional pass
+				// turn an otherwise solvable single row into a CPU fallback.
+				scout = false;
+				continue;
+			}
 			if (batch == 1)
 			{
 				fprintf(stderr, "Single overflow rank=%d jobs=%d next=%d links=%d active=%d\n", begin, c.jobs,

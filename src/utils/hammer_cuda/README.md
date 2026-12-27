@@ -268,6 +268,13 @@ python src\utils\hammer_cuda\check_map.py --only vrad --final-sky --transfers --
 
 ## Failure handling
 
+On sufficiently large GPU queues, VVIS scouts a few successful paths
+per source and portal before the full search. Only actual clips can
+contribute visibility. The full traversal restarts from the roots with
+the normal witnesses and visibility bits, never with partial coverage
+entries. The scouting limit does not apply to the full traversal.
+A single-root overflow can retry without scouting.
+
 VVIS keeps independent path geometry and masks. Within a single
 expansion tile, a path can be skipped if a path for the same source and
 entry portal has bit-identical source and aperture vertices and a
@@ -284,8 +291,7 @@ The archive uses at most 64 MiB of spare capacity within the existing
 device budget. It does not reduce the frontier size. Zero archive rows
 are valid. Each batch or retry starts with no earlier examples.
 
-A batch
-may use an upper bound for unresolved earlier rows. Every new visible bit
+A batch may use an upper bound for unresolved earlier rows. Every new visible bit
 retains a path witness; the host validates the unresolved dependencies in
 order. At the first unverified row the uncommitted suffix is replayed.
 Capacity pressure splits batches; single roots use a stack of tiles. No
