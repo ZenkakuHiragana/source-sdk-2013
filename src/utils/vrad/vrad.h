@@ -196,9 +196,6 @@ struct CPatch
 
 	dplane_t	*plane;				// plane (corrected for facing)
 	
-	unsigned short		m_IterationKey;	// Used to prevent touching the same patch multiple times in the same query.
-										// See IncrementPatchIterationKey().
-	
 	// these are packed into one dword
 	unsigned int normalMajorAxis : 2;	// the major axis of base face normal
 	unsigned int sky : 1;
@@ -571,7 +568,6 @@ struct PatchSampleData_t
 
 UtlHashHandle_t SampleData_AddSample( sample_t *pSample, SampleHandle_t sampleHandle );
 void PatchSampleData_AddSample( CPatch *pPatch, int ndxPatch );
-unsigned short IncrementPatchIterationKey();
 void SampleData_Log( void );
 
 extern CUtlHash<SampleData_t>		g_SampleHashTable;

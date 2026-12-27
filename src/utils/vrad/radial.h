@@ -18,6 +18,7 @@
 #include "mathlib/bumpvects.h"
 #include "mathlib/ssemath.h"
 #include "lightmap.h"
+#include "tier1/utlvector.h"
 
 #define RADIALDIST2	2 // (1.25*1.25+1.25*1.25)
 #define RADIALDIST	1.42 // 1.77 // sqrt( RADIALDIST2 )
@@ -39,8 +40,9 @@ typedef struct radial_s
 	int	facenum;
 	lightinfo_t l;
 	int w, h;
-	float weight[SINGLEMAP];
-	LightingValue_t light[NUM_BUMP_VECTS + 1][SINGLEMAP];
+	// One cell per destination luxel, not the largest possible BSP face.
+	CUtlVector<float> weight;
+	CUtlVector<LightingValue_t> light[NUM_BUMP_VECTS + 1];
 } radial_t;
 
 

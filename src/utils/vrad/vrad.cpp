@@ -783,7 +783,6 @@ int CreateChildPatch( int nParentIndex, winding_t *pWinding, float flArea, const
 	child->child1 = g_Patches.InvalidIndex();
 	child->child2 = g_Patches.InvalidIndex();
 	child->parent = nParentIndex;
-	child->m_IterationKey = 0;
 
 	child->winding = pWinding;
 	child->area = flArea;

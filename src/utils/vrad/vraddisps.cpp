@@ -884,12 +884,13 @@ inline void GetSampleLight( facelight_t *pFaceLight, int ndxStyle, bool bBumped,
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
-void AddSampleLightToRadial( Vector const &samplePos, Vector const &sampleNormal,
-							 LightingValue_t *pSampleLight, float sampleRadius2,
-							 Vector const &luxelPos, Vector const &luxelNormal,
-							 radial_t *pRadial, int ndxRadial, bool bBumped, 
-							 bool bNeighborBumped ) 
+static void AddSampleLightToRadial( facelight_t *face, int style, int sampleIndex, float sampleRadius2,
+									const Vector &luxelPos, const Vector &luxelNormal,
+									radial_t *pRadial, int ndxRadial, bool bBumped, bool bNeighborBumped )
 {
+	const sample_t &sample = face->sample[sampleIndex];
+	const Vector &samplePos = sample.pos;
+	const Vector &sampleNormal = sample.normal;
 	// check normals to see if sample contributes any light at all
 	float angle = sampleNormal.Dot( luxelNormal );
 	if ( angle < 0.15f )
@@ -908,6 +909,11 @@ void AddSampleLightToRadial( Vector const &samplePos, Vector const &sampleNormal
 		return;
 
 	influence *= angle;
+
+	// Keep the original neighbor order and weight expression, but don't
+	// load up to four lightmaps for samples outside the radius.
+	LightingValue_t pSampleLight[NUM_BUMP_VECTS+1];
+	GetSampleLight( face, style, bNeighborBumped, sampleIndex, pSampleLight );
 
 	if( bBumped )
 	{
@@ -1019,11 +1025,8 @@ void CVRadDispMgr::RadialLuxelAddSamples( int ndxFace, Vector const &luxelPt, Ve
 								// is this surface bumped???
 								bool bNeighborBump = texinfo[pFace->texinfo].flags & SURF_BUMPLIGHT ? true : false;
 								
-								LightingValue_t sampleLight[NUM_BUMP_VECTS+1];
-								GetSampleLight( pFaceLight, ndxNeighborStyle, bNeighborBump, ndxSample, sampleLight );
-								AddSampleLightToRadial( pFaceLight->sample[ndxSample].pos, pFaceLight->sample[ndxSample].normal,
-									                    sampleLight, radius*radius, luxelPt, luxelNormal, pRadial, ndxRadial,
-									                    bBump, bNeighborBump );
+								AddSampleLightToRadial( pFaceLight, ndxNeighborStyle, ndxSample, radius*radius,
+														luxelPt, luxelNormal, pRadial, ndxRadial, bBump, bNeighborBump );
 							}
 						}
 					}
@@ -1064,20 +1067,11 @@ void CVRadDispMgr::RadialLuxelBuild( CVRADDispColl *pDispTree, radial_t *pRadial
 //-----------------------------------------------------------------------------
 radial_t *CVRadDispMgr::BuildLuxelRadial( int ndxFace, int ndxStyle, bool bBump )
 {
-	// allocate the radial
+	CVRADDispColl *pDispTree = m_DispTrees[g_pFaces[ndxFace].dispinfo].m_pDispTree;
+	if ( !pDispTree )
+		Error( "Missing displacement data on face %d.\n", ndxFace );
+
 	radial_t *pRadial = AllocateRadial( ndxFace );
-	if( !pRadial )
-		return NULL;
-
-	//
-	// step 1: get the displacement surface to be lit
-	//
-	DispCollTree_t &dispTree = m_DispTrees[g_pFaces[ndxFace].dispinfo];
-	CVRADDispColl *pDispTree = dispTree.m_pDispTree;
-	if( !pDispTree )
-		return NULL;
-
-	// step 2: build radial luxels
 	RadialLuxelBuild( pDispTree, pRadial, ndxStyle, bBump );
 
 	// step 3: return the built radial
@@ -1137,12 +1131,11 @@ extern void PreGetBumpNormalsForDisp( texinfo_t *pTexinfo, Vector &vecU, Vector 
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
-void AddPatchLightToRadial( Vector const &patchOrigin, Vector const &patchNormal,
-							Vector *pPatchLight, float patchRadius2,
-							Vector const &luxelPos, Vector const &luxelNormal,
-							radial_t *pRadial, int ndxRadial, bool bBump, 
-							bool bNeighborBump ) 
+static void AddPatchLightToRadial( CPatch *patch, float patchRadius2,
+								   const Vector &luxelPos, const Vector &luxelNormal,
+								   radial_t *pRadial, int ndxRadial, bool bBump )
 {
+	const Vector &patchOrigin = patch->origin;
 	// calculate the light vector
 	Vector vSegment = patchOrigin - luxelPos;
 
@@ -1154,6 +1147,11 @@ void AddPatchLightToRadial( Vector const &patchOrigin, Vector const &patchNormal
 	float influence = 1.0f - ( dist2 / ( patchRadius2 ) );
 	if ( influence <= 0.0f )
 		return;
+
+	const Vector &patchNormal = patch->normal;
+	const bool bNeighborBump = ( texinfo[g_pFaces[patch->faceNumber].texinfo].flags & SURF_BUMPLIGHT ) != 0;
+	Vector pPatchLight[NUM_BUMP_VECTS+1];
+	GetPatchLight( patch, bBump, pPatchLight );
 
 	if( bBump )
 	{
@@ -1203,6 +1201,37 @@ void AddPatchLightToRadial( Vector const &patchOrigin, Vector const &patchNormal
 	}
 }
 
+// FinalLightFace queries neighboring faces concurrently. Point hashing
+// inserts each patch into just one voxel and visits each voxel once.
+// Area hashing needs a first-visit mask private to this query, not
+// generation numbers written concurrently into the shared CPatch array.
+class PatchVisits
+{
+public:
+#ifdef SAMPLEHASH_USE_AREA_PATCHES
+	PatchVisits()
+	{
+		m_bits.SetCount( ( g_Patches.Count() + 7 ) / 8 );
+		if ( m_bits.Count() )
+			memset( m_bits.Base(), 0, m_bits.Count() );
+	}
+	bool First( int index )
+	{
+		byte &bits = m_bits[index >> 3];
+		const int bit = 1 << ( index & 7 );
+		if ( bits & bit )
+			return false;
+		bits |= bit;
+		return true;
+	}
+private:
+	CUtlVector<byte> m_bits;
+#else
+	bool First( int ) const { return true; }
+#endif
+};
+
+
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
 void CVRadDispMgr::RadialLuxelAddPatch( int ndxFace, Vector const &luxelPt, 
@@ -1213,13 +1242,7 @@ void CVRadDispMgr::RadialLuxelAddPatch( int ndxFace, Vector const &luxelPt,
 #ifdef SAMPLEHASH_QUERY_ONCE
 	for ( int i=0; i < interestingPatches.Count(); i++ )
 	{
-		CPatch *pPatch = interestingPatches[i];	
-		bool bNeighborBump = texinfo[g_pFaces[pPatch->faceNumber].texinfo].flags & SURF_BUMPLIGHT ? true : false;
-		
-		Vector patchLight[NUM_BUMP_VECTS+1];
-		GetPatchLight( pPatch, bBump, patchLight );
-		AddPatchLightToRadial( pPatch->origin, pPatch->normal, patchLight, radius*radius,
-								luxelPt, luxelNormal, pRadial, ndxRadial, bBump, bNeighborBump );
+		AddPatchLightToRadial( interestingPatches[i], radius*radius, luxelPt, luxelNormal, pRadial, ndxRadial, bBump );
 	}
 #else
 	// calculate one over the voxel size
@@ -1235,7 +1258,7 @@ void CVRadDispMgr::RadialLuxelAddPatch( int ndxFace, Vector const &luxelPt,
 		voxelMax[axis] = ( int )( ( luxelPt[axis] + radius ) * ooVoxelSize ) + 1;
 	}
 
-	unsigned short curIterationKey = IncrementPatchIterationKey();
+	PatchVisits visits;
 	PatchSampleData_t patchData;	
 	for ( int ndxZ = voxelMin[2]; ndxZ < voxelMax[2] + 1; ndxZ++ )
 	{
@@ -1256,19 +1279,9 @@ void CVRadDispMgr::RadialLuxelAddPatch( int ndxFace, Vector const &luxelPt,
 					{
 						int ndxPatch = pPatchData->m_ndxPatches.Element( ndx );
 						CPatch *pPatch = &g_Patches.Element( ndxPatch );
-						if ( pPatch && pPatch->m_IterationKey != curIterationKey )
+						if ( visits.First( ndxPatch ) && IsNeighbor( ndxFace, pPatch->faceNumber ) )
 						{
-							pPatch->m_IterationKey = curIterationKey;
-							
-							if ( IsNeighbor( ndxFace, pPatch->faceNumber ) )
-							{									
-								bool bNeighborBump = texinfo[g_pFaces[pPatch->faceNumber].texinfo].flags & SURF_BUMPLIGHT ? true : false;
-								
-								Vector patchLight[NUM_BUMP_VECTS+1];
-								GetPatchLight( pPatch, bBump, patchLight );
-								AddPatchLightToRadial( pPatch->origin, pPatch->normal, patchLight, radius*radius,
-									                   luxelPt, luxelNormal, pRadial, ndxRadial, bBump, bNeighborBump );
-							}
+							AddPatchLightToRadial( pPatch, radius*radius, luxelPt, luxelNormal, pRadial, ndxRadial, bBump );
 						}
 					}
 				}
@@ -1335,7 +1348,7 @@ void CVRadDispMgr::GetInterestingPatchesForLuxels(
 	
 	
 	// Now get the list of patches that touch those voxels.	
-	unsigned short curIterationKey = IncrementPatchIterationKey();
+	PatchVisits visits;
 
 	for ( int x=0; x < allVoxelSize[0]; x++ )
 	{
@@ -1365,16 +1378,8 @@ void CVRadDispMgr::GetInterestingPatchesForLuxels(
 						int ndxPatch = pPatchData->m_ndxPatches.Element( ndx );
 						CPatch *pPatch = &g_Patches.Element( ndxPatch );
 						
-						// If we haven't touched the patch already and it's a valid neighbor, then we want to use it.
-						if ( pPatch && pPatch->m_IterationKey != curIterationKey )
-						{
-							pPatch->m_IterationKey = curIterationKey;
-							
-							if ( IsNeighbor( ndxFace, pPatch->faceNumber ) )
-							{
-								interestingPatches.AddToTail( pPatch );
-							}
-						}
+						if ( visits.First( ndxPatch ) && IsNeighbor( ndxFace, pPatch->faceNumber ) )
+							interestingPatches.AddToTail( pPatch );
 					}
 				}
 			}
@@ -1422,20 +1427,11 @@ void CVRadDispMgr::RadialPatchBuild( CVRADDispColl *pDispTree, radial_t *pRadial
 //-----------------------------------------------------------------------------
 radial_t *CVRadDispMgr::BuildPatchRadial( int ndxFace, bool bBump )
 {
-	// allocate the radial
+	CVRADDispColl *pDispTree = m_DispTrees[g_pFaces[ndxFace].dispinfo].m_pDispTree;
+	if ( !pDispTree )
+		Error( "Missing displacement data on face %d.\n", ndxFace );
+
 	radial_t *pRadial = AllocateRadial( ndxFace );
-	if( !pRadial )
-		return NULL;
-
-	//
-	// step 1: get the displacement surface to be lit
-	//
-	DispCollTree_t &dispTree = m_DispTrees[g_pFaces[ndxFace].dispinfo];
-	CVRADDispColl *pDispTree = dispTree.m_pDispTree;
-	if( !pDispTree )
-		return NULL;
-
-	// step 2: build radial of patch light
 	RadialPatchBuild( pDispTree, pRadial, bBump );
 
 	// step 3: return the built radial

@@ -886,7 +886,6 @@ bool CVRADDispColl::InitParentPatch( int iPatch, Vector *pPoints, float &flArea 
 	pPatch->needsBumpmap = pTexInfo->flags & SURF_BUMPLIGHT ? true : false;
 
 	// Misc...
-	pPatch->m_IterationKey = 0;
 
 	// Calculate the base light, area, and reflectivity.
 	BaseLightForFace( &g_pFaces[pPatch->faceNumber], pPatch->baselight, &pPatch->basearea, pPatch->reflectivity );
@@ -1044,7 +1043,6 @@ bool CVRADDispColl::InitPatch( int iPatch, int iParentPatch, int iChild, Vector 
 	pPatch->needsBumpmap = pTexInfo->flags & SURF_BUMPLIGHT ? true : false;
 
 	// Misc...
-	pPatch->m_IterationKey = 0;
 
 	// Get the base light for the face.
 	if ( !pParentPatch )

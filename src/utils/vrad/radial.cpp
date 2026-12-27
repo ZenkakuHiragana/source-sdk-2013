@@ -258,23 +258,37 @@ void PatchLightmapCoordRange( radial_t *rad, int ndxPatch, Vector2D &mins, Vecto
 
 radial_t *AllocateRadial( int facenum )
 {
-	radial_t *rad;
-
-	rad = ( radial_t* )calloc( 1, sizeof( *rad ) );
-
+	radial_t *rad = new radial_t;
 	rad->facenum = facenum;
 	InitLightinfo( &rad->l, facenum );
 
 	rad->w = rad->l.face->m_LightmapTextureSizeInLuxels[0]+1;
 	rad->h = rad->l.face->m_LightmapTextureSizeInLuxels[1]+1;
 
+	if ( rad->w <= 0 || rad->h <= 0 || rad->w > SINGLEMAP / rad->h )
+		Error( "Invalid radial size %d x %d on face %d.\n", rad->w, rad->h, facenum );
+
+	const int cells = rad->w * rad->h;
+	if ( cells != facelight[facenum].numluxels )
+		Error( "Inconsistent radial size on face %d (%d cells, %d luxels).\n",
+			   facenum, cells, facelight[facenum].numluxels );
+
+	const int channels = ( texinfo[rad->l.face->texinfo].flags & SURF_BUMPLIGHT ) ? NUM_BUMP_VECTS + 1 : 1;
+	rad->weight.SetCount( cells );
+	memset( rad->weight.Base(), 0, cells * sizeof(float) );
+	for ( int b = 0; b < channels; ++b )
+	{
+		rad->light[b].SetCount( cells );
+		for ( int i = 0; i < cells; ++i )
+			rad->light[b][i].Zero();
+	}
+
 	return rad;
 }
 
 void FreeRadial( radial_t *rad )
 {
-	if (rad)
-		free( rad );
+	delete rad;
 }
 
 
@@ -488,25 +502,21 @@ bool SampleRadial( radial_t *rad, Vector& pnt, LightingValue_t light[NUM_BUMP_VE
 	WorldToLuxelSpace( &rad->l, pnt, coord );
 	int u = ( int )( coord[0] + 0.5f );
 	int v = ( int )( coord[1] + 0.5f );
-	int i = u + v * rad->w;
-
-	if (u < 0 || u > rad->w || v < 0 || v > rad->h)
+	// The right and bottom edges are exclusive. In particular u == w
+	// used to sample the first cell of the following row.
+	if (u < 0 || u >= rad->w || v < 0 || v >= rad->h)
 	{
-		static bool warning = false;
-		if ( !warning )
-		{
-			// punting over to KenB
-			// 2d coord indexes off of lightmap, generation of pnt seems suspect
-			Warning( "SampleRadial: Punting, Waiting for fix\n" );
-			warning = true;
-		}
+		Warning( "SampleRadial: luxel (%d, %d) outside %d x %d on face %d.\n",
+				 u, v, rad->w, rad->h, rad->facenum );
 		for( bumpSample = 0; bumpSample < bumpSampleCount; bumpSample++ )
 		{
+			light[bumpSample].Zero();
 			light[bumpSample].m_vecLighting.Init( 2550, 0, 0 );
 		}
 		return false;
 	}
 
+	const int i = u + v * rad->w;
 	bool baseSampleOk = true;
 	for( bumpSample = 0; bumpSample < bumpSampleCount; bumpSample++ )
 	{

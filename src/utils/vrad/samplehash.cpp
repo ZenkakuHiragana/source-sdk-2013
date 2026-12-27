@@ -15,7 +15,6 @@
 
 int samplesAdded = 0;
 int patchSamplesAdded = 0;
-static unsigned short g_PatchIterationKey = 0;
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
@@ -149,22 +148,6 @@ void GetPatchSampleHashXYZ( const Vector &vOrigin, int &x, int &y, int &z )
 	x = ( int )( vOrigin.x / SAMPLEHASH_VOXEL_SIZE );
 	y = ( int )( vOrigin.y / SAMPLEHASH_VOXEL_SIZE );
 	z = ( int )( vOrigin.z / SAMPLEHASH_VOXEL_SIZE );
-}
-
-
-unsigned short IncrementPatchIterationKey()
-{
-	if ( g_PatchIterationKey == 0xFFFF )
-	{
-		g_PatchIterationKey = 1;
-		for ( int i=0; i < g_Patches.Count(); i++ )
-			g_Patches[i].m_IterationKey = 0;
-	}
-	else
-	{
-		g_PatchIterationKey++;
-	}
-	return g_PatchIterationKey;
 }
 
 
