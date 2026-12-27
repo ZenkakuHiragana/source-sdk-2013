@@ -1531,6 +1531,38 @@ void PreGetBumpNormalsForDisp( texinfo_t *pTexinfo, Vector &vecU, Vector &vecV, 
 	vecV = vecTexV;
 }
 
+static void ReceiverNormals( CPatch *patch, Vector *normals )
+{
+	// Disps
+	bool bDisp = ( g_pFaces[patch->faceNumber].dispinfo != -1 );
+	if ( bDisp )
+	{
+		normals[0] = patch->normal;
+		texinfo_t *pTexinfo = &texinfo[g_pFaces[patch->faceNumber].texinfo];
+		Vector vecTexU, vecTexV;
+		PreGetBumpNormalsForDisp( pTexinfo, vecTexU, vecTexV, normals[0] );
+
+		// use facenormal along with the smooth normal to build the three bump map vectors
+		GetBumpNormals( vecTexU, vecTexV, normals[0], normals[0], &normals[1] );
+	}
+	else
+	{
+		GetPhongNormal( patch->faceNumber, patch->origin, normals[0] );
+
+		texinfo_t *pTexinfo = &texinfo[g_pFaces[patch->faceNumber].texinfo];
+		// use facenormal along with the smooth normal to build the three bump map vectors
+		GetBumpNormals( pTexinfo->textureVecsTexelsPerWorldUnits[0],
+			pTexinfo->textureVecsTexelsPerWorldUnits[1], patch->normal,
+			normals[0], &normals[1] );
+	}
+
+	// force the base lightmap to use the flat normal instead of the phong normal
+	// FIXME: why does the patch not use the phong normal?
+	normals[0] = patch->normal;
+}
+
+#include "../hammer_cuda/vrad_cuda.inc"
+
 void GatherLight (int threadnum, void *pUserData)
 {
 	int			i, j, k;
@@ -1555,32 +1587,7 @@ void GatherLight (int threadnum, void *pUserData)
 			Vector bumpSum[NUM_BUMP_VECTS+1];
 			Vector normals[NUM_BUMP_VECTS+1];
 
-			// Disps
-			bool bDisp = ( g_pFaces[patch->faceNumber].dispinfo != -1 ); 
-			if ( bDisp )
-			{
-				normals[0] = patch->normal;
-				texinfo_t *pTexinfo = &texinfo[g_pFaces[patch->faceNumber].texinfo];
-				Vector vecTexU, vecTexV;
-				PreGetBumpNormalsForDisp( pTexinfo, vecTexU, vecTexV, normals[0] );
-
-				// use facenormal along with the smooth normal to build the three bump map vectors
-				GetBumpNormals( vecTexU, vecTexV, normals[0], normals[0], &normals[1] ); 
-			}
-			else
-			{
-				GetPhongNormal( patch->faceNumber, patch->origin, normals[0] );
-
-				texinfo_t *pTexinfo = &texinfo[g_pFaces[patch->faceNumber].texinfo];
-				// use facenormal along with the smooth normal to build the three bump map vectors
-				GetBumpNormals( pTexinfo->textureVecsTexelsPerWorldUnits[0], 
-					pTexinfo->textureVecsTexelsPerWorldUnits[1], patch->normal, 
-					normals[0], &normals[1] );
-			}
-
-			// force the base lightmap to use the flat normal instead of the phong normal
-			// FIXME: why does the patch not use the phong normal?
-			normals[0] = patch->normal;
+			ReceiverNormals( patch, normals );
 
 			for ( i = 0; i < NUM_BUMP_VECTS+1; i++ )
 			{
@@ -1649,7 +1656,7 @@ void GatherLight (int threadnum, void *pUserData)
 BounceLight
 =============
 */
-void BounceLight (void)
+void BounceLight ( BounceGPU &gpu )
 {
 	unsigned i;
 	Vector	added;
@@ -1699,13 +1706,31 @@ void BounceLight (void)
 	}
 #endif
 
+	gpu.Prepare();
 	i = 0;
 	while ( bouncing )
 	{
 		// transfer light from to the leaf patches from other patches via transfers
 		// this moves shooter->emitlight to receiver->addlight
 		unsigned int uiPatchCount = g_Patches.Size();
-		RunThreadsOn (uiPatchCount, true, GatherLight);
+		if ( !gpu.Step() )
+		{
+			if ( g_checkCudaBounces )
+				Error( "Cannot verify bounce %u: GPU unavailable.", i+1 );
+			RunThreadsOn (uiPatchCount, true, GatherLight);
+		}
+		else if ( g_checkCudaBounces )
+		{
+			CUtlVector<bumplights_t> result;
+			result.SetCount( uiPatchCount );
+			const size_t bytes = uiPatchCount * sizeof( bumplights_t );
+			memcpy( result.Base(), addlight.Base(), bytes );
+			memset( addlight.Base(), 0, bytes );
+			RunThreadsOn (uiPatchCount, true, GatherLight);
+			if ( memcmp( result.Base(), addlight.Base(), bytes ) )
+				Error( "CUDA mismatch on bounce %u.", i+1 );
+			Msg( "CUDA verified bounce %u (%u patches)\n", i+1, uiPatchCount );
+		}
 		// move newly received light (addlight) to light to be sent out (emitlight)
 		// start at children and pull light up to parents
 		// light is always received to leaf patches
@@ -2005,6 +2030,10 @@ bool RadWorld_Go()
 		BuildFacesVisibleToLights( true );
 	}
 
+	BounceGPU gpu;
+	if ( numbounce > 0 && !g_pIncremental )
+		gpu.Start();
+
 	// build initial facelights
 #ifdef MPI
 	if (g_bUseMPI) 
@@ -2056,7 +2085,7 @@ bool RadWorld_Go()
 			MakeAllScales ();
 
 			// spread light around
-			BounceLight ();
+			BounceLight ( gpu );
 		}
 
 		//
@@ -2374,6 +2403,15 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 	int i;
 	for( i=1 ; i<argc ; i++ )
 	{
+#ifdef _WIN64
+		if ( !Q_stricmp( argv[i], "-cuda" ) || !Q_stricmp( argv[i], "-cuda_check" ) )
+		{
+			g_useCudaBounces = true;
+			if ( !Q_stricmp( argv[i], "-cuda_check" ) )
+				g_checkCudaBounces = true;
+			continue;
+		}
+#endif
 		if ( !Q_stricmp( argv[i], "-StaticPropLighting" ) )
 		{
 			g_bStaticPropLighting = true;
@@ -2807,6 +2845,10 @@ void PrintUsage( int argc, char **argv )
 		"Common options:\n"
 		"\n"
 		"  -v (or -verbose): Turn on verbose output (also shows more command\n"
+#ifdef _WIN64
+		"  -cuda           : Experimental CUDA indirect light gathering.\n"
+		"  -cuda_check     : Also verify each CUDA gather against the CPU.\n"
+#endif
 		"  -bounce #       : Set max number of bounces (default: 100).\n"
 		"  -fast           : Quick and dirty lighting.\n"
 		"  -fastambient    : Per-leaf ambient sampling is lower quality to save compute time.\n"

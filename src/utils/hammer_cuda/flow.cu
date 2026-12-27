@@ -1,0 +1,397 @@
+#include <cuda_runtime.h>
+#include <cuda/atomic>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+#include "geometry.cuh"
+
+namespace portal_flow
+{
+constexpr int BLOCK = 128, WARPS = BLOCK / 32;
+struct State
+{
+	int row, prev, trail;
+	Shape src, pass;
+};
+struct Link
+{
+	int parent, id;
+};
+struct Job
+{
+	int node, edge;
+};
+struct Counts
+{
+	int jobs, next, links;
+};
+struct Wave
+{
+	State *nodes;
+	U *might;
+};
+struct Queue
+{
+	int begin, stateCap, jobCap, linkCap;
+	Job *jobs;
+	Link *links;
+	Counts *count;
+	U *vis;
+	int *witness;
+};
+DEV bool bit(const U *row, int i)
+{
+	return row[i / 32] & (1u << (i & 31));
+}
+__global__ void init(Map m, Wave first, int begin)
+{
+	int i = blockIdx.x;
+	int root = m.sorted[begin + i];
+	if (threadIdx.x == 0)
+	{
+		first.nodes[i].row = i;
+		first.nodes[i].prev = -1;
+		first.nodes[i].trail = -1;
+	}
+	for (int j = threadIdx.x; j < m.words; j += blockDim.x)
+		first.might[i * m.words + j] = m.flood[root * m.words + j];
+}
+// Emit possible transitions. No per-portal merging: two paths through the same
+// portal keep independent geometry and independent mightsee masks.
+__global__ void expand(Map m, Queue q, Wave wave, int count)
+{
+	int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+	if (i >= count)
+		return;
+	const State &s = wave.nodes[i];
+	int leaf = m.portals[s.prev < 0 ? m.sorted[q.begin + s.row] : s.prev].target;
+	const U *mask = wave.might + i * m.words;
+	for (int start = m.start[leaf]; start < m.start[leaf + 1]; start += 32)
+	{
+		int pos = start + lane(), id = pos < m.start[leaf + 1] ? m.edges[pos] : -1;
+		U todo = ballot(id >= 0 && bit(mask, id));
+		if (!todo)
+			continue;
+		int base = 0;
+		if (lane() == 0)
+			base = atomicAdd(&q.count->jobs, __popc(todo));
+		base = pick(base, 0);
+		// Stop this warp on overflow as well as flagging it to the host via
+		// count->jobs. At most one further reservation per warp can race this
+		// check; even the largest permitted input cannot wrap the counter.
+		if (base >= q.jobCap)
+			return;
+		int idx = base + __popc(todo & ((1u << lane()) - 1u));
+		if ((todo & (1u << lane())) && idx < q.jobCap)
+			q.jobs[idx] = {i, id};
+	}
+}
+DEV U visible(U &word)
+{
+	// Acquire no payload: this word alone is the monotone pruning bound.
+	// A read-modify-write on every word would serialize unrelated branches.
+	return cuda::atomic_ref<U, cuda::thread_scope_device>(word).load(cuda::memory_order_relaxed);
+}
+// q.vis is monotone. Reading an older value only causes redundant work.
+// Warp decisions use votes and lane-0 broadcasts, never a racy per-lane exit.
+__global__ void advance(Map m, Queue q, Wave in, Wave out, int jobs)
+{
+	__shared__ V tmp[WARPS][FIXED];
+	int idx = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+	if (idx >= jobs)
+		return;
+	Job job = q.jobs[idx];
+	const State &s = in.nodes[job.node];
+	int id = job.edge, row = s.row;
+	int root = m.sorted[q.begin + row];
+	const U *incoming = in.might + job.node * m.words;
+	const U *test = m.flood + id * m.words;
+	U *vis = q.vis + row * m.words;
+	U todo = 0;
+	for (int j = lane(); j < m.words; j += 32)
+		todo |= (incoming[j] & test[j]) & ~visible(vis[j]);
+	bool more = __any_sync(ALL, todo != 0);
+	U mark = 1u << (id & 31);
+	if (!more)
+	{
+		int done = 0;
+		if (lane() == 0)
+			done = (visible(vis[id / 32]) & mark) != 0;
+		if (pick(done, 0))
+			return;
+	}
+	Poly source, target;
+	if (!clip(m, root, s.prev, id, s.src, s.pass, source, target, tmp[threadIdx.x / 32]))
+		return;
+	int next = -1;
+	if (lane() == 0)
+	{
+		// A witness contains the path prefix from the first unresolved lower
+		// rank through the predecessor. -1 means no provisional edge was used.
+		atomicMin(q.witness + row * m.n + id, s.trail);
+		cuda::atomic_ref<U, cuda::thread_scope_device>(vis[id / 32])
+			.fetch_or(mark, cuda::memory_order_relaxed);
+		if (more)
+		{
+			next = atomicAdd(&q.count->next, 1);
+			if (next < q.stateCap)
+			{
+				State &child = out.nodes[next];
+				child.row = row;
+				child.prev = id;
+				int rank = m.portals[id].rank;
+				child.trail = -1;
+				if (s.trail >= 0 || (rank >= q.begin && rank < q.begin + row))
+				{
+					int link = atomicAdd(&q.count->links, 1);
+					if (link < q.linkCap)
+					{
+						q.links[link] = {s.trail, id};
+						child.trail = link;
+					}
+				}
+			}
+		}
+	}
+	next = pick(next, 0);
+	if (next < 0 || next >= q.stateCap)
+		return;
+	State &child = out.nodes[next];
+	save(child.src, source);
+	save(child.pass, target);
+	for (int j = lane(); j < m.words; j += 32)
+		out.might[next * m.words + j] = incoming[j] & test[j];
+}
+template <class T> struct Buffer
+{
+	Buffer() = default;
+	Buffer(const Buffer &) = delete;
+	Buffer &operator=(const Buffer &) = delete;
+	T *p = nullptr;
+	~Buffer()
+	{
+		if (p)
+			cudaFree(p);
+	}
+	cudaError_t make(size_t n, const T *src = nullptr)
+	{
+		cudaError_t rc = cudaMalloc(&p, n * sizeof(T));
+		if (rc != cudaSuccess || !src)
+			return rc;
+		return cudaMemcpy(p, src, n * sizeof(T), cudaMemcpyHostToDevice);
+	}
+};
+#define GPU(x)                                                                                               \
+	do                                                                                                       \
+	{                                                                                                        \
+		cudaError_t err = (x);                                                                               \
+		if (err != cudaSuccess)                                                                              \
+		{                                                                                                    \
+			fprintf(stderr, "PortalFlow: %s: %s\n", #x, cudaGetErrorString(err));                            \
+			return int(err);                                                                                 \
+		}                                                                                                    \
+	} while (0)
+#define DOWNLOAD(h, d, bytes) GPU(cudaMemcpy(h, d, bytes, cudaMemcpyDeviceToHost))
+
+// For a committed root, every successful path must intersect all the earlier
+// portals' final masks. For an unresolved prefix we used their flood supersets.
+// Check one complete witness for EACH set bit, not just the last transition.
+// If any fails, the row is uncommitted and must be replayed with tighter masks.
+static bool prove(const Map &m, const U *vis, int begin, int rank, const U *row, const int *witness,
+				  const std::vector<Link> &links)
+{
+	for (int j = 0; j < m.n; ++j)
+	{
+		if (!(row[j / 32] & (1u << (j & 31))))
+			continue;
+		int last = witness[j];
+		for (int k = last; k >= 0; k = links[k].parent)
+		{
+			if (size_t(k) >= links.size())
+				return false;
+			int q = links[k].id, r = m.portals[q].rank;
+			if (r < begin || r >= rank)
+				continue;
+			const U *confirmed = vis + q * m.words;
+			if (!(confirmed[j / 32] & (1u << (j & 31))))
+				return false;
+			for (int t = last; t != k; t = links[t].parent)
+			{
+				int v = links[t].id;
+				if (!(confirmed[v / 32] & (1u << (v & 31))))
+					return false;
+			}
+		}
+	}
+	return true;
+}
+static int run(Map m, U *vis, Stats &stats, Progress progress)
+{
+	const int n = m.n, w = m.words;
+	// One polygon per warp; the bit mask uses one spare lane.
+	for (int i = 0; i < n; ++i)
+		if (m.portals[i].count < 3 || m.portals[i].count > 31)
+			return -2;
+	const int width = std::min(n, 32);
+	size_t freeBytes, totalBytes;
+	GPU(cudaMemGetInfo(&freeBytes, &totalBytes));
+	// Two frontiers plus transient transitions and proof paths. Leave half of
+	// available memory for other users. cudaMalloc failure also selects CPU.
+	const size_t persistent = (size_t(n) * w + size_t(width) * (n + w)) * sizeof(U);
+	const size_t perState = 2 * (sizeof(State) + w * sizeof(U)) + 8 * sizeof(Job) + 16 * sizeof(Link);
+	if (freeBytes / 2 <= persistent)
+		return -1;
+	int cap = int(std::min<size_t>(262144, (freeBytes / 2 - persistent) / perState));
+	if (cap < 4096)
+		return -1;
+	int jobCap = cap * 8, linkCap = cap * 16;
+	Buffer<Portal> p;
+	Buffer<V> xyz;
+	Buffer<int> start, edges, order, witness;
+	Buffer<U> flood, output, masks;
+	Buffer<State> nodes;
+	Buffer<Job> jobs;
+	Buffer<Link> links;
+	Buffer<Counts> counts;
+	GPU(p.make(n, m.portals));
+	GPU(xyz.make(m.portals[n - 1].start + m.portals[n - 1].count, m.vertices));
+	GPU(start.make(m.leaves + 1, m.start));
+	GPU(edges.make(n, m.edges));
+	GPU(order.make(n, m.sorted));
+	GPU(flood.make(size_t(w) * n, m.flood));
+	GPU(output.make(size_t(width) * w));
+	GPU(witness.make(size_t(width) * n));
+	GPU(nodes.make(size_t(2) * cap));
+	GPU(masks.make(size_t(2) * cap * w));
+	GPU(jobs.make(jobCap));
+	GPU(links.make(linkCap));
+	GPU(counts.make(1));
+	Map d = {n, m.leaves, w, p.p, xyz.p, start.p, edges.p, order.p, flood.p};
+	std::vector<U> results(size_t(width) * w);
+	std::vector<int> proofs(size_t(width) * n);
+	std::vector<Link> history;
+	int begin = 0, batch = width;
+	int printAt = 0;
+	while (begin < n)
+	{
+		if (progress && begin >= printAt)
+		{
+			progress(begin, n);
+			printAt = begin + std::max(1, n / 50);
+		}
+		batch = std::min(batch, n - begin);
+		Queue q = {begin, cap, jobCap, linkCap, jobs.p, links.p, counts.p, output.p, witness.p};
+		Wave in = {nodes.p, masks.p}, out = {nodes.p + cap, masks.p + size_t(cap) * w};
+		GPU(cudaMemset(output.p, 0, batch * w * sizeof(U)));
+		GPU(cudaMemset(witness.p, 0x7f, batch * n * sizeof(int)));
+		GPU(cudaMemset(counts.p, 0, sizeof(Counts)));
+		init<<<batch, BLOCK>>>(d, in, begin);
+		GPU(cudaGetLastError());
+		++stats.batches;
+		Counts c = {};
+		bool retry = false;
+		int active = batch, peak = 0;
+		while (active)
+		{
+			// For a single root use a stack of *tiles*. Consume the top tile,
+			// then put only its successors back. No partial write can overwrite
+			// its own input. For larger batches let the host split on pressure.
+			int take = batch == 1 ? std::min(active, std::max(1, cap / 32)) : active;
+			int waiting = active - take;
+			Wave top = {in.nodes + waiting, in.might + size_t(waiting) * w};
+			peak = std::max(peak, active);
+			stats.largest = std::max(stats.largest, active);
+			stats.work += take;
+			GPU(cudaMemset(counts.p, 0, sizeof(int) * 2));
+			expand<<<(take + WARPS - 1) / WARPS, BLOCK>>>(d, q, top, take);
+			GPU(cudaGetLastError());
+			DOWNLOAD(&c, counts.p, sizeof(c));
+			if (c.jobs > jobCap)
+			{
+				retry = true;
+				break;
+			}
+			if (!c.jobs)
+			{
+				active = waiting;
+				continue;
+			}
+			stats.jobs += c.jobs;
+			advance<<<(c.jobs + WARPS - 1) / WARPS, BLOCK>>>(d, q, top, out, c.jobs);
+			GPU(cudaGetLastError());
+			DOWNLOAD(&c, counts.p, sizeof(c));
+			if (waiting + c.next > cap || c.links > linkCap)
+			{
+				retry = true;
+				break;
+			}
+			active = waiting + c.next;
+			if (!waiting)
+				std::swap(in, out);
+			else if (c.next)
+			{
+				GPU(cudaMemcpy(top.nodes, out.nodes, c.next * sizeof(State), cudaMemcpyDeviceToDevice));
+				GPU(cudaMemcpy(top.might, out.might, size_t(c.next) * w * sizeof(U),
+							   cudaMemcpyDeviceToDevice));
+			}
+		}
+		if (retry)
+		{
+			++stats.overflow;
+			if (batch == 1)
+			{
+				fprintf(stderr, "Single overflow rank=%d jobs=%d next=%d links=%d active=%d\n", begin, c.jobs,
+						c.next, c.links, active);
+				return -3;
+			}
+			batch = (batch + 1) / 2;
+			continue;
+		}
+		DOWNLOAD(results.data(), output.p, batch * w * sizeof(U));
+		DOWNLOAD(proofs.data(), witness.p, batch * n * sizeof(int));
+		history.resize(c.links);
+		if (c.links)
+			DOWNLOAD(history.data(), links.p, c.links * sizeof(Link));
+		int accepted = 0;
+		for (; accepted < batch; ++accepted)
+		{
+			int root = m.sorted[begin + accepted];
+			const U *row = results.data() + w * accepted;
+			if (!prove(m, vis, begin, begin + accepted, row, proofs.data() + accepted * n, history))
+				break;
+			std::copy_n(row, w, vis + w * root);
+		}
+		// The first root of every batch has no speculative dependencies.
+		if (!accepted)
+			return -5;
+		for (int i = 0; i < accepted; ++i)
+		{
+			int root = m.sorted[begin + i];
+			GPU(cudaMemcpy(flood.p + root * w, vis + root * w, w * sizeof(U), cudaMemcpyHostToDevice));
+		}
+		begin += accepted;
+		if (accepted < batch)
+		{
+			++stats.replay;
+			batch = std::max(1, batch / 2);
+		}
+		else if (batch < width && peak < cap / 3 && c.links < linkCap / 3)
+			batch = std::min(width, batch * 2);
+	}
+	if (progress)
+		progress(n, n);
+	return 0;
+}
+extern "C" __declspec(dllexport) int RunFlowV1(Map m, U *vis, Stats *stats, Progress progress)
+{
+	try
+	{
+		return run(m, vis, *stats, progress);
+	}
+	catch (...)
+	{
+		return -6;
+	}
+}
+} // namespace portal_flow

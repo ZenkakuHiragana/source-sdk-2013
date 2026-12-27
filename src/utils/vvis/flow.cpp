@@ -9,6 +9,7 @@
 
 int g_TraceClusterStart = -1;
 int g_TraceClusterStop = -1;
+const OrderedPortalCheck *g_pPortalCheck = NULL;
 /*
 
   each portal will have a list of all possible to see from first portal
@@ -483,7 +484,8 @@ void RecursiveLeafFlow (int leafnum, threaddata_t *thread, pstack_t *prevstack)
 	plane_t		backplane;
 	leaf_t 		*leaf;
 	int			i, j;
-	long		*test, *might, *vis, more;
+	const long	*test;
+	long		*might, *vis, more;
 	int			pnum;
 
 #ifdef MPI
@@ -525,7 +527,15 @@ void RecursiveLeafFlow (int leafnum, threaddata_t *thread, pstack_t *prevstack)
 		}
 
 		// if the portal can't see anything we haven't allready seen, skip it
-		if (p->status == stat_done)
+		if ( g_pPortalCheck )
+		{
+			// A serial invocation would see only earlier rows as stat_done.
+			const int *rank = g_pPortalCheck->rank;
+			test = rank[pnum] < rank[thread->base - portals]
+				? (const long *)( g_pPortalCheck->rows + pnum * portalbytes )
+				: (const long *)p->portalflood;
+		}
+		else if (p->status == stat_done)
 		{
 			test = (long *)p->portalvis;
 		}

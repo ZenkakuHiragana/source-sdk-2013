@@ -113,6 +113,14 @@ void LeafFlow (int leafnum);
 void BasePortalVis (int iThread, int portalnum);
 void BetterPortalVis (int portalnum);
 void PortalFlow (int iThread, int portalnum);
+
+// During ordered verification only: immutable proposed results and their solve order.
+struct OrderedPortalCheck
+{
+	const byte *rows;
+	const int *rank;
+};
+extern const OrderedPortalCheck *g_pPortalCheck;
 void WritePortalTrace( const char *source );
 
 extern	portal_t	*sorted_portals[MAX_MAP_PORTALS*2];

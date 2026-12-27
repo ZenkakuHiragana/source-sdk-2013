@@ -1,0 +1,82 @@
+# Optional CUDA map compiler stages (experimental, Windows x64)
+
+The normal SDK build does not need CUDA. Without an explicit switch, the tools
+use their CPU paths. No engine, BSP format or Hammer changes are required.
+
+## Build and run
+
+1. Build the SDK's Release x64 VVIS and VRAD DLLs and launchers as usual.
+   Use a private SDK checkout/output directory if you already have tools in
+   `game/bin/x64`: the SDK post-build step publishes there.
+2. In an x64 Visual Studio developer prompt with nvcc on PATH, run from
+   the SDK root:
+   ```bat
+   src\utils\hammer_cuda\build.bat game\bin\x64 sm_75
+   ```
+   The tested target is an RTX 2070 SUPER (SM 7.5), CUDA Toolkit 12.9 and
+   MSVC v143 (14.44). Select the appropriate SM for other hardware. Do not
+   enable fast math or FMA contraction: clipping thresholds and addition
+   order affect the output. Only `hammer_cuda.dll` is needed at runtime,
+   next to the newly built launchers. Keep the companion and tools from
+   the same revision together.
+3. Start from a **copy** of a BSP and its matching PRT. Both tools update the
+   BSP in place. Use the same game content and options as your CPU build:
+   ```bat
+   vvis.exe -cuda -game "PATH_TO_MOD" "PATH_TO_MAP.bsp"
+   vrad.exe -cuda -both -game "PATH_TO_MOD" "PATH_TO_MAP.bsp"
+   ```
+   In Hammer Expert mode use the private executables and add `-cuda` to
+   only the stages you want. Keep all your existing arguments. For small
+   maps startup and host/device copies may cost more than CPU computation.
+
+## What is accelerated
+
+- **VVIS**: the full PortalFlow search. BasePortalVis, sorting, cluster merge,
+  cross-checking and compression stay on the CPU. Fast VIS and trace mode
+  do not use this search. Polygons with more than 31 vertices use the CPU.
+- **VRAD**: gathering indirect light for each bounce, not direct lighting,
+  ray tracing, transfer construction, leaf ambient lighting or static props.
+  Direction factors are computed once on the CPU using SDK normalization.
+  The GPU sums in original transfer order. The CPU still propagates light
+  through the patch hierarchy and decides when to stop. Most useful for
+  dense transfer matrices with many bounces. A table over 1 GiB stays on CPU.
+
+## Verification
+
+Replace `-cuda` with `-cuda_check` on a full compile, **not** a timing run.
+Check the exit code and log; do not accept a fallback as a GPU measurement.
+
+- VVIS prints `CUDA verified ... ordered PortalFlow rows`. Ordinary parallel
+  CPU VVIS can read either the preliminary flood or the finished result of
+  another portal depending on timing. The GPU targets the **serial SDK sort
+  order**. CPU workers independently recompute each row using proposed
+  earlier rows and original flood rows for everything else. Row zero uses
+  no proposed data. By induction, matching every row verifies the serial
+  result. This can take as long as a full CPU compile. Do not use with
+  `-fast` or `-trace`.
+- VRAD prints `CUDA verified bounce ...` per iteration. It compares the
+  unquantized receiver arrays byte-for-byte with CPU recomputation on the
+  same input, before CollectLight. Run with bounces enabled on a lit map
+  with transfers. A successful comparison does not imply that two separate
+  multithreaded VRAD builds produce byte-identical BSPs.
+
+## Failure handling
+
+Each VVIS path keeps its own source, aperture and candidate mask. A batch
+may use an upper bound for unresolved earlier rows. Every new visible bit
+retains a path witness; the host validates the unresolved dependencies in
+order. At the first unverified row the uncommitted suffix is replayed.
+Capacity pressure splits batches; single roots use a stack of tiles. No
+overflowed queue is accepted as a completed result. On failure the entire
+GPU result is discarded before CPU PortalFlow runs. VRAD recomputes a
+failed gather on CPU and stays on CPU for subsequent bounces. In check
+mode an unavailable GPU result is an error, not a successful verification.
+
+For a repeatable smoke test, run the included Python script from the SDK root.
+It creates a **new** output directory, copies the BSP and PRT there, checks
+both compilers and keeps their logs. Choose a small, lit, sealed map with
+portals and indirect transfers. Use `--only vvis` or `--only vrad` to
+isolate a stage. VRAD alone uses the VIS already present in its input.
+```bat
+python src\utils\hammer_cuda\check_map.py --bin game\bin\x64 --game PATH_TO_MOD PATH_TO_MAP.bsp NEW_OUTPUT_DIR
+```

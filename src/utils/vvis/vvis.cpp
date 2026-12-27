@@ -279,6 +279,8 @@ static int CompressAndCrosscheckClusterVis( int clusternum )
 }
 
 
+#include "../hammer_cuda/vvis_cuda.inc"
+
 /*
 ==================
 CalcPortalVis
@@ -308,7 +310,12 @@ void CalcPortalVis (void)
 	else 
 #endif
 	{
-		RunThreadsOnIndividual (g_numportals*2, true, PortalFlow);
+		if ( !TryFlow() )
+		{
+			if ( g_checkCudaFlow )
+				Error( "Cannot verify PortalFlow: GPU result unavailable." );
+			RunThreadsOnIndividual (g_numportals*2, true, PortalFlow);
+		}
 	}
 }
 
@@ -920,6 +927,14 @@ int ParseCommandLine( int argc, char **argv )
 			numthreads = atoi (argv[i+1]);
 			i++;
 		}
+#ifdef _WIN64
+		else if ( !Q_stricmp( argv[i], "-cuda" ) || !Q_stricmp( argv[i], "-cuda_check" ) )
+		{
+			g_useCudaFlow = true;
+			if ( !Q_stricmp( argv[i], "-cuda_check" ) )
+				g_checkCudaFlow = true;
+		}
+#endif
 		else if (!Q_stricmp(argv[i], "-fast"))
 		{
 			Msg ("fastvis = true\n");
@@ -1025,6 +1040,10 @@ void PrintUsage( int argc, char **argv )
 		"Common options:\n"
 		"\n"
 		"  -v (or -verbose): Turn on verbose output (also shows more command\n"
+#ifdef _WIN64
+		"  -cuda           : Experimental CUDA PortalFlow (full VIS only).\n"
+		"  -cuda_check     : Recompute all rows on CPU in serial solve order and compare.\n"
+#endif
 		"  -fast           : Only do first quick pass on vis calculations.\n"
 #ifdef MPI
 		"  -mpi            : Use VMPI to distribute computations.\n"
@@ -1096,6 +1115,8 @@ int RunVVis( int argc, char **argv )
 
 	LoadCmdLineFromFile( argc, argv, source, "vvis" );
 	int i = ParseCommandLine( argc, argv );
+	if ( g_checkCudaFlow && ( fastvis || g_TraceClusterStart >= 0 ) )
+		Error( "-cuda_check requires full visibility (no -fast or -trace)." );
 
 	CmdLib_InitFileSystem( argv[ argc - 1 ] );
 
