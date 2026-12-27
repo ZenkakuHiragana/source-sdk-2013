@@ -116,6 +116,8 @@ def main():
     parser.add_argument("--bin", required=True, type=Path, help="x64 compiler directory")
     parser.add_argument("--game", required=True, type=Path, help="mod with gameinfo.txt")
     parser.add_argument("--threads", type=int, choices=range(1, 17), default=16)
+    parser.add_argument("--disp-extra", action="store_true",
+                        help="supersample displacement lighting in VRAD")
     parser.add_argument("--gmod-lights", action="store_true",
                         help="enable VRAD GMod directional lights and sun bump response (does not mount game assets)")
     parser.add_argument("--final-sky", action="store_true",
@@ -138,6 +140,8 @@ def main():
         parser.error("--transfers requires VRAD")
     if args.final_sky and args.only == "vvis":
         parser.error("--final-sky requires VRAD")
+    if args.disp_extra and args.only == "vvis":
+        parser.error("--disp-extra requires VRAD")
     if args.gmod_lights and args.only == "vvis":
         parser.error("--gmod-lights requires VRAD")
     args.bin = args.bin.resolve(strict=True)
@@ -156,6 +160,8 @@ def main():
         options = ["-both"]
         if args.final_sky or args.transfers or args.leaf:
             options.append("-final")
+        if args.disp_extra:
+            options.append("-disp_extra")
         if args.gmod_lights:
             options.append("-gmod_lights")
         if args.reuse:

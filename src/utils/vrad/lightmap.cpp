@@ -8,6 +8,7 @@
 
 #include "vrad.h"
 #include "lightmap.h"
+#include "vrad_dispcoll.h"
 #include "radial.h"
 #include "mathlib/bumpvects.h"
 #include "tier1/utlvector.h"
@@ -2810,26 +2811,52 @@ struct AmbientInput
 	const byte *masks;
 };
 
+// BuildDispSamples covers each complete UV cell, even where the surface
+// crosses a triangle edge. A world-space winding test or a projection onto
+// the base brush plane would miss points on steep or rotated displacements.
+static void DisplacementSubsamples( const SSE_SampleInfo_t &info, const sample_t &sample,
+									const FourVectors &offsets, FourVectors &positions, FourVectors &normals )
+{
+	CVRADDispColl *surface;
+	StaticDispMgr()->GetDispSurf( info.m_FaceNum, &surface );
+	Vector pos[4], normal[4];
+	for ( int i = 0; i < 4; ++i )
+	{
+		const Vector2D uv( sample.coord.x + SubFloat( offsets.x, i ) / info.m_LightmapWidth,
+						   sample.coord.y + SubFloat( offsets.y, i ) / info.m_LightmapHeight );
+		Assert( uv.x > 0 && uv.x < 1 && uv.y > 0 && uv.y < 1 );
+		surface->DispUVToSurfPoint( uv, pos[i], 1.0f );
+		surface->DispUVToSurfNormal( uv, normal[i] );
+	}
+	positions.LoadAndSwizzle( pos[0], pos[1], pos[2], pos[3] );
+	normals.LoadAndSwizzle( normal[0], normal[1], normal[2], normal[3] );
+}
+
 static int PrepareAmbientPoint( lightinfo_t& l, SSE_SampleInfo_t& info, int sampleIndex )
 {
 	sample_t& sample = info.m_pFaceLight->sample[sampleIndex];
-	Vector2D temp;
-	WorldToLuxelSpace( &l, sample.pos, temp );
-	Vector sampleLightOrigin( temp[0], temp[1], 0.0f );
 	const float cscale = 0.5f, csshift = -0.25f;
-	FourVectors superSampleNormal, superSamplePosition, superSampleLightCoord;
-	superSampleNormal.DuplicateVector( sample.normal );
-	FourVectors superSampleOffsets;
+	FourVectors superSampleNormal, superSamplePosition, superSampleOffsets;
 	superSampleOffsets.LoadAndSwizzle( Vector( csshift, csshift, 0 ), Vector( csshift, csshift + cscale, 0),
 	                                   Vector( csshift + cscale, csshift, 0 ), Vector( csshift + cscale, csshift + cscale, 0 ) );
-	superSampleLightCoord.DuplicateVector( sampleLightOrigin );
-	superSampleLightCoord += superSampleOffsets;
-
-	LuxelSpaceToWorld( &l, superSampleLightCoord[0], superSampleLightCoord[1], superSamplePosition );
 
 	int invalidBits = 0;
-	if ( sample.w && !PointsInWinding( superSamplePosition, sample.w, invalidBits ) )
-		return 15;
+	if ( info.m_IsDispFace )
+	{
+		DisplacementSubsamples( info, sample, superSampleOffsets, superSamplePosition, superSampleNormal );
+	}
+	else
+	{
+		Vector2D temp;
+		WorldToLuxelSpace( &l, sample.pos, temp );
+		FourVectors coords;
+		coords.DuplicateVector( Vector( temp.x, temp.y, 0.0f ) );
+		coords += superSampleOffsets;
+		LuxelSpaceToWorld( &l, coords[0], coords[1], superSamplePosition );
+		if ( sample.w && !PointsInWinding( superSamplePosition, sample.w, invalidBits ) )
+			return 15;
+		superSampleNormal.DuplicateVector( sample.normal );
+	}
 
 	ComputeIlluminationPointAndNormalsSSE( l, superSamplePosition, superSampleNormal, &info, 4 );
 
@@ -2860,9 +2887,10 @@ static int SupersampleLightAtPoint( lightinfo_t& l, SSE_SampleInfo_t& info,
 		sample_t& sample = info.m_pFaceLight->sample[sampleIndex];
 
 		// Get the position of the original sample in lightmapspace
-		Vector2D temp;
-		WorldToLuxelSpace( &l, sample.pos, temp );
-		Vector sampleLightOrigin( temp[0], temp[1], 0.0f );
+		Vector2D temp( 0.0f, 0.0f );
+		if ( !info.m_IsDispFace )
+			WorldToLuxelSpace( &l, sample.pos, temp );
+		Vector sampleLightOrigin( temp.x, temp.y, 0.0f );
 
 		// Some parameters related to supersampling
 		float sampleWidth = 4;
@@ -2889,17 +2917,19 @@ static int SupersampleLightAtPoint( lightinfo_t& l, SSE_SampleInfo_t& info,
 			superSampleLightCoord.x = AddSIMD( superSampleLightCoord.x, ReplicateX4( aRow[s] ) );
 			superSampleLightCoord.y = AddSIMD( superSampleLightCoord.y, sseRow );
 
-			// Figure out where the supersample exists in the world, and make sure
-			// it lies within the sample winding
-			LuxelSpaceToWorld( &l, superSampleLightCoord[0], superSampleLightCoord[1], superSamplePosition );
-
-			// A winding should exist only if the sample wasn't a uniform luxel, or if g_bDumpPatches is true.
 			int invalidBits = 0;
-			if ( sample.w && !PointsInWinding( superSamplePosition, sample.w, invalidBits ) )
-				continue;
+			if ( info.m_IsDispFace )
+			{
+				// For a displacement the origin above is zero: these are cell offsets.
+				DisplacementSubsamples( info, sample, superSampleLightCoord, superSamplePosition, superSampleNormal );
+			}
+			else
+			{
+				LuxelSpaceToWorld( &l, superSampleLightCoord[0], superSampleLightCoord[1], superSamplePosition );
+				if ( sample.w && !PointsInWinding( superSamplePosition, sample.w, invalidBits ) )
+					continue;
+			}
 
-			// Compute the super-sample illumination point and normal
-			// We're assuming the flat normal is the same for all supersamples
 			ComputeIlluminationPointAndNormalsSSE( l, superSamplePosition, superSampleNormal, &info, 4 );
 
 			// Resample the non-ambient light at this point...
@@ -3338,8 +3368,8 @@ void BuildFacelights (int iThread, int facenum)
 		return;
 	}
 
-	// get rid of the -extra functionality on displacement surfaces
-	if (do_extra && !sampleInfo.m_IsDispFace)
+	// Fast displacement samples are grid vertices, not UV cell centers.
+	if ( do_extra && ( !sampleInfo.m_IsDispFace || ( g_bDispExtra && !do_fast ) ) )
 	{
 		// For each lightstyle, perform a supersampling pass
 		for ( i = 0; i < MAXLIGHTMAPS; ++i )

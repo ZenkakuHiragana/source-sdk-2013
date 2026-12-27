@@ -85,6 +85,7 @@ bool		g_bInterrupt = false;	// Wsed with background lighting in WC. Tells VRAD
 									// to stop lighting.
 float g_SunAngularExtent=0.0;
 bool g_bGModLights = false;
+bool g_bDispExtra = false;
 
 float g_flSkySampleScale = 1.0;
 
@@ -2470,6 +2471,7 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 {
 	*onlydetail = false;
 	g_bGModLights = false;
+	g_bDispExtra = false;
 #ifdef _WIN64
 	g_cudaSky = g_checkSky = g_noSkyReuse = false;
 	g_cudaTransfers = g_checkTransfers = g_noTransferReuse = false;
@@ -2532,6 +2534,10 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 		if ( !Q_stricmp( argv[i], "-gmod_lights" ) )
 		{
 			g_bGModLights = true;
+		}
+		else if ( !Q_stricmp( argv[i], "-disp_extra" ) )
+		{
+			g_bDispExtra = true;
 		}
 		else if ( !Q_stricmp( argv[i], "-StaticPropLighting" ) )
 		{
@@ -2940,6 +2946,9 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 		}
 	}
 
+	if ( g_bDispExtra )
+		Msg( "Displacement supersampling: %s.\n", do_extra && !do_fast ? "enabled" : "disabled by -fast or -noextra" );
+
 #ifdef _WIN64
 	// Resolve after parsing so flag order never overrides -final, -fast,
 	// a strict check, or either reuse opt-out. Do not opt into the
@@ -2995,6 +3004,7 @@ void PrintUsage( int argc, char **argv )
 		"  -cuda_check     : Also verify each CUDA gather against the CPU.\n"
 #endif
 		"  -gmod_lights    : Enable Garry's Mod light_directional entities.\n"
+		"  -disp_extra     : Supersample displacement lighting (ignored with -fast or -noextra).\n"
 		"  -bounce #       : Set max number of bounces (default: 100).\n"
 		"  -fast           : Quick and dirty lighting.\n"
 		"  -fastambient    : Per-leaf ambient sampling is lower quality to save compute time.\n"

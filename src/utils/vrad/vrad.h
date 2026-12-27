@@ -348,6 +348,7 @@ extern	int		dlight_map;
 extern float	g_flMaxDispSampleSize;
 extern float	g_SunAngularExtent;
 extern bool	g_bGModLights;
+extern bool	g_bDispExtra;
 
 extern char		source[MAX_PATH];
 

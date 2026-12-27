@@ -85,6 +85,23 @@ the visible fraction of the sun. This is a fit to GMod reference
 compiles, not a guarantee of exact output. It does not change the
 flat lightmap or ambient sky calculation. It is independent of `-cuda`.
 
+### Optional displacement supersampling
+
+Use `-disp_extra` on VRAD to sample across displacement shadow edges.
+For example, add it to `-both -final -gmod_lights -cuda_auto`. This
+**changes the bake** and may take longer. It is separate from both
+`-cuda_auto` and `-gmod_lights`, and also works on CPU. Omit it for the
+SDK's usual displacement sampling. Neither `-fast` nor `-noextra` uses it.
+
+The usual gradient test picks the cells. Evaluate a 2x2 sky pattern
+and a 4x4 direct pattern on the displacement triangles, with a fresh
+surface normal per point. This approximates the behavior observed on
+GMod terrain; it does not reproduce every stock luxel. Add
+`--disp-extra` to the VRAD check command to exercise the same setting
+during strict checks and the optional reuse comparison.
+
+### Mounts and limitations
+
 **This is not a full GMod compatibility mode.** The stock SDK normally
 resolves relative search paths from the installation containing the tools,
 not from the parent of the directory named by `-game`. A private build
