@@ -197,27 +197,40 @@ void TestPatchToPatch( int ndxPatch1, int ndxPatch2, int head, transfer_t *trans
 }
 
 
-/*
-==============
-TestPatchToFace
-
-Sets vis bits for all patches in the face
-==============
-*/
-void TestPatchToFace (unsigned patchnum, int facenum, int head, transfer_t *transfers, CTransferMaker &transferMaker, int iThread )
+// A cluster has a single PVS. Cache the first parent and its plane in
+// scan order; keep the patch-dependent self/plane tests inside the row.
+struct VisibleFace
 {
-	if( faceParents.Element( facenum ) == g_Patches.InvalidIndex() || patchnum == g_Patches.InvalidIndex() )
+	int face, parent;
+	Vector normal;
+	float distance;
+};
+
+static void AddVisibleFace(CUtlVector<VisibleFace> &faces, int index)
+{
+	int first = faceParents.Element(index);
+	if (first == g_Patches.InvalidIndex())
 		return;
+	const CPatch &p = g_Patches[first];
+	VisibleFace &f = faces[faces.AddToTail()];
+	f.face = index;
+	f.parent = first;
+	f.normal = p.normal;
+	f.distance = p.planeDist;
+}
 
-	CPatch	*patch = &g_Patches.Element( patchnum );
-	CPatch *patch2 = &g_Patches.Element( faceParents.Element( facenum ) );
-
-	// if emitter is behind that face plane, skip all patches
-
-	CPatch *pNextPatch;
-
-	if ( patch2 && DotProduct(patch->origin, patch2->normal) > patch2->planeDist + PLANE_TEST_EPSILON )
+static void BuildVisRow(int patchnum, const CUtlVector<VisibleFace> &faces, int head,
+						transfer_t *transfers, CTransferMaker &transferMaker, int iThread)
+{
+	const CPatch &patch = g_Patches[patchnum];
+	for (int i=0; i<faces.Count(); ++i)
 	{
+		const VisibleFace &face = faces[i];
+		if (patch.faceNumber == face.face ||
+			!(DotProduct(patch.origin,face.normal) > face.distance + PLANE_TEST_EPSILON))
+			continue;
+		CPatch *patch2 = &g_Patches[face.parent];
+		CPatch *pNextPatch;
 		// we need to do a real test
 		for( ; patch2; patch2 = pNextPatch )
 		{
@@ -227,13 +240,6 @@ void TestPatchToFace (unsigned patchnum, int facenum, int head, transfer_t *tran
 			{
 				pNextPatch = &g_Patches.Element( patch2->ndxNextParent );
 			}
-
-			/*
-			// skip patches too far away
-			VectorSubtract( patch->origin, patch2->origin, tmp );
-			if (DotProduct( tmp, tmp ) > 512 * 512)
-				continue;
-			*/
 
 			int ndxPatch2 = patch2 - g_Patches.Base();
 			TestPatchToPatch( patchnum, ndxPatch2, head, transfers, transferMaker, iThread );
@@ -295,22 +301,14 @@ void AddDispsToClusterTable( void )
 }
 
 
-/*
-==============
-BuildVisRow
-
-Calc vis bits from a single patch
-==============
-*/
-void BuildVisRow (int patchnum, byte *pvs, int head, transfer_t *transfers, CTransferMaker &transferMaker, int iThread )
+// A displacement may also be marksurfed. Keep the two visited sets
+// independent, including that duplicate, or the four-ray groups can change.
+static void CollectVisibleFaces(const byte *pvs, CUtlVector<VisibleFace> &faces)
 {
-	int		j, k, l, leafIndex;
-	CPatch	*patch;
-	dleaf_t	*leaf;
+	int j, k, l, leafIndex;
+	dleaf_t *leaf;
 	byte	face_tested[MAX_MAP_FACES];
 	byte	disp_tested[MAX_MAP_FACES];
-
-	patch = &g_Patches.Element( patchnum );
 
 	memset( face_tested, 0, numfaces ) ;
 	memset( disp_tested, 0, numfaces );
@@ -337,10 +335,7 @@ void BuildVisRow (int patchnum, byte *pvs, int head, transfer_t *transfers, CTra
 				}
 				face_tested[l] = 1;
 
-				// don't check patches on the same face
-				if (patch->faceNumber == l)
-					continue;
-				TestPatchToFace (patchnum, l, head, transfers, transferMaker, iThread );
+				AddVisibleFace(faces,l);
 			}
 		}
 
@@ -353,18 +348,10 @@ void BuildVisRow (int patchnum, byte *pvs, int head, transfer_t *transfers, CTra
 
 			disp_tested[ndxFace] = 1;
 
-			// don't check patches on the same face
-			if( patch->faceNumber == ndxFace )
-				continue;
-
-			TestPatchToFace( patchnum, ndxFace, head, transfers, transferMaker, iThread );
+			AddVisibleFace(faces,ndxFace);
 		}
 	}
-
-
-	// Msg("%d) Transfers: %5d\n", patchnum, patch->numtransfers);
 }
-
 
 
 /*
@@ -394,14 +381,14 @@ void BuildVisLeafs_Cluster(
 	int		head;
 	unsigned	patchnum;
 	
-	DecompressVis( &dvisdata[ dvis->bitofs[ iCluster ][DVIS_PVS] ], pvs);
-	head = 0;
-
-	CTransferMaker transferMaker( transfers );
-
-	// light every patch in the cluster
-	if( clusterChildren.Element( iCluster ) != clusterChildren.InvalidIndex() )
+	// Skip empty clusters before allocating row scratch buffers.
+	if (clusterChildren.Element(iCluster) != clusterChildren.InvalidIndex())
 	{
+		DecompressVis(&dvisdata[dvis->bitofs[iCluster][DVIS_PVS]], pvs);
+		head = 0;
+		CUtlVector<VisibleFace> faces;
+		CollectVisibleFaces(pvs,faces);
+		CTransferMaker transferMaker(transfers);
 		CPatch *pNextPatch;
 		for( patch = &g_Patches.Element( clusterChildren.Element( iCluster ) ); patch; patch = pNextPatch )
 		{
@@ -417,7 +404,7 @@ void BuildVisLeafs_Cluster(
 			patchnum = patch - g_Patches.Base();
 
 			// build to all other world clusters
-			BuildVisRow (patchnum, pvs, head, transfers, transferMaker, threadnum );
+			BuildVisRow (patchnum, faces, head, transfers, transferMaker, threadnum );
 			transferMaker.Finish();
 			
 			// do the transfers
