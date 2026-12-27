@@ -5,6 +5,8 @@
 //=============================================================================//
 
 #include "vrad.h"
+#include "tier1/utlpriorityqueue.h"
+#include <limits.h>
 #include "leaf_ambient_lighting.h"
 #include "bsplib.h"
 #include "vraddetailprops.h"
@@ -388,7 +390,7 @@ void AddSampleToList( CUtlVector<ambientsample_t> &list, const Vector &samplePos
 }
 
 // max number of units in gamma space of per-side delta
-int CubeDeltaGammaSpace( Vector *pCube0, Vector *pCube1 )
+int CubeDeltaGammaSpace( const Vector *pCube0, const Vector *pCube1 )
 {
 	int maxDelta = 0;
 	// do this comparison in gamma space to try and get a perceptual basis for the compare
@@ -641,6 +643,78 @@ void VMPI_ReceiveLeafAmbientResults( uint64 leafID, MessageBuffer *pBuf, int iWo
 }
 #endif
 
+// A BSP leaf stores a 16-bit starting sample, not a pointer into an
+// arbitrarily large array. Keep the original lists byte-for-byte when
+// they fit. If they do not, spend the map-wide budget on hard-to-predict
+// lighting rather than truncating the last leaves or wrapping their indices.
+namespace
+{
+struct AmbientRemoval
+{
+	int leaf, sample, error, count;
+};
+
+bool LowerPriority( const AmbientRemoval &a, const AmbientRemoval &b )
+{
+	if ( a.error != b.error )
+		return a.error > b.error;
+	if ( a.count != b.count )
+		return a.count < b.count;
+	return a.leaf > b.leaf;
+}
+
+void QueueRemoval( CUtlPriorityQueue<AmbientRemoval> &queue, int leafID )
+{
+	const CUtlVector<ambientsample_t> &list = g_LeafAmbientSamples[leafID];
+	if ( list.Count() < 2 )
+		return; // Always leave a sample in every lit leaf, even a reference target.
+
+	AmbientRemoval best = { leafID, 0, INT_MAX, list.Count() };
+	for ( int i = 0; i < list.Count(); ++i )
+	{
+		Vector cube[6];
+		Mod_LeafAmbientColorAtPos( cube, list[i].pos, list, i );
+		int delta = CubeDeltaGammaSpace( cube, list[i].cube );
+		if ( delta < best.error )
+		{
+			best.error = delta;
+			best.sample = i;
+		}
+	}
+	queue.Insert( best );
+}
+
+void FitLeafAmbientToBSP()
+{
+	const int capacity = USHRT_MAX + 1;
+	int total = 0;
+	for ( int leaf = 0; leaf < numleafs; ++leaf )
+		total += g_LeafAmbientSamples[leaf].Count();
+	if ( total <= capacity )
+		return;
+
+	// One candidate per leaf. A removal changes reconstruction only in
+	// that leaf. Re-evaluate it before choosing the next global minimum.
+	CUtlPriorityQueue<AmbientRemoval> queue( 0, numleafs, LowerPriority );
+	for ( int leaf = 0; leaf < numleafs; ++leaf )
+		QueueRemoval( queue, leaf );
+
+	int peak = 0;
+	for ( int n = total; n > capacity; --n )
+	{
+		if ( !queue.Count() )
+			Error( "Cannot fit leaf ambient samples in BSP indices.\n" );
+		AmbientRemoval choice = queue.ElementAtHead();
+		queue.RemoveAtHead();
+		peak = max( peak, choice.error );
+		g_LeafAmbientSamples[choice.leaf].Remove( choice.sample );
+		QueueRemoval( queue, choice.leaf );
+	}
+	Warning( "Leaf ambient: reduced %d samples to %d for 16-bit BSP indices "
+		"(max single removal gamma delta %d).\n", total, capacity, peak );
+}
+} // namespace
+
 void ComputePerLeafAmbientLighting()
 {
 	// Figure out which lights should go in the per-leaf ambient cubes.
@@ -691,6 +765,8 @@ void ComputePerLeafAmbientLighting()
 #endif
 	}
 
+	FitLeafAmbientToBSP();
+
 	// now write out the data
 	Msg("Writing leaf ambient...");
 	g_pLeafAmbientIndex->RemoveAll();
@@ -707,6 +783,8 @@ void ComputePerLeafAmbientLighting()
 		}
 		else
 		{
+			if ( g_pLeafAmbientLighting->Count() > USHRT_MAX )
+				Error( "Leaf ambient sample index overflow at leaf %d.\n", leafID );
 			g_pLeafAmbientIndex->Element(leafID).firstAmbientSample = g_pLeafAmbientLighting->Count();
 			// compute the samples in disk format.  Encode the positions in 8-bits using leaf bounds fractions
 			for ( int i = 0; i < list.Count(); i++ )

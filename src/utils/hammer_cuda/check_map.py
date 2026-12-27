@@ -3,7 +3,42 @@ import argparse
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
+
+
+def check_leaf_ambient(path):
+    """Validate this VRAD writer's uncompressed, sequential -both output."""
+    data = path.read_bytes()
+    if len(data) < 1036 or data[:4] != b"VBSP":
+        raise RuntimeError(f"Missing BSP header: {path}")
+
+    def table(index, version, stride):
+        start, size, actual, compressed = struct.unpack_from("<4I", data, 8 + 16 * index)
+        if (actual != version or compressed or not size or size % stride
+                or start < 1036 or start + size > len(data)):
+            raise RuntimeError(f"Unexpected BSP lump {index}: {path}")
+        return memoryview(data)[start:start + size]
+
+    leaves = len(table(10, 1, 32)) // 32
+    for mode, index in (("LDR", 52), ("HDR", 51)):
+        refs = list(struct.iter_unpack("<HH", table(index, 0, 4)))
+        samples = len(table(index + 4, 1, 28)) // 28
+        if len(refs) != leaves or samples > 65536:
+            raise RuntimeError(f"{mode} ambient table: {len(refs)} entries for {leaves} leaves, "
+                               f"{samples} samples (limit 65536): {path}")
+        cursor = 0
+        for leaf, (count, first) in enumerate(refs):
+            if count:
+                if first != cursor or cursor + count > samples:
+                    raise RuntimeError(f"{mode} ambient sample range at leaf {leaf}: {path}")
+                cursor += count
+            # Empty entries can name another leaf. Zero or self means no lit neighbor.
+            elif first and first != leaf and (first >= leaves or not refs[first][0]):
+                raise RuntimeError(f"{mode} ambient leaf reference at leaf {leaf}: {path}")
+        if cursor != samples:
+            raise RuntimeError(f"{mode} unreferenced ambient samples: {path}")
+        print(f"Checked {mode} ambient indices: {leaves} leaves, {samples} samples")
 
 
 def run(tool, options, args):
@@ -51,6 +86,7 @@ def run(tool, options, args):
             rays = re.findall(rb"CUDA leaf verified: ([1-9][0-9]*) rays, [0-9]+ with displacement visits, 0 CPU retries\.", data)
             if len(rays) != 2:
                 raise RuntimeError(f"Expected two verified leaf passes (-both): {log}")
+            check_leaf_ambient(args.output / args.bsp.name)
             print(f"Verified {sum(map(int, rays))} ambient rays across LDR and HDR")
         if sky or transfers or leaf:
             return

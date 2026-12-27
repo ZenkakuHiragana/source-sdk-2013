@@ -264,6 +264,14 @@ Different inputs, insufficient memory, an older launcher or a loaded
 
 ## Leaf ambient lighting (VRAD, Windows x64)
 
+**Large maps, including CPU builds:** the BSP stores each leaf's first
+ambient sample in 16 bits. Per lighting mode, VRAD leaves lists of up to
+65,536 samples unchanged. Above that, it reports `Leaf ambient: reduced`
+and removes samples that are easiest to reconstruct from the others in
+the same leaf. It keeps at least one per previously lit leaf. This is
+lossy, but avoids silently reading another leaf's lighting. The logged
+gamma delta is for single removals, not a bound on final image error.
+
 Add `-cuda_leaf` for local, non-incremental ambient cubes. This can run
 even without VIS or bounces. A typical high-quality invocation is:
 
@@ -388,6 +396,10 @@ fails the test. To run both LDR and HDR checks on a private copy:
 ```bat
 python src\utils\hammer_cuda\check_map.py --only vrad --leaf --bin game\bin\x64 --game PATH_TO_MOD PATH_TO_MAP.bsp NEW_OUTPUT_DIR
 ```
+
+The script also checks both saved ambient tables against this writer's
+sequential layout. It checks the total, the sample ranges and empty-leaf
+references. Matching CPU and GPU rays alone cannot detect a wrapped index.
 
 Combine `--leaf` with `--final-sky` and/or `--transfers` only if the map
 can run those stages. The checks do not validate material mounting.
