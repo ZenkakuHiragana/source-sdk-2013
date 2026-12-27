@@ -1558,7 +1558,7 @@ static void ReceiverNormals( CPatch *patch, Vector *normals )
 
 #include "../hammer_cuda/vrad_cuda.inc"
 #ifdef _WIN64
-static bool g_cudaSky, g_checkSky, g_noSkyReuse;
+static bool g_autoCuda, g_cudaSky, g_checkSky, g_noSkyReuse;
 static bool g_cudaTransfers, g_checkTransfers, g_noTransferReuse;
 bool RestoreTransferTable();
 void SaveTransferTable();
@@ -2368,7 +2368,12 @@ void VRAD_ComputeOtherLighting()
 	// Compute lighting for the bsp file
 	if ( !g_bNoDetailLighting )
 	{
-		ComputeDetailPropLighting( THREADINDEX_MAIN );
+		bool parallel = false;
+#ifdef _WIN64
+		// g_cudaLeaf is cleared for incremental and distributed lighting.
+		parallel = g_autoCuda && g_cudaLeaf;
+#endif
+		ComputeDetailPropLighting( THREADINDEX_MAIN, parallel );
 	}
 
 	ComputePerLeafAmbientLighting();
@@ -2475,7 +2480,7 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 	g_cudaSky = g_checkSky = g_noSkyReuse = false;
 	g_cudaTransfers = g_checkTransfers = g_noTransferReuse = false;
 	g_cudaLeaf = g_checkLeaf = false;
-	bool autoCuda = false;
+	g_autoCuda = false;
 #endif
 
 	int mapArg = -1;
@@ -2488,7 +2493,7 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 #ifdef _WIN64
 		if ( !Q_stricmp(argv[i],"-cuda_auto") )
 		{
-			autoCuda = true;
+			g_autoCuda = true;
 			continue;
 		}
 		if ( !Q_stricmp(argv[i],"-cuda_leaf") || !Q_stricmp(argv[i],"-cuda_leaf_check") )
@@ -2952,7 +2957,7 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 	// Resolve after parsing so flag order never overrides -final, -fast,
 	// a strict check, or either reuse opt-out. Do not opt into the
 	// experimental bounce solver or change the game's lighting model.
-	if (autoCuda)
+	if (g_autoCuda)
 	{
 		g_cudaLeaf = true;
 		if (!*onlydetail && !g_bOnlyStaticProps)

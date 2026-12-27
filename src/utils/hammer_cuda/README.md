@@ -79,6 +79,12 @@ still apply. Unlike VVIS this is not a size threshold. To select fewer
 stages, replace auto with the desired individual switches. Explicit
 checks and `-no_sky_reuse` / `-no_transfer_reuse` still apply in any order.
 
+For local non-incremental jobs, `-cuda_auto` also schedules detail prop
+lighting on CPU workers when there are at least 128 props and multiple
+threads. Blocks of 64 are merged in prop order, including any lightstyle
+records. This does not require the GPU to be available. Individual CUDA
+switches alone keep the serial detail pass.
+
 ### VVIS
 
 This uses the same full visibility search, **not** `-fast`. After the

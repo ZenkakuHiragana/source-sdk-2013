@@ -580,7 +580,7 @@ extern int patchSamplesAdded;
 // Computes lighting for the detail props
 //-----------------------------------------------------------------------------
 
-void ComputeDetailPropLighting( int iThread );
+void ComputeDetailPropLighting( int iThread, bool parallel );
 void ComputeIndirectLightingAtPoint( Vector &position, Vector &normal, Vector &outColor, 
 									 int iThread, bool force_fast = false, bool bIgnoreNormals = false );
 

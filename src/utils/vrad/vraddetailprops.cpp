@@ -168,11 +168,12 @@ static void ComputeMaxDirectLighting( DetailObjectLump_t& prop, Vector* maxcolor
 	if ( !origin.IsValid() || !normal.IsValid() )
 	{
 		static bool s_Warned = false;
-		if ( !s_Warned )
-		{
+		ThreadLock();
+		bool warn = !s_Warned;
+		s_Warned = true;
+		ThreadUnlock();
+		if ( warn )
 			Warning("WARNING: Bogus detail props encountered!\n" );
-			s_Warned = true;
-		}
 
 		// fill with debug color
 		for ( int i = 0; i < MAX_LIGHTSTYLES; ++i)
@@ -830,11 +831,12 @@ static void ComputeAmbientLighting( int iThread, DetailObjectLump_t& prop, Vecto
 	if ( !origin.IsValid() || !normal.IsValid() )
 	{
 		static bool s_Warned = false;
-		if ( !s_Warned )
-		{
+		ThreadLock();
+		bool warn = !s_Warned;
+		s_Warned = true;
+		ThreadUnlock();
+		if ( warn )
 			Warning("WARNING: Bogus detail props encountered!\n" );
-			s_Warned = true;
-		}
 
 		// fill with debug color
 		for ( int i = 0; i < MAX_LIGHTSTYLES; ++i)
@@ -850,10 +852,12 @@ static void ComputeAmbientLighting( int iThread, DetailObjectLump_t& prop, Vecto
 
 
 //-----------------------------------------------------------------------------
-// Computes lighting for a single detal prop
+// Computes lighting for a single detail prop
 //-----------------------------------------------------------------------------
 
-static void ComputeLighting( DetailObjectLump_t& prop, int iThread )
+typedef CUtlVector<DetailPropLightstylesLump_t> DetailStyles;
+
+static void ComputeLighting( DetailObjectLump_t& prop, int iThread, DetailStyles &styles )
 {
 	// We're going to take the maximum of the ambient lighting and 
 	// the strongest directional light. This works because we're assuming
@@ -887,13 +891,13 @@ static void ComputeLighting( DetailObjectLump_t& prop, int iThread )
 		{
 			if (!hasLightstyles)
 			{
-				prop.m_LightStyles = s_pDetailPropLightStyleLump->Size();
+				prop.m_LightStyles = styles.Size();
 				hasLightstyles = true;
 			}
 
-			int j = s_pDetailPropLightStyleLump->AddToTail();
-			VectorToColorRGBExp32( totalColor, (*s_pDetailPropLightStyleLump)[j].m_Lighting );
-			(*s_pDetailPropLightStyleLump)[j].m_Style = i;
+			int j = styles.AddToTail();
+			VectorToColorRGBExp32( totalColor, styles[j].m_Lighting );
+			styles[j].m_Style = i;
 			++prop.m_LightStyleCount;
 		}
 	}
@@ -1039,7 +1043,7 @@ void VMPI_ProcessDetailPropWU( int iThread, int iWorkUnit, MessageBuffer *pBuf )
 	CUtlVector<DetailPropLightstylesLump_t> *pDetailPropLump = s_pDetailPropLightStyleLump;
 
 	DetailObjectLump_t& prop = g_pMPIDetailProps[iWorkUnit];
-	ComputeLighting( prop, iThread );
+	ComputeLighting( prop, iThread, *s_pDetailPropLightStyleLump );
 
 	// Send the results back...	
 	pBuf->write( &prop.m_Lighting, sizeof( prop.m_Lighting ) );
@@ -1076,10 +1080,62 @@ void VMPI_ReceiveDetailPropWU( int iWorkUnit, MessageBuffer *pBuf, int iWorker )
 }
 #endif
 	
+// Workers own disjoint props. Keep variable-length lightstyle records
+// private until all workers have finished: the BSP stores an index into
+// one shared array and its order must not depend on scheduling.
+enum { DetailBlockSize = 64 };
+struct DetailWork
+{
+	DetailObjectLump_t *props;
+	int count;
+	DetailStyles *blocks;
+};
+
+static void LightDetailBlocks( int iThread, void *data )
+{
+	DetailWork &work = *static_cast<DetailWork *>(data);
+	for ( int block = GetThreadWork(); block != -1; block = GetThreadWork() )
+	{
+		int first = block * DetailBlockSize;
+		int end = min( first + DetailBlockSize, work.count );
+		for ( int i = first; i < end; ++i )
+			ComputeLighting( work.props[i], iThread, work.blocks[block] );
+	}
+}
+
+static void LightDetailsInParallel( DetailObjectLump_t *props, int count )
+{
+	// Populate the lazy sky pointer before workers read it.
+	FindAmbientSkyLight();
+	int blocks = 1 + ( count - 1 ) / DetailBlockSize;
+	CUtlVector<DetailStyles> styles;
+	styles.SetCount( blocks );
+	DetailWork work = { props, count, styles.Base() };
+	printf( "Computing detail prop lighting (%d blocks): ", blocks );
+	(RunThreadsOn)( blocks, true, LightDetailBlocks, &work );
+
+	for ( int block = 0; block < blocks; ++block )
+	{
+		const DetailStyles &local = styles[block];
+		if ( !local.Count() )
+			continue;
+		int offset = s_pDetailPropLightStyleLump->Count();
+		int first = block * DetailBlockSize;
+		int end = min( first + DetailBlockSize, count );
+		for ( int i = first; i < end; ++i )
+		{
+			// With no styles the saved index is unused. Leave it untouched.
+			if ( props[i].m_LightStyleCount )
+				props[i].m_LightStyles += offset;
+		}
+		s_pDetailPropLightStyleLump->AddMultipleToTail( local.Count(), local.Base() );
+	}
+}
+
 //-----------------------------------------------------------------------------
 // Computes lighting for the detail props
 //-----------------------------------------------------------------------------
-void ComputeDetailPropLighting( int iThread )
+void ComputeDetailPropLighting( int iThread, bool parallel )
 {
 	// illuminate them all
 	DetailObjectLump_t* pProps;
@@ -1097,15 +1153,21 @@ void ComputeDetailPropLighting( int iThread )
 		UnserializeDetailPropLighting( GAMELUMP_DETAIL_PROP_LIGHTING_HDR, GAMELUMP_DETAIL_PROP_LIGHTING_HDR_VERSION, s_DetailPropLightStyleLumpHDR );
 	}
 
-	StartPacifier("Computing detail prop lighting : ");
-
-	for (int i = 0; i < count; ++i)
+	if ( parallel && numthreads > 1 && count >= 2 * DetailBlockSize )
 	{
-		UpdatePacifier( (float)i / (float)count );
-		ComputeLighting( pProps[i], iThread );
+		LightDetailsInParallel( pProps, count );
+	}
+	else
+	{
+		StartPacifier("Computing detail prop lighting : ");
+		for ( int i = 0; i < count; ++i )
+		{
+			UpdatePacifier( (float)i / (float)count );
+			ComputeLighting( pProps[i], iThread, *s_pDetailPropLightStyleLump );
+		}
+		EndPacifier( true );
 	}
 
 	// Write detail prop lightstyle lump...
 	WriteDetailLightingLumps();
-	EndPacifier( true );
 }

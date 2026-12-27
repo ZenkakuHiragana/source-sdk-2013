@@ -31,7 +31,7 @@ void CalcRayAmbientLighting(
 
 bool CastRayInLeaf( int iThread, const Vector &start, const Vector &end, int leafIndex, float *pFraction, Vector *pNormal );
 
-void ComputeDetailPropLighting( int iThread );
+void ComputeDetailPropLighting( int iThread, bool parallel );
 
 
 #endif // VRADDETAILPROPS_H
