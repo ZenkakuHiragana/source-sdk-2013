@@ -508,9 +508,14 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 		++stats.batches;
 		Counts c = {};
 		bool retry = false;
-		int active = batch, peak = 0;
-		while (active || q.scouts)
+		int active = batch, peak = 0, pending = 0;
+		while (active || pending || q.scouts)
 		{
+			if (!active && pending)
+			{
+				std::swap(in,out);
+				std::swap(active,pending);
+			}
 			if (!active)
 			{
 				// If no successful child was withheld anywhere in the batch,
@@ -528,16 +533,16 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 				GPU(cudaGetLastError());
 				active = batch;
 			}
-			// Keep scouting breadth-first so it samples diverse paths.
-			// For the full traversal consume only the top tile, even with
-			// multiple roots. Children are written to the other frontier,
-			// then appended above the untouched stack after checking bounds.
+			// Both waves can have a waiting prefix. Read a tile from the
+			// top of in, then append children ABOVE the prefix in out.
+			// Swap the buffers and the corresponding sizes; neither prefix
+			// moves. Scouts always consume a whole wave, leaving no prefix.
 			const int fullTile = batch == 1 ? tile : 2 * tile;
 			int take = q.scouts ? active : std::min(active, fullTile);
 			int waiting = active - take;
 			Wave top = {in.nodes + waiting, in.might + size_t(waiting) * w};
-			peak = std::max(peak, active);
-			stats.largest = std::max(stats.largest, active);
+			peak = std::max(peak, active + pending);
+			stats.largest = std::max(stats.largest, active + pending);
 			stats.work += take;
 			GPU(cudaMemset(counts.p, 0, sizeof(int) * 2));
 			if (!++epoch)
@@ -560,23 +565,21 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 				continue;
 			}
 			stats.jobs += c.jobs;
-			advance<<<(c.jobs + WARPS - 1) / WARPS, BLOCK>>>(d, q, top, out, c.jobs);
+			Wave dst = {out.nodes + pending, out.might + size_t(pending) * w};
+			// Keep the old *combined* limit, including both untouched
+			// prefixes. Lost jobs or links retry the entire batch.
+			q.stateCap = cap - pending - waiting;
+			advance<<<(c.jobs + WARPS - 1) / WARPS, BLOCK>>>(d, q, top, dst, c.jobs);
 			GPU(cudaGetLastError());
 			DOWNLOAD(&c, counts.p, sizeof(c));
-			if (waiting + c.next > cap || c.links > linkCap)
+			if (c.next > q.stateCap || c.links > linkCap)
 			{
 				retry = true;
 				break;
 			}
-			active = waiting + c.next;
-			if (!waiting)
-				std::swap(in, out);
-			else if (c.next)
-			{
-				GPU(cudaMemcpy(top.nodes, out.nodes, c.next * sizeof(State), cudaMemcpyDeviceToDevice));
-				GPU(cudaMemcpy(top.might, out.might, size_t(c.next) * w * sizeof(U),
-							   cudaMemcpyDeviceToDevice));
-			}
+			active = pending + c.next;
+			pending = waiting;
+			std::swap(in,out);
 		}
 		if (retry)
 		{
@@ -591,7 +594,7 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 			if (batch == 1)
 			{
 				fprintf(stderr, "Single overflow rank=%d jobs=%d next=%d links=%d active=%d\n", begin, c.jobs,
-						c.next, c.links, active);
+						c.next, c.links, active + pending);
 				return -3;
 			}
 			batch = (batch + 1) / 2;
