@@ -24,7 +24,8 @@ struct Job
 };
 struct Counts
 {
-	int jobs, next, links;
+	int jobs, next; // reset for each tile
+	int links, truncated; // retained for the entire attempt
 };
 struct Wave
 {
@@ -290,7 +291,10 @@ __global__ void advance(Map m, Queue q, Wave in, Wave out, int jobs)
 			.fetch_or(mark, cuda::memory_order_relaxed);
 		// Only successful clips set bits, with the usual path witnesses.
 		// Limit children per (root, portal) in the first pass only.
-		if (more && (!q.scouts || atomicAdd(q.scouts + row * m.n + id, 1) < SCOUT_PATHS))
+		int seen = more && q.scouts ? atomicAdd(q.scouts + row * m.n + id, 1) : 0;
+		if (seen == SCOUT_PATHS)
+			atomicExch(&q.count->truncated, 1); // first omitted child of this pair
+		if (more && seen < SCOUT_PATHS)
 		{
 			next = atomicAdd(&q.count->next, 1);
 			if (next < q.stateCap)
@@ -505,7 +509,11 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 		{
 			if (!active)
 			{
-				// Scouting is only a lower bound on the speculative row. Start
+				// If no successful child was withheld anywhere in the batch,
+				// this was already an exhaustive traversal. Still prove each row.
+				if (!c.truncated)
+					break;
+				// Otherwise scouting is only a lower bound. Start
 				// the complete traversal from every root, retaining the visible
 				// bits, witnesses and links, NOT coverage of partial subtrees.
 				// The intra-tile table is invalidated by the next epoch.
@@ -516,10 +524,12 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 				GPU(cudaGetLastError());
 				active = batch;
 			}
-			// For a single root use a stack of *tiles*. Consume the top tile,
-			// then put only its successors back. No partial write can overwrite
-			// its own input. For larger batches let the host split on pressure.
-			int take = batch == 1 ? std::min(active, tile) : active;
+			// Keep scouting breadth-first so it samples diverse paths.
+			// For the full traversal consume only the top tile, even with
+			// multiple roots. Children are written to the other frontier,
+			// then appended above the untouched stack after checking bounds.
+			const int fullTile = batch == 1 ? tile : 2 * tile;
+			int take = q.scouts ? active : std::min(active, fullTile);
 			int waiting = active - take;
 			Wave top = {in.nodes + waiting, in.might + size_t(waiting) * w};
 			peak = std::max(peak, active);
@@ -611,10 +621,9 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 			++stats.replay;
 			batch = std::max(1, batch / 2);
 		}
-		// A tiled search stops growing its frontier by processing one slice
-		// at a time. Its stack peak is not a breadth-first peak; using it
-		// to grow the next batch immediately can trigger repeated overflows.
-		else if (batch < width && (batch != 1 || peak <= tile) && peak < cap / 3 && c.links < linkCap / 3)
+		// A tiled stack peak understates breadth. Leave headroom for
+		// the next group instead of immediately undoing a capacity split.
+		else if (batch < width && (batch != 1 || peak <= tile) && peak < cap / 8 && c.links < linkCap / 3)
 			batch = std::min(width, batch * 2);
 	}
 	if (progress)
