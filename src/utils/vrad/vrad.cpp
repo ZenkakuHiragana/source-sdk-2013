@@ -1213,10 +1213,6 @@ void MakeScales ( int ndxPatch, transfer_t *all_transfers )
 	// copy the transfers out
 	if (patch->numtransfers)
 	{
-		if (patch->numtransfers > max_transfer)
-		{
-			max_transfer = patch->numtransfers;
-		}
 
 
 		patch->transfers = ( transfer_t* )calloc (1, patch->numtransfers * sizeof(transfer_t));
@@ -1245,10 +1241,6 @@ void MakeScales ( int ndxPatch, transfer_t *all_transfers )
 			t->transfer = t2->transfer*total;
 			t->patch = t2->patch;
 		}
-		if (patch->numtransfers > max_transfer)
-		{
-			max_transfer = patch->numtransfers;
-		}
 	}
 	else
 	{
@@ -1257,6 +1249,8 @@ void MakeScales ( int ndxPatch, transfer_t *all_transfers )
 	}
 
 	ThreadLock ();
+	if (patch->numtransfers > max_transfer)
+		max_transfer = patch->numtransfers;
 	total_transfer += patch->numtransfers;
 	ThreadUnlock ();
 }

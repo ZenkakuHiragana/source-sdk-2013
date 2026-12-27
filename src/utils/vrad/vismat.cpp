@@ -436,50 +436,41 @@ transfer_t* BuildVisLeafs_Start()
 }
 
 
-// If PatchCB is non-null, it is called after each row is generated (used by MPI).
-void BuildVisLeafs_Cluster( 
-	int threadnum,
-	transfer_t *transfers, 
-	int iCluster, 
-	void (*PatchCB)(int iThread, int patchnum, CPatch *patch)
-	)
+// Every leaf patch belongs to at most one cluster list. Split only
+// between rows: TestPatchToPatch order and ray-stream padding within
+// a row must be independent of the worker that picked it up.
+struct PatchRange
 {
-	byte	pvs[(MAX_MAP_CLUSTERS+7)/8];
-	CPatch	*patch;
-	int		head;
-	unsigned	patchnum;
-	
-	// Skip empty clusters before allocating row scratch buffers.
-	if (clusterChildren.Element(iCluster) != clusterChildren.InvalidIndex())
+	int cluster, first, stop; // stop is exclusive; -1 at end of list
+};
+
+static void BuildVisRange(int threadnum, transfer_t *transfers, CTransferMaker &maker,
+                          const PatchRange &range, void (*PatchCB)(int, int, CPatch *))
+{
+	byte pvs[(MAX_MAP_CLUSTERS+7)/8];
+	DecompressVis(&dvisdata[dvis->bitofs[range.cluster][DVIS_PVS]], pvs);
+	CUtlVector<VisibleFace> faces;
+	CollectVisibleFaces(pvs,faces);
+	for (int index = range.first; index != range.stop; index = g_Patches[index].ndxNextClusterChild)
 	{
-		DecompressVis(&dvisdata[dvis->bitofs[iCluster][DVIS_PVS]], pvs);
-		head = 0;
-		CUtlVector<VisibleFace> faces;
-		CollectVisibleFaces(pvs,faces);
-		CTransferMaker transferMaker(transfers);
-		CPatch *pNextPatch;
-		for( patch = &g_Patches.Element( clusterChildren.Element( iCluster ) ); patch; patch = pNextPatch )
-		{
-			//
-			// next patch
-			//
-			pNextPatch = NULL;
-			if( patch->ndxNextClusterChild != g_Patches.InvalidIndex() )
-			{
-				pNextPatch = &g_Patches.Element( patch->ndxNextClusterChild );
-			}
-			
-			patchnum = patch - g_Patches.Base();
+		BuildVisRow(index, faces, 0, transfers, maker, threadnum);
+		maker.FinishRow(index);
+		if (PatchCB)
+			PatchCB(threadnum, index, &g_Patches[index]);
+	}
+}
 
-			// build to all other world clusters
-			BuildVisRow (patchnum, faces, head, transfers, transferMaker, threadnum );
-			transferMaker.FinishRow(patchnum);
-
-			// Let MPI aggregate the data if it's being used.
-			if ( PatchCB )
-				PatchCB( threadnum, patchnum, patch );
-		}
-		transferMaker.Flush();
+// MPI consumes complete clusters and expects the callback immediately
+// after each row. It never enables the asynchronous CUDA batch.
+void BuildVisLeafs_Cluster(int threadnum, transfer_t *transfers, int iCluster,
+                           void (*PatchCB)(int, int, CPatch *))
+{
+	PatchRange range = { iCluster, clusterChildren[iCluster], g_Patches.InvalidIndex() };
+	if (range.first != range.stop)
+	{
+		CTransferMaker maker(transfers);
+		BuildVisRange(threadnum, transfers, maker, range, PatchCB);
+		maker.Flush();
 	}
 }
 
@@ -492,23 +483,24 @@ void BuildVisLeafs_End( transfer_t *transfers )
 
 void BuildVisLeafs( int threadnum, void *pUserData )
 {
-	transfer_t *transfers = BuildVisLeafs_Start();
-	
-	while ( 1 )
-	{
-		//
-		// build a minimal BSP tree that only
-		// covers areas relevent to the PVS
-		//
-		// JAY: Now this returns a cluster index
-		int iCluster = GetThreadWork();
-		if ( iCluster == -1 )
-			break;
+	const PatchRange *work = static_cast<const PatchRange *>(pUserData);
+	int i = GetThreadWork();
+	if (i == -1)
+		return;
 
-		BuildVisLeafs_Cluster( threadnum, transfers, iCluster, NULL );
+	// Keep the scratch arrays per worker, not per range. Tiny clusters
+	// can also share a submission since FinishRow seals each ray stream.
+	transfer_t *transfers = BuildVisLeafs_Start();
+	{
+		CTransferMaker maker(transfers);
+		do
+		{
+			BuildVisRange(threadnum, transfers, maker, work[i], NULL);
+			i = GetThreadWork();
+		} while (i != -1);
+		maker.Flush();
 	}
-	
-	BuildVisLeafs_End( transfers );
+	BuildVisLeafs_End(transfers);
 }
 
 
@@ -527,7 +519,37 @@ void BuildVisMatrix (void)
 	else 
 #endif
 	{
-		RunThreadsOn (dvis->numclusters, true, BuildVisLeafs);
+		// A large viscluster can own most of the map. Avoid leaving
+		// one thread to finish it alone while the GPU waits for rows.
+		const int rowsPerTask = 512;
+		CUtlVector<PatchRange> work;
+		int largest = 0;
+		for (int i = 0; i < dvis->numclusters; ++i)
+		{
+			int index = clusterChildren[i];
+			int count = 0;
+			while (index != g_Patches.InvalidIndex())
+			{
+				int first = index;
+				for (int j = 0; j < rowsPerTask && index != g_Patches.InvalidIndex(); ++j)
+				{
+					index = g_Patches[index].ndxNextClusterChild;
+					++count;
+				}
+				PatchRange range = { i, first, index };
+				work.AddToTail(range);
+			}
+			largest = max(largest, count);
+		}
+		qprintf("Transfer tasks: %d, largest cluster %d rows.\n",work.Count(),largest);
+		if (work.Count())
+		{
+#ifndef NO_THREAD_NAMES
+			printf("%-20s ", "BuildVisLeafs:");
+#endif
+			// Parentheses bypass the 3-argument progress-name macro.
+			(RunThreadsOn)(work.Count(), true, BuildVisLeafs, work.Base());
+		}
 	}
 }
 

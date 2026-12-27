@@ -188,7 +188,8 @@ copies and releases one row at a time. The snapshot is in RAM and is
 limited to 4 GiB total (1280 MiB for the input key), and one fifth of
 the remaining physical and commit memory at allocation. The destination
 is committed up front; returning rows can reduce resident duplication,
-but does not guarantee an immediate drop in the process working set. No sidecar or shared disk cache is created.
+but does not guarantee an immediate drop in the process working set.
+No sidecar or shared disk cache is created.
 
 Different inputs, insufficient memory, an older launcher or a loaded
 `vrad.redirect` module mean ordinary independent calculation. Add
@@ -228,7 +229,9 @@ the CPU; an interrupted batch is recomputed there as well. Remove just
   BuildVisLeafs. The GPU uses finite ray segments, not sky visibility.
   The host preserves the SDK's eight sign buckets and four-ray groups,
   including padding, per row. Independent rows are batched. Form factors,
-  thresholds and accumulation stay on CPU in the original order. An
+  thresholds and accumulation stay on CPU in the original order. Local
+  workers share the load of large clusters in ranges of complete rows;
+  the MPI callback path still processes whole clusters. An
   unsuccessful batch is replayed on CPU before committing its transfers.
 - **VRAD, `-cuda_leaf`**: walk the BSP, test sky windings, lightmap
   rectangles and displacement bounds for the 162 directions per sample.
