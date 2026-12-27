@@ -72,9 +72,14 @@ void SaveTransferTable()
 	TransferKey size;
 	size.Inputs(geometry.scene);
 	const int rows = g_Patches.Count();
-	const size_t bytes = size.used+rows*sizeof(int)+total_transfer*sizeof(transfer_t);
+	// Limit the persistent geometry key as before. Only the row payload
+	// may extend beyond it; the cache never gets more than 1/5 of
+	// remaining physical or commit headroom even on a large machine.
+	const size_t tableLimit = 4ull*1024*1024*1024;
+	const size_t header = size.used+rows*sizeof(int);
+	const size_t bytes = header+total_transfer*sizeof(transfer_t);
 	MEMORYSTATUSEX mem = {sizeof(mem)};
-	if (!size.ok || bytes>TransferKey::MaxBytes || !GlobalMemoryStatusEx(&mem) ||
+	if (!size.ok || bytes>tableLimit || !GlobalMemoryStatusEx(&mem) ||
 		bytes>mem.ullAvailPhys/5 || bytes>mem.ullAvailPageFile/5)
 	{
 		Msg("Transfer reuse skipped: memory budget.\n");
@@ -85,7 +90,7 @@ void SaveTransferTable()
 	if (!pair->data)
 		return;
 	pair->bytes = bytes;
-	TransferKey key(pair->data,bytes);
+	TransferKey key(pair->data,size.used);
 	key.Inputs(geometry.scene);
 	if (!key.ok || key.used!=size.used)
 	{
@@ -93,15 +98,31 @@ void SaveTransferTable()
 		return;
 	}
 	int *counts = reinterpret_cast<int *>(key.data+key.used);
-	key.used += rows*sizeof(int);
-	for (int i=0; i<rows && key.ok; ++i)
+	byte *next = key.data+header;
+	size_t remaining = total_transfer;
+	for (int i=0; i<rows; ++i)
 	{
-		const CPatch &p = g_Patches[i];
-		counts[i] = p.numtransfers;
-		if (p.numtransfers)
-			key.Bytes(p.transfers,p.numtransfers*sizeof(transfer_t));
+		CPatch &p = g_Patches[i];
+		const int count = p.numtransfers;
+		counts[i] = count;
+		if (!count)
+			continue;
+		if (count<0 || size_t(count)>remaining || !p.transfers)
+		{
+			pair->Clear();
+			return;
+		}
+		size_t n = count*sizeof(transfer_t);
+		memcpy(next,p.transfers,n);
+		next += n;
+		remaining -= count;
+		// The DLL is unloaded between passes, so no CRT pointer may
+		// escape it. Return each row as we populate the launcher's pages.
+		// ReleaseTransferRows will handle any unconsumed suffix.
+		free(p.transfers);
+		p.transfers = NULL;
 	}
-	if (!key.ok || key.used!=bytes)
+	if (remaining)
 	{
 		pair->Clear();
 		return;

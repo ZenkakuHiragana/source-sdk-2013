@@ -183,9 +183,12 @@ With the matching Windows x64 launcher, `-cuda_transfers` can reuse the
 normalized LDR transfer rows in HDR **within one process only**. VRAD
 compares the ray scene, PVS, ordered face/cluster lists, patch geometry,
 windings and sky flags byte for byte before attaching the rows. It never
-reuses light colors or bounce results. The snapshot is in RAM, limited
-to 1280 MiB and one fifth of available physical and commit memory at
-allocation. No sidecar or shared disk cache is created.
+reuses light colors or bounce results. After the last LDR bounce VRAD
+copies and releases one row at a time. The snapshot is in RAM and is
+limited to 4 GiB total (1280 MiB for the input key), and one fifth of
+the remaining physical and commit memory at allocation. The destination
+is committed up front; returning rows can reduce resident duplication,
+but does not guarantee an immediate drop in the process working set. No sidecar or shared disk cache is created.
 
 Different inputs, insufficient memory, an older launcher or a loaded
 `vrad.redirect` module mean ordinary independent calculation. Add

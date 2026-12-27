@@ -2119,8 +2119,6 @@ bool RadWorld_Go()
 				MakeAllScales();
 				if (g_cudaTransfers)
 					EndTransferRays();
-				if (share && !g_bHDR)
-					SaveTransferTable();
 			}
 #else
 			MakeAllScales();
@@ -2129,6 +2127,9 @@ bool RadWorld_Go()
 			// Reuse form factors only. Both modes still bounce their own light.
 			BounceLight ( gpu );
 #ifdef _WIN64
+			// GatherLight has joined. No later consumer reads the row data.
+			if (share && !g_bHDR)
+				SaveTransferTable();
 			if (g_cudaTransfers)
 				ReleaseTransferRows(restored);
 #endif
