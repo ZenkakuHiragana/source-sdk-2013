@@ -2563,7 +2563,11 @@ static void ComputeIlluminationPointAndNormalsSSE( lightinfo_t const& l, FourVec
 //-----------------------------------------------------------------------------
 // Iterates over all lights and computes lighting at up to 4 sample points
 //-----------------------------------------------------------------------------
-static void GatherSampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIdx, int numSamples, const byte *skyVisibility = NULL )
+static void GatherSampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIdx, int numSamples, const byte *skyVisibility = NULL
+#ifdef _WIN64
+	, SkyTerm *term = NULL
+#endif
+	)
 {
 	SSE_sampleLightOutput_t out;
 
@@ -2584,7 +2588,25 @@ static void GatherSampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIdx, i
 		if ( skipLight )
 			continue;
 
-		GatherSampleLightSSE( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread, 0, -1, 0.0f, skyVisibility );
+#ifdef _WIN64
+		const bool ambient = term && dl==gAmbient && dl->light.type==emit_skyambient;
+		if (ambient && g_bHDR)
+		{
+			term->Read(out);
+			InterlockedIncrement(&skyReuse.hits);
+		}
+		else
+#endif
+		{
+			GatherSampleLightSSE( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread, 0, -1, 0.0f, skyVisibility );
+#ifdef _WIN64
+			if (ambient && !g_bHDR && skyVisibility)
+			{
+				term->Save(out,info.m_NormalCount);
+				InterlockedIncrement(&skyReuse.hits);
+			}
+#endif
+		}
 		
 		// Apply the PVS check filter and compute falloff x dot
 		fltx4 fxdot[NUM_BUMP_VECTS + 1];
@@ -3145,8 +3167,10 @@ struct FaceSkyBatch
 	{
 		FourVectors points, normals[NUM_BUMP_VECTS + 1];
 		int start, clusters[4], probe;
+		SkyTerm *term;
 	};
 	Group groups[sky::Chunk];
+	SkyTerm *entries;
 	sky::Probe probes[sky::Chunk];
 	byte masks[sky::Chunk * sky::Directions];
 	int count, numProbes;
@@ -3163,12 +3187,28 @@ struct FaceSkyBatch
 		// Same gate as GatherSampleLightAt4Points. Edge groups contain
 		// duplicate lanes for SSE, but only real samples count for PVS.
 		group.probe = -1;
+		group.term = NULL;
 		for (int i = 0; i < numSamples; ++i)
 		{
 			if (PVSCheck(gAmbient->pvs, group.clusters[i]))
 			{
-				group.probe = numProbes++;
-				MakeSkyProbe(group.points, group.normals[0], probes[group.probe]);
+				sky::Probe &probe=probes[numProbes];
+				MakeSkyProbe(group.points,group.normals[0],probe);
+				if (entries)
+				{
+					SkyTerm &entry=entries[start/4];
+					if (!g_bHDR)
+					{
+						entry.SetProbe(probe,group.normals,info.m_NormalCount);
+						group.term=&entry;
+					}
+					else if (entry.Matches(probe,group.normals,info.m_NormalCount))
+					{
+						group.term=&entry;
+						break;
+					}
+				}
+				group.probe=numProbes++;
 				break;
 			}
 		}
@@ -3184,7 +3224,7 @@ struct FaceSkyBatch
 				info.m_PointNormals[i] = g.normals[i];
 			memcpy(info.m_Clusters, g.clusters, sizeof(g.clusters));
 			const byte *mask = ready && g.probe >= 0 ? masks + g.probe * sky::Directions : NULL;
-			GatherSampleLightAt4Points(info, g.start, min(4, info.m_NumSamples - g.start), mask);
+			GatherSampleLightAt4Points(info, g.start, min(4, info.m_NumSamples - g.start), mask, g.term);
 		}
 		count = numProbes = 0;
 	}
@@ -3251,6 +3291,7 @@ void BuildFacelights (int iThread, int facenum)
 #ifdef _WIN64
 	FaceSkyBatch batch;
 	batch.count = batch.numProbes = 0;
+	batch.entries=skyReuse.ForFace(facenum,numGroups);
 #endif
 	// sample the lights at each sample location
 	for ( int grp = 0; grp < numGroups; ++grp )

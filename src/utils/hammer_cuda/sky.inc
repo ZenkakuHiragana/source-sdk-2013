@@ -2,6 +2,7 @@
 // local BuildFacelights pass, never while the ray scene is being built.
 #include "module.h"
 #include "ray_geometry.h"
+#include "sky_reuse.inc"
 
 namespace
 {
@@ -17,7 +18,7 @@ struct FinalSky
 };
 FinalSky skyGPU = {};
 
-bool UploadSky()
+bool UploadSky(bool reuse)
 {
 	static_assert(NUMVERTEXNORMALS*16==sky::Directions, "Final quality");
 	skyGPU.module = hammer_cuda::LoadCompanion();
@@ -45,6 +46,8 @@ bool UploadSky()
 		}
 		scene.directions = directions;
 		skyGPU.context = create(&scene);
+		if (skyGPU.context && reuse)
+			skyReuse.Begin(scene);
 	}
 	return skyGPU.context != NULL;
 }
@@ -89,7 +92,7 @@ fltx4 SkyFraction(int bits)
 }
 } // namespace
 
-void BeginFinalSky(bool check)
+void BeginFinalSky(bool check, bool reuse)
 {
 	const char *why = NULL;
 	skyGPU.check = check;
@@ -102,7 +105,7 @@ void BeginFinalSky(bool check)
 		why = "texture coverage requires CPU callbacks";
 	else if (num_sky_cameras > 1 && !g_bNoSkyRecurse)
 		why = "multiple sky cameras";
-	else if (!UploadSky())
+	else if (!UploadSky(reuse && !check))
 		why = "companion, memory or device unavailable";
 	if (why)
 	{
@@ -122,6 +125,7 @@ void EndFinalSky()
 		sky::Stats stats = {};
 		bool ok = skyGPU.destroy(skyGPU.context,&stats) && !skyGPU.failed;
 		skyGPU.context = NULL;
+		skyReuse.End(ok && !skyGPU.retried);
 		if (skyGPU.check && (!ok || !stats.packets || skyGPU.retried ||
 			stats.packets != static_cast<unsigned long long>(skyGPU.checked)))
 			Error("CUDA sky check incomplete (failure, skipped packets or CPU retries).\n");

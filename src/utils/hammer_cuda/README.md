@@ -95,8 +95,9 @@ mounted games you use: for example, a missing
 `GarrysMod/sourceengine/content_cstrike.vpk` can leave props out of the
 shadow geometry. A successful exit code alone is not a content check.
 
-Look for `CUDA sky complete:` twice with nonzero packet counts for
-`-both`, and check for warnings. The regular mode uses the CPU if CUDA
+Look for `CUDA sky complete:` twice for `-both`, and check for warnings.
+HDR may trace fewer packets or none if its other packets were reused
+(see `Sky reuse matched:` below). The regular mode uses the CPU if CUDA
 is unavailable, there is no ambient sky light, or this is not local full
 face lighting with 16x sky sampling. Texture shadows and recursion through
 multiple sky cameras also keep their original CPU path. **Do not remove
@@ -124,6 +125,22 @@ count for LDR. For HDR look for either a second completion or
 can exceed the saving. Time the same input with and without just this
 switch. Remove it if it is slower; the CPU path still caches visible faces
 per source cluster.
+
+## Reusing Final sky samples across -both
+
+A matching x64 launcher and `-cuda_sky` let the HDR pass reuse the
+**uncolored** result of ordinary LDR sky integration. VRAD first compares
+the ray scene and sampling directions. Each group of four must then match
+positions, normals (including bump bases) and 3D sky recursion inputs
+exactly. HDR still applies its own PVS, light style and color and computes
+its own adaptive supersamples. Unmatched groups are traced normally.
+
+Look for `Sky reuse saved:` and `Sky reuse matched:`. The optional buffer
+lasts only for this process and uses up to 512 MiB of RAM, also capped at
+one tenth of available physical and commit memory at allocation. As for
+transfers, no cache is shared through a file or with an alternate DLL.
+Use `-no_sky_reuse` to trace all groups independently. `-cuda_sky_check`
+always checks both passes without sky reuse.
 
 ## Reusing patch transfers across -both
 
@@ -237,6 +254,17 @@ python src\utils\hammer_cuda\check_map.py --only vrad --leaf --bin game\bin\x64 
 
 Combine `--leaf` with `--final-sky` and/or `--transfers` only if the map
 can run those stages. The checks do not validate material mounting.
+
+To test the reuse paths, add `--reuse` to a sky and/or transfer check.
+The script keeps a second copy of the same input, runs the requested
+GPU stages without the check switches, requires actual HDR reuse for
+every selected cache and compares the two completed BSPs byte for byte.
+Choose a small, sealed map with a sky light and nonzero indirect transfers.
+A cache miss is safe in normal use but does not pass this test.
+
+```bat
+python src\utils\hammer_cuda\check_map.py --only vrad --final-sky --transfers --leaf --reuse --bin game\bin\x64 --game PATH_TO_MOD PATH_TO_MAP.bsp NEW_OUTPUT_DIR
+```
 
 ## Failure handling
 

@@ -1,70 +1,17 @@
 // Included by vismat.cpp after the patch and displacement enumerators.
-#include "transfer_pair.h"
+#include "scene_key.h"
 
 extern int total_transfer, max_transfer;
 extern qboolean IsSky(dface_t *face);
 
 namespace
 {
-TransferPair *CurrentPair()
+struct TransferKey : SceneKey
 {
-	using GetPair = TransferPair *(*)(int);
-	auto get = reinterpret_cast<GetPair>(GetProcAddress(GetModuleHandleW(NULL),"VradTransferPairV1"));
-	return get ? get(g_bHDR ? 1 : 0) : NULL;
-}
-
-// Enumerate the *inputs*, not a map name, file timestamp or collision-prone
-// digest. Keep size, write and compare paths together. Exclude illumination,
-// reflectivity and bump mapping: they are used only after MakeAllScales.
-struct TransferKey
-{
-	byte *data;
-	size_t capacity, used;
-	bool compare, ok;
-
-	TransferKey(void *buffer = NULL, size_t size = 0, bool reading = false) :
-		data(static_cast<byte *>(buffer)), capacity(size), used(0), compare(reading), ok(true) {}
-
-	void Bytes(const void *src, size_t n)
-	{
-		if (!ok || !n)
-			return;
-		if (!src || n > MaxBytes-used || (data && n > capacity-used))
-		{
-			ok = false;
-			return;
-		}
-		if (data)
-		{
-			if (compare)
-				ok = !memcmp(data+used,src,n);
-			else
-				memcpy(data+used,src,n);
-		}
-		used += n;
-	}
-	template<class T> void Value(const T &v) { Bytes(&v,sizeof(v)); }
-	template<class T> void Array(const T *src, int count)
-	{
-		Value(count);
-		Bytes(src,sizeof(*src)*size_t(count));
-	}
-
-	// Per-process bound. Never let the extra LDR snapshot compete for
-	// the last physical or committed pages, even on a very large map.
-	static constexpr size_t MaxBytes = 1280ull*1024*1024;
-
+	using SceneKey::SceneKey;
 	void Inputs(const sky::Scene &scene)
 	{
-		// Opaque finite rays use this exact tree and primitive order.
-		Value(scene.mins);
-		Value(scene.maxs);
-		Array(scene.nodes,scene.nNodes);
-		Array(scene.indices,scene.nIndices);
-		Value(scene.nTriangles);
-		for (int i=0; i<scene.nTriangles && ok; ++i)
-			Bytes(scene.triangles+i,offsetof(sky::Triangle,flags)); // excludes unused flags and padding
-
+		Geometry(scene);
 		// CollectVisibleFaces and BuildVisLeafs_Cluster: preserve duplicates
 		// and order, which affect the four-wide ray stream.
 		Array(dvisdata,visdatasize);
@@ -114,7 +61,8 @@ struct TransferKey
 
 void SaveTransferTable()
 {
-	TransferPair *pair = CurrentPair();
+	BothPass *both = CurrentPair();
+	PassBuffer *pair = both ? &both->transfers : NULL;
 	if (!pair || !pass.complete || total_transfer<=0)
 		return;
 	pair->Clear();
@@ -163,7 +111,8 @@ void SaveTransferTable()
 
 bool RestoreTransferTable()
 {
-	TransferPair *pair = CurrentPair();
+	BothPass *both = CurrentPair();
+	PassBuffer *pair = both ? &both->transfers : NULL;
 	if (!pair || !pair->data)
 		return false;
 	RayGeometry geometry;
@@ -218,5 +167,5 @@ void ReleaseTransferRows(bool restored)
 		p.transfers = NULL;
 	}
 	if (restored)
-		CurrentPair()->Clear();
+		CurrentPair()->transfers.Clear();
 }

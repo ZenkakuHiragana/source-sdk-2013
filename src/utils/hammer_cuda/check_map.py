@@ -63,6 +63,53 @@ def run(tool, options, args):
         print(f"Verified {sum(counts)} bounces across LDR and HDR")
 
 
+def check_reuse(options, args):
+    # The normal *_check modes deliberately bypass their own reuse path.
+    # Re-run the same input without checks and require evidence of real hits.
+    output = args.output / "reuse"
+    flags = []
+    if args.final_sky:
+        flags.append("-cuda_sky")
+    if args.transfers:
+        flags.append("-cuda_transfers")
+    if args.leaf:
+        flags.append("-cuda_leaf")
+    command = [str(args.bin / "vrad.exe"), *flags, "-threads", str(args.threads),
+               "-game", str(args.game), *options, args.bsp.name]
+    log = output / "vrad.txt"
+    print(f"Checking reuse against the independent passes; log: {log}", flush=True)
+    with log.open("xb") as stream:
+        subprocess.run(command, cwd=output, stdout=stream, stderr=subprocess.STDOUT, check=True)
+    data = log.read_bytes()
+    reference = (args.output / "vrad.txt").read_bytes()
+    if b"Error! Unable to load model " in data or data.count(b"elapsed") != 2:
+        raise RuntimeError(f"Incomplete VRAD build or missing model: {log}")
+    if args.final_sky:
+        hits = re.findall(rb"Sky reuse matched: ([1-9][0-9]*) packets", data)
+        traced = re.findall(rb"CUDA sky complete: ([0-9]+) packets, [0-9]+ batches, 0 CPU retries\.", data)
+        expected = re.findall(rb"CUDA sky verified: ([0-9]+) packets", reference)
+        if (len(hits) != 1 or len(traced) != 2 or traced[0] != expected[0] or
+                int(traced[1]) + int(hits[0]) != int(expected[1])):
+            raise RuntimeError(f"Missing HDR sky reuse or packet count mismatch: {log}")
+        print(f"Reused {int(hits[0])} HDR sky packets")
+    if args.transfers:
+        saved = re.findall(rb"Transfer reuse saved: ([1-9][0-9]*) entries", data)
+        hits = re.findall(rb"Transfer reuse matched: ([1-9][0-9]*) entries", data)
+        traced = re.findall(rb"CUDA transfers complete: ([1-9][0-9]*) rays", data)
+        expected = re.findall(rb"CUDA transfers verified: ([1-9][0-9]*) rays", reference)
+        if len(hits) != 1 or saved != hits or len(traced) != 1 or traced * 2 != expected:
+            raise RuntimeError(f"Missing transfer reuse or ray count mismatch: {log}")
+        print(f"Reused {int(hits[0])} HDR transfers")
+    if args.leaf:
+        traced = re.findall(rb"CUDA leaf complete: ([1-9][0-9]*) rays, [0-9]+ with displacement visits, 0 CPU retries\.", data)
+        expected = re.findall(rb"CUDA leaf verified: ([1-9][0-9]*) rays", reference)
+        if traced != expected:
+            raise RuntimeError(f"Leaf ambient count mismatch or fallback: {log}")
+    if (output / args.bsp.name).read_bytes() != (args.output / args.bsp.name).read_bytes():
+        raise RuntimeError(f"Reused BSP differs from independent checks: {log}")
+    print("Reused and independently checked BSPs match byte for byte")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", required=True, type=Path, help="x64 compiler directory")
@@ -76,10 +123,14 @@ def main():
                         help="check transfer rays instead of bounces; combine with --final-sky to check both")
     parser.add_argument("--leaf", action="store_true",
                         help="check Final leaf ambient hits instead of bounces; can combine with sky or transfers")
+    parser.add_argument("--reuse", action="store_true",
+                        help="also require cache hits and byte-identical VRAD output from a second copy")
     parser.add_argument("--only", choices=("vvis", "vrad"))
     parser.add_argument("bsp", type=Path, help="input BSP (needs matching PRT for VVIS)")
     parser.add_argument("output", type=Path, help="new, non-existing directory for copies and logs")
     args = parser.parse_args()
+    if args.reuse and not (args.final_sky or args.transfers):
+        parser.error("--reuse requires --final-sky or --transfers")
     if args.leaf and args.only == "vvis":
         parser.error("--leaf requires VRAD")
     if args.transfers and args.only == "vvis":
@@ -106,7 +157,13 @@ def main():
             options.append("-final")
         if args.gmod_lights:
             options.append("-gmod_lights")
+        if args.reuse:
+            other = args.output / "reuse"
+            other.mkdir()
+            shutil.copyfile(args.output / args.bsp.name, other / args.bsp.name)
         run("vrad", options, args)
+        if args.reuse:
+            check_reuse(options, args)
 
 
 if __name__ == "__main__":

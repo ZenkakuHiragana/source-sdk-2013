@@ -1564,7 +1564,7 @@ static void ReceiverNormals( CPatch *patch, Vector *normals )
 
 #include "../hammer_cuda/vrad_cuda.inc"
 #ifdef _WIN64
-static bool g_cudaSky, g_checkSky;
+static bool g_cudaSky, g_checkSky, g_noSkyReuse;
 static bool g_cudaTransfers, g_checkTransfers, g_noTransferReuse;
 bool RestoreTransferTable();
 void SaveTransferTable();
@@ -1572,7 +1572,7 @@ void ReleaseTransferRows(bool restored);
 extern bool g_cudaLeaf, g_checkLeaf;
 void BeginTransferRays(bool check);
 void EndTransferRays();
-void BeginFinalSky(bool check);
+void BeginFinalSky(bool check, bool reuse);
 void EndFinalSky();
 #endif
 
@@ -2061,7 +2061,7 @@ bool RadWorld_Go()
 		if (g_cudaSky)
 		{
 			gpu.Wait();
-			BeginFinalSky(g_checkSky);
+			BeginFinalSky(g_checkSky, !g_noSkyReuse);
 		}
 #endif
 		RunThreadsOnIndividual (numfaces, true, BuildFacelights);
@@ -2443,7 +2443,7 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 	*onlydetail = false;
 	g_bGModLights = false;
 #ifdef _WIN64
-	g_cudaSky = g_checkSky = false;
+	g_cudaSky = g_checkSky = g_noSkyReuse = false;
 	g_cudaTransfers = g_checkTransfers = g_noTransferReuse = false;
 	g_cudaLeaf = g_checkLeaf = false;
 #endif
@@ -2461,6 +2461,11 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 			g_cudaLeaf = true;
 			if ( !Q_stricmp(argv[i],"-cuda_leaf_check") )
 				g_checkLeaf = true;
+			continue;
+		}
+		if ( !Q_stricmp(argv[i],"-no_sky_reuse") )
+		{
+			g_noSkyReuse = true;
 			continue;
 		}
 		if ( !Q_stricmp(argv[i],"-no_transfer_reuse") )
@@ -2930,6 +2935,7 @@ void PrintUsage( int argc, char **argv )
 #ifdef _WIN64
 		"  -cuda_leaf      : Trace leaf ambient BSP rays on CUDA.\n"
 		"  -cuda_leaf_check: Compare each leaf hit and luxel with the CPU.\n"
+		"  -no_sky_reuse  : Recompute all ambient sky probes for -both.\n"
 		"  -no_transfer_reuse : Build independent transfer tables for -both.\n"
 		"  -cuda_transfers : Trace patch-to-patch visibility on CUDA.\n"
 		"  -cuda_transfers_check : Compare every transfer ray with the CPU.\n"

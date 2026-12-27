@@ -2,15 +2,15 @@
 
 // Process-private storage for one -both invocation. The launcher outlives
 // both DLL loads. Entries contain neither DLL pointers nor heap allocations.
-struct TransferPair
+struct PassBuffer
 {
 	void *data = nullptr;
 	size_t bytes = 0;
 
-	TransferPair() = default;
-	TransferPair(const TransferPair &) = delete;
-	TransferPair &operator=(const TransferPair &) = delete;
-	~TransferPair() { Clear(); }
+	PassBuffer() = default;
+	PassBuffer(const PassBuffer &) = delete;
+	PassBuffer &operator=(const PassBuffer &) = delete;
+	~PassBuffer() { Clear(); }
 
 	void Clear()
 	{
@@ -19,4 +19,9 @@ struct TransferPair
 		data = nullptr;
 		bytes = 0;
 	}
+};
+
+struct BothPass
+{
+	PassBuffer transfers, sky;
 };

@@ -14,13 +14,13 @@
 #include "tier0/icommandline.h"
 
 #ifdef _WIN64
-#include "../hammer_cuda/transfer_pair.h"
+#include "../hammer_cuda/both_pass.h"
 
 // VRAD unloads its DLL between LDR and HDR. Lend the two passes a private
 // slot without extending IVRadDLL or exposing an address on the command line.
-static TransferPair *s_pair;
+static BothPass *s_pair;
 static int s_pass;
-extern "C" __declspec(dllexport) TransferPair *VradTransferPairV1(int pass)
+extern "C" __declspec(dllexport) BothPass *VradBothPassV1(int pass)
 {
 	return pass == s_pass ? s_pair : NULL;
 }
@@ -110,7 +110,7 @@ int main(int argc, char* argv[])
 	}
 
 #ifdef _WIN64
-	TransferPair pair;
+	BothPass pair;
 	const bool share = both_arg && !pModule; // never share across vrad.redirect
 #endif
 	int returnValue = 0;
@@ -161,7 +161,10 @@ int main(int argc, char* argv[])
 #ifdef _WIN64
 		s_pair = NULL;
 		if (returnValue)
-			pair.Clear();
+		{
+			pair.transfers.Clear();
+			pair.sky.Clear();
+		}
 #endif
 		Sys_UnloadModule( pModule );
 		pModule=0;
