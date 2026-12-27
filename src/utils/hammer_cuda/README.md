@@ -61,7 +61,12 @@ Start with the game's own VRAD. For separate tests of this SDK's VRAD,
 `-gmod_lights` enables `light_directional` on both CPU and GPU builds.
 Each is an additional sun using the sky visibility test and its own
 `SunSpreadAngle`. It does not create a sky ambient light or consume the
-map's `light_environment` slot. This switch is independent of `-cuda`.
+map's `light_environment` slot. The switch also matches the observed
+GMod sun response on bump-lit materials: for each of the three bump
+directions, use the positive cosine d weighted by (1+d)/2, then apply
+the visible fraction of the sun. This is a fit to GMod reference
+compiles, not a guarantee of exact output. It does not change the
+flat lightmap or ambient sky calculation. It is independent of `-cuda`.
 
 **This is not a full GMod compatibility mode.** The stock SDK normally
 resolves relative search paths from the installation containing the tools,

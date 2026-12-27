@@ -1752,6 +1752,14 @@ void GatherSampleSkyLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, i
 		else
 		{
 			out.m_flDot[i] = NegSIMD( pNormals[i] * dl->light.normal );
+			if (g_bGModLights)
+			{
+				// GMod sun-only reference maps match d*(1+d)/2 for the
+				// three bump bases. Apply it before the visibility fraction,
+				// not to the flat lightmap, penumbra or ambient sky.
+				fltx4 d = MaxSIMD(out.m_flDot[i],Four_Zeros);
+				out.m_flDot[i] = MulSIMD(d,MulSIMD(AddSIMD(d,Four_Ones),ReplicateX4(0.5f)));
+			}
 			out.m_flDot[i] = MulSIMD( out.m_flDot[i], seeAmount );
 		}
 	}
