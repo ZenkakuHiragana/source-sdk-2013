@@ -1,4 +1,4 @@
-"""Run the ordered VVIS check and/or per-bounce VRAD check on a private BSP copy."""
+"""Run the ordered VVIS and/or VRAD bounce or Final sky checks on a private BSP copy."""
 import argparse
 from pathlib import Path
 import re
@@ -8,7 +8,9 @@ import subprocess
 
 def run(tool, options, args):
     log = args.output / (tool + ".txt")
-    command = [str(args.bin / (tool + ".exe")), "-cuda_check", "-threads", str(args.threads),
+    sky = tool == "vrad" and args.final_sky
+    flag = "-cuda_sky_check" if sky else "-cuda_check"
+    command = [str(args.bin / (tool + ".exe")), flag, "-threads", str(args.threads),
                "-game", str(args.game), *options, args.bsp.name]
     print(f"Running {tool}; log: {log}", flush=True)
     with log.open("xb") as stream:
@@ -23,6 +25,12 @@ def run(tool, options, args):
         # VRAD can exit successfully even if a prop was absent from both solves.
         if b"Error! Unable to load model " in data:
             raise RuntimeError(f"Missing model: check the mod search paths in {log}")
+        if sky:
+            packets = re.findall(rb"CUDA sky verified: ([1-9][0-9]*) packets, [1-9][0-9]* batches, 0 CPU retries\.", data)
+            if len(packets) != 2:
+                raise RuntimeError(f"Expected two verified Final sky passes (-both): {log}")
+            print(f"Verified {sum(map(int, packets))} sky packets across LDR and HDR")
+            return
         counts = []
         for part in data.split(b"CUDA transfer table ready:")[1:]:
             verified = re.findall(rb"CUDA verified bounce ([0-9]+)", part)
@@ -41,10 +49,14 @@ def main():
     parser.add_argument("--threads", type=int, choices=range(1, 17), default=16)
     parser.add_argument("--gmod-lights", action="store_true",
                         help="enable VRAD light_directional entities (does not mount game assets)")
+    parser.add_argument("--final-sky", action="store_true",
+                        help="check -both -final sky visibility instead of bounces (needs light_environment)")
     parser.add_argument("--only", choices=("vvis", "vrad"))
     parser.add_argument("bsp", type=Path, help="input BSP (needs matching PRT for VVIS)")
     parser.add_argument("output", type=Path, help="new, non-existing directory for copies and logs")
     args = parser.parse_args()
+    if args.final_sky and args.only == "vvis":
+        parser.error("--final-sky requires VRAD")
     if args.gmod_lights and args.only == "vvis":
         parser.error("--gmod-lights requires VRAD")
     args.bin = args.bin.resolve(strict=True)
@@ -61,6 +73,8 @@ def main():
         run("vvis", [], args)
     if args.only != "vvis":
         options = ["-both"]
+        if args.final_sky:
+            options.append("-final")
         if args.gmod_lights:
             options.append("-gmod_lights")
         run("vrad", options, args)

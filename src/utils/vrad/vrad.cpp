@@ -1563,6 +1563,11 @@ static void ReceiverNormals( CPatch *patch, Vector *normals )
 }
 
 #include "../hammer_cuda/vrad_cuda.inc"
+#ifdef _WIN64
+static bool g_cudaSky, g_checkSky;
+void BeginFinalSky(bool check);
+void EndFinalSky();
+#endif
 
 void GatherLight (int threadnum, void *pUserData)
 {
@@ -2045,7 +2050,18 @@ bool RadWorld_Go()
 	else 
 #endif
 	{
+#ifdef _WIN64
+		if (g_cudaSky)
+		{
+			gpu.Wait();
+			BeginFinalSky(g_checkSky);
+		}
+#endif
 		RunThreadsOnIndividual (numfaces, true, BuildFacelights);
+#ifdef _WIN64
+		if (g_cudaSky)
+			EndFinalSky();
+#endif
 	}
 
 	// Was the process interrupted?
@@ -2397,6 +2413,9 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 {
 	*onlydetail = false;
 	g_bGModLights = false;
+#ifdef _WIN64
+	g_cudaSky = g_checkSky = false;
+#endif
 
 	int mapArg = -1;
 
@@ -2406,6 +2425,13 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 	for( i=1 ; i<argc ; i++ )
 	{
 #ifdef _WIN64
+		if ( !Q_stricmp(argv[i],"-cuda_sky") || !Q_stricmp(argv[i],"-cuda_sky_check") )
+		{
+			g_cudaSky = true;
+			if ( !Q_stricmp(argv[i],"-cuda_sky_check") )
+				g_checkSky = true;
+			continue;
+		}
 		if ( !Q_stricmp( argv[i], "-cuda" ) || !Q_stricmp( argv[i], "-cuda_check" ) )
 		{
 			g_useCudaBounces = true;
@@ -2852,6 +2878,8 @@ void PrintUsage( int argc, char **argv )
 		"\n"
 		"  -v (or -verbose): Turn on verbose output.\n"
 #ifdef _WIN64
+		"  -cuda_sky       : Accelerate -final ambient sky visibility on CUDA.\n"
+		"  -cuda_sky_check : Verify sky visibility against CPU; requires -final.\n"
 		"  -cuda           : Experimental CUDA indirect light gathering.\n"
 		"  -cuda_check     : Also verify each CUDA gather against the CPU.\n"
 #endif
@@ -2967,6 +2995,15 @@ int RunVRAD( int argc, char **argv )
 		DeleteCmdLine( argc, argv );
 		CmdLib_Exit( 1 );
 	}
+
+#ifdef _WIN64
+	if (g_checkSky && (onlydetail || g_bOnlyStaticProps
+#ifdef MPI
+		|| g_bUseMPI
+#endif
+		))
+		Error("CUDA sky check requires local face lighting.\n");
+#endif
 
 	// Initialize the filesystem, so additional commandline options can be loaded
 	Q_StripExtension( argv[ i ], source, sizeof( source ) );

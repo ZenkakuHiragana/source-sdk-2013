@@ -1757,11 +1757,15 @@ void GatherSampleSkyLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, i
 	}
 }
 
+#ifdef _WIN64
+#include "../hammer_cuda/sky.inc"
+#endif
+
 // Helper function - gathers light from ambient sky light
 void GatherSampleAmbientSkySSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
 							   FourVectors const& pos, FourVectors *pNormals, int normalCount, int iThread,
 							   int nLFlags, int static_prop_index_to_ignore,
-							   float flEpsilon )
+							   float flEpsilon, const byte *skyVisibility )
 {
 
 	bool bIgnoreNormals = ( nLFlags & GATHERLFLAGS_IGNORE_NORMALS ) != 0;
@@ -1785,10 +1789,31 @@ void GatherSampleAmbientSkySSE( SSE_sampleLightOutput_t &out, directlight_t *dl,
 	else
 		nsky_samples *= g_flSkySampleScale;
 
+#ifdef _WIN64
+	byte single[sky::Directions];
+	const bool eligible = skyGPU.context && nsky_samples == sky::Directions && !bIgnoreNormals &&
+		flEpsilon == 0.f && static_prop_index_to_ignore == -1;
+	const byte *masks = eligible ? skyVisibility : NULL;
+	if (eligible && !masks)
+	{
+		// Adaptive supersamples are chosen after the regular pass.
+		sky::Probe probe;
+		MakeSkyProbe(pos, pNormals[0], probe);
+		if (SkyMasks(&probe, 1, single))
+			masks = single;
+	}
+	const bool useSky = masks != NULL;
+#endif
+
 	for (int j = 0; j < nsky_samples; j++)
 	{
 		FourVectors anorm;
-		anorm.DuplicateVector( sampler.NextValue() );
+#ifdef _WIN64
+		if (useSky && !skyGPU.check)
+			anorm.DuplicateVector(skyGPU.normals[j]);
+		else
+#endif
+			anorm.DuplicateVector( sampler.NextValue() );
 
 		if ( bIgnoreNormals )
 			dots[0] = ReplicateX4( CONSTANT_DOT );
@@ -1799,7 +1824,13 @@ void GatherSampleAmbientSkySSE( SSE_sampleLightOutput_t &out, directlight_t *dl,
 
 		// No possibility of anybody getting lit
 		if ( !TestSignSIMD( validity ) )
+		{
+#ifdef _WIN64
+			if (useSky && skyGPU.check && masks[j] != sky::Skipped)
+				Error("CUDA sky: validity mismatch at face %d direction %d.\n",facenum,j);
+#endif
 			continue;
+		}
 
 		dots[0] = AndSIMD( validity, dots[0] );
 		sumdot = AddSIMD( dots[0], sumdot );
@@ -1816,17 +1847,33 @@ void GatherSampleAmbientSkySSE( SSE_sampleLightOutput_t &out, directlight_t *dl,
 			possibleHitCount[i] = AddSIMD( AndSIMD( AndSIMD( validity, validity2 ), Four_Ones ), possibleHitCount[i] );
 		}
 
-		// search back to see if we can hit a sky brush
-		FourVectors delta = anorm;
-		delta *= -MAX_TRACE_LENGTH;
-		delta += pos;
-		FourVectors surfacePos = pos;
-		FourVectors offset = anorm;
-		offset *= -flEpsilon;
-		surfacePos -= offset;
-
 		fltx4 fractionVisible = Four_Ones;
-		TestLine_DoesHitSky( surfacePos, delta, &fractionVisible, true, static_prop_index_to_ignore );
+#ifdef _WIN64
+		if (useSky && masks[j] < sky::Retry && !skyGPU.check)
+			fractionVisible = SkyFraction(masks[j]);
+		else
+#endif
+		{
+			// search back to see if we can hit a sky brush
+			FourVectors delta = anorm;
+			delta *= -MAX_TRACE_LENGTH;
+			delta += pos;
+			FourVectors surfacePos = pos;
+			FourVectors offset = anorm;
+			offset *= -flEpsilon;
+			surfacePos -= offset;
+			TestLine_DoesHitSky( surfacePos, delta, &fractionVisible, true, static_prop_index_to_ignore );
+#ifdef _WIN64
+			if (useSky)
+			{
+				int cpu = TestSignSIMD(CmpEqSIMD(fractionVisible,Four_Ones));
+				if (masks[j] >= sky::Retry)
+					InterlockedIncrement(&skyGPU.retried);
+				if (skyGPU.check && cpu != masks[j])
+					Error("CUDA sky mismatch: face %d dir %d CPU=%d GPU=%d.\n",facenum,j,cpu,int(masks[j]));
+			}
+#endif
+		}
 		for ( int i = 0; i < normalCount; i++ )
 		{
 			fltx4 addedAmount = MulSIMD( fractionVisible, dots[i] );
@@ -1835,6 +1882,10 @@ void GatherSampleAmbientSkySSE( SSE_sampleLightOutput_t &out, directlight_t *dl,
 
 	}
 
+#ifdef _WIN64
+	if (useSky && skyGPU.check)
+		InterlockedIncrement(&skyGPU.checked);
+#endif
 	out.m_flFalloff = Four_Ones;
 	for ( int i = 0; i < normalCount; i++ )
 	{
@@ -2020,7 +2071,7 @@ void GatherSampleLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int 
 					   FourVectors const& pos, FourVectors *pNormals, int normalCount, int iThread,
 					   int nLFlags,
 					   int static_prop_index_to_ignore,
-					   float flEpsilon )
+					   float flEpsilon, const byte *skyVisibility )
 {
 	for ( int b = 0; b < normalCount; b++ )
 		out.m_flDot[b] = Four_Zeros;
@@ -2037,7 +2088,7 @@ void GatherSampleLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int 
 		break;
 	case emit_skyambient:
 		GatherSampleAmbientSkySSE( out, dl, facenum, pos, pNormals, normalCount,
-		                           iThread, nLFlags, static_prop_index_to_ignore, flEpsilon );
+		                           iThread, nLFlags, static_prop_index_to_ignore, flEpsilon, skyVisibility );
 		break;
 	case emit_point:
 	case emit_surface:
@@ -2504,7 +2555,7 @@ static void ComputeIlluminationPointAndNormalsSSE( lightinfo_t const& l, FourVec
 //-----------------------------------------------------------------------------
 // Iterates over all lights and computes lighting at up to 4 sample points
 //-----------------------------------------------------------------------------
-static void GatherSampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIdx, int numSamples )
+static void GatherSampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIdx, int numSamples, const byte *skyVisibility = NULL )
 {
 	SSE_sampleLightOutput_t out;
 
@@ -2525,7 +2576,7 @@ static void GatherSampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIdx, i
 		if ( skipLight )
 			continue;
 
-		GatherSampleLightSSE( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread );
+		GatherSampleLightSSE( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread, 0, -1, 0.0f, skyVisibility );
 		
 		// Apply the PVS check filter and compute falloff x dot
 		fltx4 fxdot[NUM_BUMP_VECTS + 1];
@@ -3077,6 +3128,61 @@ static void InitSampleInfo( lightinfo_t const& l, int iThread, SSE_SampleInfo_t&
 	}
 }
 
+#ifdef _WIN64
+// Preserve the order of all lights and the original groups of four. Only
+// independent positions and normals are prepared ahead of the light loop.
+struct FaceSkyBatch
+{
+	struct Group
+	{
+		FourVectors points, normals[NUM_BUMP_VECTS + 1];
+		int start, clusters[4], probe;
+	};
+	Group groups[sky::Chunk];
+	sky::Probe probes[sky::Chunk];
+	byte masks[sky::Chunk * sky::Directions];
+	int count, numProbes;
+
+	void Add(SSE_SampleInfo_t &info, int start, int numSamples, bool last)
+	{
+		Group &group = groups[count++];
+		group.start = start;
+		group.points = info.m_Points;
+		for (int i = 0; i < info.m_NormalCount; ++i)
+			group.normals[i] = info.m_PointNormals[i];
+		memcpy(group.clusters, info.m_Clusters, sizeof(group.clusters));
+
+		// Same gate as GatherSampleLightAt4Points. Edge groups contain
+		// duplicate lanes for SSE, but only real samples count for PVS.
+		group.probe = -1;
+		for (int i = 0; i < numSamples; ++i)
+		{
+			if (PVSCheck(gAmbient->pvs, group.clusters[i]))
+			{
+				group.probe = numProbes++;
+				MakeSkyProbe(group.points, group.normals[0], probes[group.probe]);
+				break;
+			}
+		}
+		if (count < sky::Chunk && !last)
+			return;
+
+		bool ready = numProbes && SkyMasks(probes, numProbes, masks);
+		for (int j = 0; j < count; ++j)
+		{
+			const Group &g = groups[j];
+			info.m_Points = g.points;
+			for (int i = 0; i < info.m_NormalCount; ++i)
+				info.m_PointNormals[i] = g.normals[i];
+			memcpy(info.m_Clusters, g.clusters, sizeof(g.clusters));
+			const byte *mask = ready && g.probe >= 0 ? masks + g.probe * sky::Directions : NULL;
+			GatherSampleLightAt4Points(info, g.start, min(4, info.m_NumSamples - g.start), mask);
+		}
+		count = numProbes = 0;
+	}
+};
+#endif
+
 void BuildFacelights (int iThread, int facenum)
 {
 	int	i, j;
@@ -3134,6 +3240,10 @@ void BuildFacelights (int iThread, int facenum)
 	f->styles[0] = 0;
 	AllocateLightstyleSamples( fl, 0, sampleInfo.m_NormalCount );
 
+#ifdef _WIN64
+	FaceSkyBatch batch;
+	batch.count = batch.numProbes = 0;
+#endif
 	// sample the lights at each sample location
 	for ( int grp = 0; grp < numGroups; ++grp )
 	{
@@ -3163,7 +3273,12 @@ void BuildFacelights (int iThread, int facenum)
 		}
 
 		// Iterate over all the lights and add their contribution to this group of spots
-		GatherSampleLightAt4Points( sampleInfo, nSample, numSamples );
+#ifdef _WIN64
+		if (skyGPU.context)
+			batch.Add(sampleInfo, nSample, numSamples, grp + 1 == numGroups);
+		else
+#endif
+			GatherSampleLightAt4Points( sampleInfo, nSample, numSamples );
 	}
 	
 	// Tell the incremental light manager that we're done with this face.

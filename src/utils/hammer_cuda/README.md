@@ -74,13 +74,43 @@ matching CUDA and CPU bounces cannot validate content common to both.
 Use `--gmod-lights` with the smoke test below to pass the VRAD switch.
 The test treats an unavailable model reported by VRAD as a failure.
 
+## Final sky lighting (VRAD, Windows x64)
+
+For a map with a `light_environment`, keep your full-quality options and
+add `-cuda_sky` to the **VRAD** command. This is independent of the bounce
+switch (`-cuda`). For example, in a duplicated Hammer Expert configuration:
+
+```text
+-both -final -cuda_sky -game "$gamedir" "$path\$file"
+```
+
+For a separate GMod installation, replace `"$gamedir"` with the absolute
+path of the private profile above and add `-gmod_lights`. Include the
+mounted games you use: for example, a missing
+`GarrysMod/sourceengine/content_cstrike.vpk` can leave props out of the
+shadow geometry. A successful exit code alone is not a content check.
+
+Look for `CUDA sky complete:` twice with nonzero packet counts for
+`-both`, and check for warnings. The regular mode uses the CPU if CUDA
+is unavailable, there is no ambient sky light, or this is not local full
+face lighting with 16x sky sampling. Texture shadows and recursion through
+multiple sky cameras also keep their original CPU path. **Do not remove
+quality flags just to enable acceleration.** The switch does not accelerate
+`-onlydetail`, `-onlystaticprops` or distributed lighting.
+
 ## What is accelerated
 
 - **VVIS**: the full PortalFlow search. BasePortalVis, sorting, cluster merge,
   cross-checking and compression stay on the CPU. Fast VIS and trace mode
   do not use this search. Polygons with more than 31 vertices use the CPU.
-- **VRAD**: gathering indirect light for each bounce, not direct lighting,
-  ray tracing, transfer construction, leaf ambient lighting or static props.
+- **VRAD, `-cuda_sky`**: ambient sky visibility during BuildFacelights.
+  The CPU supplies the original kd-tree, triangles and 2,592 directions.
+  A packet holds four sample positions. Four CUDA lanes traverse the tree
+  together, matching the SDK's packet-wide pruning and sky recursion.
+  VRAD still chooses adaptive samples, filters lights and accumulates
+  in the original order. Sun, point and spot lights, transfer construction,
+  leaf ambient lighting and static props are not accelerated by this option.
+- **VRAD, `-cuda`**: gathering indirect light for each bounce.
   Direction factors are computed once on the CPU using SDK normalization.
   The GPU sums in original transfer order. The CPU still propagates light
   through the patch hierarchy and decides when to stop. Most useful for
@@ -105,6 +135,18 @@ Check the exit code and log; do not accept a fallback as a GPU measurement.
   with transfers. A successful comparison does not imply that two separate
   multithreaded VRAD builds produce byte-identical BSPs.
 
+For sky visibility, replace `-cuda_sky` with `-cuda_sky_check`. This
+repeats the SDK sky tests for the same four positions, including adaptive
+supersamples, and compares the four visibility bits or the all-skipped
+decision for every direction. An unsupported pass, no packets, a mismatch
+or a CPU retry fails this check. It tests neither unrelated lighting stages
+nor compatibility with another game's VRAD. To check an existing VIS
+result on a **new copy**, without re-running VVIS or checking bounces:
+
+```bat
+python src\utils\hammer_cuda\check_map.py --only vrad --final-sky --bin game\bin\x64 --game PATH_TO_MOD PATH_TO_MAP.bsp NEW_OUTPUT_DIR
+```
+
 ## Failure handling
 
 Each VVIS path keeps its own source, aperture and candidate mask. A batch
@@ -113,7 +155,10 @@ retains a path witness; the host validates the unresolved dependencies in
 order. At the first unverified row the uncommitted suffix is replayed.
 Capacity pressure splits batches; single roots use a stack of tiles. No
 overflowed queue is accepted as a completed result. On failure the entire
-GPU result is discarded before CPU PortalFlow runs. VRAD recomputes a
+GPU result is discarded before CPU PortalFlow runs. VRAD retries individual
+sky tests on the CPU for out-of-range inputs or traversal depth. If a GPU
+batch fails, waiting workers and later requests revert to the CPU; results
+from the failed batch are never used. VRAD also recomputes a
 failed gather on CPU and stays on CPU for subsequent bounces. In check
 mode an unavailable GPU result is an error, not a successful verification.
 
