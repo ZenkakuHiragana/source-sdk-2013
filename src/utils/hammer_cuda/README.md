@@ -22,23 +22,40 @@ use their CPU paths. No engine, BSP format or Hammer changes are required.
 3. Start from a **copy** of a BSP and its matching PRT. Both tools update the
    BSP in place. Use the same game content and options as your CPU build:
    ```bat
-   vvis.exe -cuda -game "PATH_TO_MOD" "PATH_TO_MAP.bsp"
-   vrad.exe -cuda -both -game "PATH_TO_MOD" "PATH_TO_MAP.bsp"
+   vvis.exe -cuda_auto -game "PATH_TO_MOD" "PATH_TO_MAP.bsp"
+   vrad.exe -cuda_auto -both -final -game "PATH_TO_MOD" "PATH_TO_MAP.bsp"
    ```
-   In Hammer Expert mode use the private executables and add `-cuda` to
-   only the stages you want. Keep all your existing arguments. For small
-   maps startup and host/device copies may cost more than CPU computation.
+   Keep your normal game, lighting and quality settings. Startup and
+   host/device copies can cost more than CPU computation on small maps.
 
-## Everyday Hammer use (VVIS only)
+## Everyday Hammer use
 
-Duplicate a full-VIS Expert configuration. Leave VBSP, VRAD and the
-original configuration unchanged. For the VIS step use the absolute
-path to the private **vvis.exe** and prepend `-cuda_auto` to the normal
-arguments. For example, with the standard Hammer variables:
+Duplicate a full compilation config in Expert mode. Keep VBSP as-is.
+Select matching private VVIS and VRAD executables and prepend
+`-cuda_auto` to each tool's existing parameters. Example for Full VIS
+and both LDR/HDR Final lighting:
 
 ```text
--cuda_auto -game "$gamedir" "$path\$file"
+VVIS: -cuda_auto -game "$gamedir" "$path\$file"
+VRAD: -cuda_auto -both -final -game "$gamedir" "$path\$file"
 ```
+
+For GMod, add `-gmod_lights` to VRAD separately and supply a game
+directory that can resolve the map's models and materials. The auto
+flag never selects a game, changes quality, or enables the experimental
+`-cuda` bounce solver.
+
+### VRAD
+
+On local full Final jobs this requests `-cuda_sky`, `-cuda_transfers`
+and `-cuda_leaf`. It requests sky only at the supported sample scale without
+fast mode or texture coverage. Leaf-only jobs do not request face or
+transfer work. The normal per-stage availability checks and CPU fallbacks
+still apply. Unlike VVIS this is not a size threshold. To select fewer
+stages, replace auto with the desired individual switches. Explicit
+checks and `-no_sky_reuse` / `-no_transfer_reuse` still apply in any order.
+
+### VVIS
 
 This uses the same full visibility search, **not** `-fast`. After the
 CPU flood pass, VVIS sums the number of candidate targets across all
@@ -53,7 +70,7 @@ Use `-cuda` to force a GPU attempt regardless of size; `-cuda_check`
 takes precedence over both options. Neither automatic nor forced CUDA
 changes a fast or trace job into full VIS. Remove the switches to use
 the SDK CPU path or select your original configuration to restore the
-game's toolchain. Do not pass `-cuda_auto` to VRAD.
+game's toolchain.
 
 ## Garry's Mod lighting (optional, experimental)
 
@@ -266,7 +283,8 @@ can run those stages. The checks do not validate material mounting.
 
 To test the reuse paths, add `--reuse` to a sky and/or transfer check.
 The script keeps a second copy of the same input, runs the requested
-GPU stages without the check switches, requires actual HDR reuse for
+GPU stages without the check switches (via `-cuda_auto` when all three
+are selected), requires actual HDR reuse for
 every selected cache and compares the two completed BSPs byte for byte.
 Choose a small, sealed map with a sky light and nonzero indirect transfers.
 A cache miss is safe in normal use but does not pass this test.

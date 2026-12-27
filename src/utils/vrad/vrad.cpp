@@ -2446,6 +2446,7 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 	g_cudaSky = g_checkSky = g_noSkyReuse = false;
 	g_cudaTransfers = g_checkTransfers = g_noTransferReuse = false;
 	g_cudaLeaf = g_checkLeaf = false;
+	bool autoCuda = false;
 #endif
 
 	int mapArg = -1;
@@ -2456,6 +2457,11 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 	for( i=1 ; i<argc ; i++ )
 	{
 #ifdef _WIN64
+		if ( !Q_stricmp(argv[i],"-cuda_auto") )
+		{
+			autoCuda = true;
+			continue;
+		}
 		if ( !Q_stricmp(argv[i],"-cuda_leaf") || !Q_stricmp(argv[i],"-cuda_leaf_check") )
 		{
 			g_cudaLeaf = true;
@@ -2906,6 +2912,21 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 		}
 	}
 
+#ifdef _WIN64
+	// Resolve after parsing so flag order never overrides -final, -fast,
+	// a strict check, or either reuse opt-out. Do not opt into the
+	// experimental bounce solver or change the game's lighting model.
+	if (autoCuda)
+	{
+		g_cudaLeaf = true;
+		if (!*onlydetail && !g_bOnlyStaticProps)
+		{
+			g_cudaTransfers = true;
+			if (!do_fast && g_flSkySampleScale == 16.0f && !g_bTextureShadows)
+				g_cudaSky = true;
+		}
+	}
+#endif
 	return mapArg;
 }
 
@@ -2933,6 +2954,7 @@ void PrintUsage( int argc, char **argv )
 		"\n"
 		"  -v (or -verbose): Turn on verbose output.\n"
 #ifdef _WIN64
+		"  -cuda_auto      : Try CUDA for leaf ambient, transfers and eligible Final sky.\n"
 		"  -cuda_leaf      : Trace leaf ambient BSP rays on CUDA.\n"
 		"  -cuda_leaf_check: Compare each leaf hit and luxel with the CPU.\n"
 		"  -no_sky_reuse  : Recompute all ambient sky probes for -both.\n"

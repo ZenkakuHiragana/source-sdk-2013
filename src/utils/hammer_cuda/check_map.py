@@ -67,13 +67,14 @@ def check_reuse(options, args):
     # The normal *_check modes deliberately bypass their own reuse path.
     # Re-run the same input without checks and require evidence of real hits.
     output = args.output / "reuse"
-    flags = []
-    if args.final_sky:
-        flags.append("-cuda_sky")
-    if args.transfers:
-        flags.append("-cuda_transfers")
-    if args.leaf:
-        flags.append("-cuda_leaf")
+    flags = [switch for enabled, switch in (
+        (args.final_sky, "-cuda_sky"),
+        (args.transfers, "-cuda_transfers"),
+        (args.leaf, "-cuda_leaf"),
+    ) if enabled]
+    if args.final_sky and args.transfers and args.leaf:
+        # Exercise the everyday preset against the individual strict checks.
+        flags = ["-cuda_auto"]
     command = [str(args.bin / "vrad.exe"), *flags, "-threads", str(args.threads),
                "-game", str(args.game), *options, args.bsp.name]
     log = output / "vrad.txt"
