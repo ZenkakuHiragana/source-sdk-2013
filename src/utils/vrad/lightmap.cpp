@@ -2657,7 +2657,7 @@ static void ResampleLightAt4Points( SSE_SampleInfo_t& info, int lightStyleIndex,
 bool PointsInWinding ( FourVectors const & point, winding_t *w, int &invalidBits )
 {
 	FourVectors edge, toPt, cross, testCross, p0, p1;
-	fltx4 invalidMask;
+	fltx4 invalidMask = Four_Zeros;
 
 	//
 	// get the first normal to test
@@ -2894,7 +2894,12 @@ static void BuildSupersampleFaceLights( lightinfo_t& l, SSE_SampleInfo_t& info, 
 	// This is used to compute a simple gradient computation of the light samples
 	// We're going to store the maximum intensity of all bumped samples at each sample location
 	float* pGradient = (float*)stackalloc( info.m_pFaceLight->numsamples * sizeof(float) );
-	float* pSampleIntensity = (float*)stackalloc( info.m_NormalCount * info.m_LightmapSize * sizeof(float) );
+	const size_t intensityBytes = info.m_NormalCount * info.m_LightmapSize * sizeof(float);
+	float* pSampleIntensity = (float*)stackalloc( intensityBytes );
+	// Clipped faces do not cover every cell of the rectangular lightmap.
+	// The gradient stencil also visits those neighbors. Treat them as
+	// unlit rather than sampling whatever a previous face left on the stack.
+	memset( pSampleIntensity, 0, intensityBytes );
 
 	// Compute the maximum intensity of all lighting associated with this lightstyle
 	// for all bumped lighting
