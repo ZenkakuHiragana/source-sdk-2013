@@ -531,6 +531,10 @@ void BuildVisMatrix (void)
 	}
 }
 
+#ifdef _WIN64
+#include "../hammer_cuda/transfer_reuse.inc"
+#endif
+
 void FreeVisMatrix (void)
 {
 

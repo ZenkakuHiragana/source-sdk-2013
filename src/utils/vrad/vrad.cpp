@@ -1565,7 +1565,10 @@ static void ReceiverNormals( CPatch *patch, Vector *normals )
 #include "../hammer_cuda/vrad_cuda.inc"
 #ifdef _WIN64
 static bool g_cudaSky, g_checkSky;
-static bool g_cudaTransfers, g_checkTransfers;
+static bool g_cudaTransfers, g_checkTransfers, g_noTransferReuse;
+bool RestoreTransferTable();
+void SaveTransferTable();
+void ReleaseTransferRows(bool restored);
 extern bool g_cudaLeaf, g_checkLeaf;
 void BeginTransferRays(bool check);
 void EndTransferRays();
@@ -2104,20 +2107,31 @@ bool RadWorld_Go()
 			memset( addlight.Base(), 0, g_Patches.Size() * sizeof( bumplights_t ) );
 
 #ifdef _WIN64
-			if (g_cudaTransfers)
+			const bool share = g_cudaTransfers && !g_checkTransfers && !g_noTransferReuse;
+			const bool restored = share && g_bHDR && RestoreTransferTable();
+			if (!restored)
 			{
-				gpu.Wait();
-				BeginTransferRays(g_checkTransfers);
+				if (g_cudaTransfers)
+				{
+					gpu.Wait();
+					BeginTransferRays(g_checkTransfers);
+				}
+				MakeAllScales();
+				if (g_cudaTransfers)
+					EndTransferRays();
+				if (share && !g_bHDR)
+					SaveTransferTable();
 			}
-#endif
-			MakeAllScales ();
-#ifdef _WIN64
-			if (g_cudaTransfers)
-				EndTransferRays();
+#else
+			MakeAllScales();
 #endif
 
-			// spread light around
+			// Reuse form factors only. Both modes still bounce their own light.
 			BounceLight ( gpu );
+#ifdef _WIN64
+			if (g_cudaTransfers)
+				ReleaseTransferRows(restored);
+#endif
 		}
 
 		//
@@ -2430,7 +2444,7 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 	g_bGModLights = false;
 #ifdef _WIN64
 	g_cudaSky = g_checkSky = false;
-	g_cudaTransfers = g_checkTransfers = false;
+	g_cudaTransfers = g_checkTransfers = g_noTransferReuse = false;
 	g_cudaLeaf = g_checkLeaf = false;
 #endif
 
@@ -2447,6 +2461,11 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 			g_cudaLeaf = true;
 			if ( !Q_stricmp(argv[i],"-cuda_leaf_check") )
 				g_checkLeaf = true;
+			continue;
+		}
+		if ( !Q_stricmp(argv[i],"-no_transfer_reuse") )
+		{
+			g_noTransferReuse = true;
 			continue;
 		}
 		if ( !Q_stricmp(argv[i],"-cuda_transfers") || !Q_stricmp(argv[i],"-cuda_transfers_check") )
@@ -2911,6 +2930,7 @@ void PrintUsage( int argc, char **argv )
 #ifdef _WIN64
 		"  -cuda_leaf      : Trace leaf ambient BSP rays on CUDA.\n"
 		"  -cuda_leaf_check: Compare each leaf hit and luxel with the CPU.\n"
+		"  -no_transfer_reuse : Build independent transfer tables for -both.\n"
 		"  -cuda_transfers : Trace patch-to-patch visibility on CUDA.\n"
 		"  -cuda_transfers_check : Compare every transfer ray with the CPU.\n"
 		"  -cuda_sky       : Accelerate -final ambient sky visibility on CUDA.\n"

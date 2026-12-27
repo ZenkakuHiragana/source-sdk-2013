@@ -118,11 +118,27 @@ For GMod follow the separate-profile instructions above. A map without VIS
 (e.g. a leaked or deliberately unsealed map) has no patch transfers: VRAD
 runs direct lighting only, even with `-final`. Likewise `-bounce 0`,
 incremental, detail-only, static-prop-only and distributed builds are not
-transfer tests. Check for two `CUDA transfers complete:` messages with
-nonzero ray counts for `-both`. Device startup and worker synchronization
+transfer tests. With `-both`, expect a nonzero `CUDA transfers complete:`
+count for LDR. For HDR look for either a second completion or
+`Transfer reuse matched:` (see below). Device startup and worker synchronization
 can exceed the saving. Time the same input with and without just this
 switch. Remove it if it is slower; the CPU path still caches visible faces
 per source cluster.
+
+## Reusing patch transfers across -both
+
+With the matching Windows x64 launcher, `-cuda_transfers` can reuse the
+normalized LDR transfer rows in HDR **within one process only**. VRAD
+compares the ray scene, PVS, ordered face/cluster lists, patch geometry,
+windings and sky flags byte for byte before attaching the rows. It never
+reuses light colors or bounce results. The snapshot is in RAM, limited
+to 1280 MiB and one fifth of available physical and commit memory at
+allocation. No sidecar or shared disk cache is created.
+
+Different inputs, insufficient memory, an older launcher or a loaded
+`vrad.redirect` module mean ordinary independent calculation. Add
+`-no_transfer_reuse` to compare independent passes. The strict
+`-cuda_transfers_check` mode always traces and checks both passes.
 
 ## Leaf ambient lighting (VRAD, Windows x64)
 

@@ -12,7 +12,7 @@ struct TransferPass
 	sky::TraceSegments trace;
 	sky::Destroy destroy;
 	sky::Vec *points;
-	bool check;
+	bool check, complete;
 	volatile LONG failed;
 	volatile LONG64 rays;
 };
@@ -134,6 +134,7 @@ private:
 void BeginTransferRays(bool check)
 {
 	pass.check = check;
+	pass.complete = false;
 	pass.rays = pass.failed = 0;
 	if (!StartTransfers())
 	{
@@ -150,6 +151,7 @@ void EndTransferRays()
 		sky::Stats stats = {};
 		bool ok = pass.destroy(pass.context,&stats) && !pass.failed;
 		pass.context = NULL;
+		pass.complete = ok && pass.rays != 0;
 		if (pass.check && (!ok || !pass.rays))
 			Error("CUDA transfer check incomplete (failure, CPU retry or no rays).\n");
 		if (ok)
