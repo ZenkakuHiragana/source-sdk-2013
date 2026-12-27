@@ -1,4 +1,4 @@
-"""Run the ordered VVIS and/or VRAD bounce, sky, leaf or transfer checks on a private BSP copy."""
+"""Run the ordered VVIS and/or VRAD bounce, sky, leaf, static prop or transfer checks on a private BSP copy."""
 import argparse
 from pathlib import Path
 import re
@@ -41,6 +41,40 @@ def check_leaf_ambient(path):
         print(f"Checked {mode} ambient indices: {leaves} leaves, {samples} samples")
 
 
+def vertex_passes(log, data, status):
+    """Do not count an automatic CPU fallback as a verified GPU run."""
+    records = []
+    # Require one complete set of reports per pass, not two copies of one report.
+    passes = data.split(b"elapsed")
+    if len(passes) != 3:
+        raise RuntimeError(f"Expected both VRAD passes: {log}")
+    for part in passes[:2]:
+        def report(stage, suffix):
+            pattern = rb"CUDA vertex " + stage + b" " + status + rb": ([1-9][0-9]*) " + suffix
+            hits = re.findall(pattern, part)
+            if len(hits) != 1:
+                raise RuntimeError(f"Missing or incomplete vertex {stage.decode()} report: {log}")
+            return int(hits[0])
+        records.append((report(b"lighting", rb"non-solid vertices\."),
+                        report(b"shadows", rb"rays, [1-9][0-9]* batches, 0 vertices recomputed on CPU\."),
+                        report(b"BSP", rb"rays, [0-9]+ with displacement visits, 0 CPU retries\.")))
+    return records
+
+
+def check_vertex_flags(path):
+    with path.open("rb") as stream:
+        header = stream.read(1036)
+        if len(header) != 1036 or header[:4] != b"VBSP":
+            raise RuntimeError(f"Missing BSP header: {path}")
+        start, size, _, compressed = struct.unpack_from("<4I", header, 8 + 16 * 59)
+        if start < len(header) or size != 4 or compressed:
+            raise RuntimeError(f"Invalid map flags: {path}")
+        stream.seek(start)
+        flags = stream.read(4)
+        if len(flags) != 4 or (flags[0] & 3) != 3:
+            raise RuntimeError(f"Expected LDR and HDR static prop lighting flags: {path}")
+
+
 def run(tool, options, args):
     log = args.output / (tool + ".txt")
     sky = tool == "vrad" and args.final_sky
@@ -53,6 +87,8 @@ def run(tool, options, args):
         flags.append("-cuda_transfers_check")
     if leaf:
         flags.append("-cuda_leaf_check")
+    if tool == "vrad" and args.static_props:
+        flags.append("-cuda_props_check")
     if not flags:
         flags.append("-cuda_check")
     command = [str(args.bin / (tool + ".exe")), *flags, "-threads", str(args.threads),
@@ -88,7 +124,11 @@ def run(tool, options, args):
                 raise RuntimeError(f"Expected two verified leaf passes (-both): {log}")
             check_leaf_ambient(args.output / args.bsp.name)
             print(f"Verified {sum(map(int, rays))} ambient rays across LDR and HDR")
-        if sky or transfers or leaf:
+        if args.static_props:
+            counts = vertex_passes(log, data, b"verified")
+            check_vertex_flags(args.output / args.bsp.name)
+            print(f"Verified {sum(row[0] for row in counts)} non-solid prop vertices across LDR and HDR")
+        if sky or transfers or leaf or args.static_props:
             return
         counts = []
         for part in data.split(b"CUDA transfer table ready:")[1:]:
@@ -182,6 +222,10 @@ def check_reuse(options, args):
         expected = re.findall(rb"CUDA leaf verified: ([1-9][0-9]*) rays", reference)
         if traced != expected:
             raise RuntimeError(f"Leaf ambient count mismatch or fallback: {log}")
+    if args.static_props:
+        verified = vertex_passes(args.output / "vrad.txt", reference, b"verified")
+        if vertex_passes(log, data, b"complete") != verified:
+            raise RuntimeError(f"Static prop check and reuse counts differ: {log}")
     if (output / args.bsp.name).read_bytes() != (args.output / args.bsp.name).read_bytes():
         raise RuntimeError(f"Reused BSP differs from independent checks: {log}")
     print("Reused and independently checked BSPs match byte for byte")
@@ -202,6 +246,8 @@ def main():
                         help="check transfer rays instead of bounces; combine with --final-sky to check both")
     parser.add_argument("--leaf", action="store_true",
                         help="check Final leaf ambient hits instead of bounces; can combine with sky or transfers")
+    parser.add_argument("--static-props", action="store_true",
+                        help="enable -staticproplighting and compare non-solid vertex colors on CPU")
     parser.add_argument("--reuse", action="store_true",
                         help="also require cache hits and byte-identical VRAD output from a second copy")
     parser.add_argument("--radius-bounds", action="store_true",
@@ -218,6 +264,10 @@ def main():
         parser.error("--viscache requires VVIS")
     if args.reuse and not (args.final_sky or args.transfers):
         parser.error("--reuse requires --final-sky or --transfers")
+    if args.static_props and args.only == "vvis":
+        parser.error("--static-props requires VRAD")
+    if args.static_props and args.reuse and not (args.final_sky and args.transfers and args.leaf):
+        parser.error("--static-props with --reuse requires --final-sky, --transfers and --leaf")
     if args.leaf and args.only == "vvis":
         parser.error("--leaf requires VRAD")
     if args.transfers and args.only == "vvis":
@@ -245,8 +295,10 @@ def main():
             check_viscache(prt, args, options)
     if args.only != "vvis":
         options = ["-both"]
-        if args.final_sky or args.transfers or args.leaf:
+        if args.final_sky or args.transfers or args.leaf or args.static_props:
             options.append("-final")
+        if args.static_props:
+            options.append("-staticproplighting")
         if args.disp_extra:
             options.append("-disp_extra")
         if args.gmod_lights:

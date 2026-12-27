@@ -85,6 +85,34 @@ threads. Blocks of 64 are merged in prop order, including any lightstyle
 records. This does not require the GPU to be available. Individual CUDA
 switches alone keep the serial detail pass.
 
+### Optional static prop vertex lighting
+
+For a local, non-incremental build with `-staticproplighting`, `-cuda_auto`
+also accelerates vertex lighting. It does **not** turn it on by itself.
+Keep the same model search paths as for CPU lighting. For example:
+
+```text
+VRAD: -both -final -cuda_auto -staticproplighting -game "$gamedir" "$path\$file"
+```
+
+The GPU traces opaque local-light shadows and sky ambient rays, and
+traces the BSP including displacements for indirect samples. The SDK
+still evaluates falloff, sunlight, luxels and color sums in light order.
+The 40 sky and indirect directions are the SDK's normal fast **vertex**
+sequence, even on Final maps. They are not the face sky directions.
+A forced texture-coverage path or multiple active sky cameras keep
+direct vertex shadows on the CPU. Embedded vertices are recovered on
+the CPU; per-texel lighting, if enabled, is separate. No vertex GPU
+pass runs with `-fast`, normal display or distributed lighting.
+
+Look for `CUDA vertex shadows complete`, `CUDA vertex BSP complete`
+(with bounces) and `CUDA vertex lighting complete` in each pass.
+Missing modules or an interrupted/oversized batch keep the affected
+work on the CPU. An ambiguous sequence of leaf hits can also require
+an SDK walk; its count is reported separately from capacity retries.
+The vertex count describes processed source vertices outside solids,
+not the number of vertex colors in all rendered meshes and LODs.
+
 ### VVIS
 
 This uses the same full visibility search, **not** `-fast`. After the
@@ -168,7 +196,7 @@ Other unsupported versions or an inconsistent v6 layout still require
 rebuilding the map. This does not supply missing models. For a previously
 lit BSP, include `-staticproplighting` to rebuild baked vertex lighting
 and set its level flags; otherwise the flags are cleared even if the
-old embedded VHV files remain. The switch adds CPU work.
+old embedded VHV files remain. Use `-cuda_auto` to accelerate this work.
 
 Windows x64 VRAD warns about materials with nonpositive texture dimensions
 referenced by the active faces. A missing material at VBSP time can leave
@@ -310,10 +338,10 @@ even without VIS or bounces. A typical high-quality invocation is:
 
 As above, a separate GMod install needs a private mod profile and
 `-gmod_lights`. For each mode look for `CUDA leaf complete:`, the traced
-ray count and the number of CPU retries. The SDK resolves displacement
-intersections on the CPU even when there are no retries. A deep tree
-or a long displacement visit list can send an individual ray back to
-the CPU; an interrupted batch is recomputed there as well. Remove just
+ray count and the number of CPU retries. VRAD uploads its actual
+displacement collision trees, including triangle and leaf order.
+An unusually deep BSP can send an individual ray back to the CPU;
+an interrupted batch is recomputed there as well. Remove just
 `-cuda_leaf` to use ordinary leaf tracing.
 
 ## What is accelerated
@@ -340,9 +368,9 @@ the CPU; an interrupted batch is recomputed there as well. Remove just
   unknown results still replay complete uncommitted batches on CPU.
   Strict transfer verification rejects any retry.
 - **VRAD, `-cuda_leaf`**: walk the BSP, test sky windings, lightmap
-  rectangles and displacement bounds for the 162 directions per sample.
-  The SDK still generates positions, resolves candidate displacements in
-  visit order, reads luxels, computes colors and prunes ambient samples.
+  rectangles and displacement intersections for the 162 directions per
+  sample. The SDK still generates positions, reads luxels, computes
+  colors and prunes ambient samples.
 - **VRAD, `-cuda`**: gathering indirect light for each bounce.
   Direction factors are computed once on the CPU using SDK normalization.
   The GPU sums in original transfer order. The CPU still propagates light
@@ -394,6 +422,14 @@ including sky recursion and skipped directions, not GMod's choice of
 lightmap sample positions. A mismatch, missing DLL or failed trace
 returns a nonzero exit code.
 
+In the same environment, test single-receiver shadows. This checks
+static prop exclusion, co-located endpoints, recursion through a sky
+camera, invalid directions and the full batch boundary.
+
+```bat
+cl /nologo /std:c++17 /O2 /EHsc check_vertices.cpp /Fo"%BIN%\check_vertices.obj" /Fe:"%BIN%\check_vertices.exe" && "%BIN%\check_vertices.exe"
+```
+
 To exercise the process-local ray tree and sky buffers without a map or
 GPU, use the same x64 prompt in `src\utils\hammer_cuda`. Set `BIN` to a
 private writable directory containing the SDK x64 runtime DLLs (including
@@ -443,6 +479,24 @@ references. Matching CPU and GPU rays alone cannot detect a wrapped index.
 
 Combine `--leaf` with `--final-sky` and/or `--transfers` only if the map
 can run those stages. The checks do not validate material mounting.
+
+For a map with visible static props and shadow rays, use
+`-staticproplighting -cuda_props_check`. For each non-solid source vertex
+VRAD compares the direct and (when enabled) indirect float RGB vectors
+with the CPU path before packing. This is a color check, not a check of
+each individual shadow intersection. Missing GPU work, incomplete
+batches, BSP overflows and mismatches fail the check. Exact CPU
+resolution of ambiguous BSP paths remains part of the algorithm.
+
+```bat
+python src\utils\hammer_cuda\check_map.py --only vrad --static-props --bin game\bin\x64 --game PATH_TO_MOD PATH_TO_MAP.bsp NEW_OUTPUT_DIR
+```
+
+This requests both Final passes. Use a map with VIS and bounces: the
+script requires direct and indirect checks, nonzero vertex counts and
+both baked-lighting flags in the saved BSP. To compare the everyday
+preset as well, add all of `--final-sky --transfers --leaf --reuse`.
+As with other checks, start small: both CPU and GPU work are performed.
 
 To test the reuse paths, add `--reuse` to a sky and/or transfer check.
 The script keeps a second copy of the same input, runs the requested
