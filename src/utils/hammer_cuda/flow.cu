@@ -31,6 +31,8 @@ struct Wave
 	State *nodes;
 	U *might;
 };
+using Stamp = unsigned long long;
+constexpr int SLOTS = 4;
 struct Queue
 {
 	int begin, stateCap, jobCap, linkCap;
@@ -39,6 +41,8 @@ struct Queue
 	Counts *count;
 	U *vis;
 	int *witness;
+	Stamp *examples;
+	U epoch;
 };
 DEV bool bit(const U *row, int i)
 {
@@ -57,8 +61,75 @@ __global__ void init(Map m, Wave first, int begin)
 	for (int j = threadIdx.x; j < m.words; j += blockDim.x)
 		first.might[i * m.words + j] = m.flood[root * m.words + j];
 }
-// Emit possible transitions. No per-portal merging: two paths through the same
-// portal keep independent geometry and independent mightsee masks.
+// Only compare shapes from the same root and entry portal. For n > FIXED
+// both shapes refer to that original polygon, not to the inline vertices.
+DEV bool sameShape(const Shape &x, const Shape &y)
+{
+	if (x.n != y.n)
+		return false;
+	bool different = false;
+	if (x.n <= FIXED && lane() < x.n)
+	{
+		V a = x.v[lane()], b = y.v[lane()];
+		different = __float_as_uint(a.x) != __float_as_uint(b.x) ||
+					__float_as_uint(a.y) != __float_as_uint(b.y) ||
+					__float_as_uint(a.z) != __float_as_uint(b.z);
+	}
+	return !__any_sync(ALL, different);
+}
+
+// One writer lane per warp. Keep the first few examples, then rotate
+// the last slot. An old epoch cannot name a state in this input tile.
+// Inputs were written by an earlier kernel and stay immutable throughout
+// expand: atomic ordering is needed on the index only, not on its payload.
+DEV int previousExample(Stamp *entry, U epoch, int i, bool rotate)
+{
+	int prev = -1;
+	if (lane() == 0)
+	{
+		Stamp value = (Stamp(epoch) << 32) | U(i);
+		Stamp old;
+		if (rotate)
+			old = atomicExch(entry, value);
+		else
+		{
+			old = cuda::atomic_ref<Stamp, cuda::thread_scope_device>(*entry).load(cuda::memory_order_relaxed);
+			if (U(old >> 32) != epoch)
+				old = atomicCAS(entry, old, value);
+		}
+		if (U(old >> 32) == epoch)
+			prev = int(U(old));
+	}
+	return pick(prev, 0);
+}
+
+// A continuation through this state is possible through an identical
+// aperture with a superset mask: clip does not read the masks, and each
+// transition intersects both masks with the same bound. Never OR masks.
+// In the rotating slot each discard depends on an earlier exchange, so
+// a chain of discards always ends in an expanded representative. Keep
+// that path's own trail: proof failure still forces a replay as usual.
+DEV bool covered(Map m, Queue q, Wave wave, int i, const U *mask)
+{
+	const State &s = wave.nodes[i];
+	Stamp *table = q.examples + (s.row * m.n + s.prev) * SLOTS;
+	for (int slot = 0; slot < SLOTS; ++slot)
+	{
+		int prev = previousExample(table + slot, q.epoch, i, slot == SLOTS - 1);
+		if (prev < 0)
+			break;
+		const State &a = wave.nodes[prev];
+		if (!sameShape(s.src, a.src) || !sameShape(s.pass, a.pass))
+			continue;
+		U extra = 0;
+		for (int k = lane(); k < m.words; k += 32)
+			extra |= mask[k] & ~wave.might[prev * m.words + k];
+		if (!__any_sync(ALL, extra != 0))
+			return true;
+	}
+	return false;
+}
+
 __global__ void expand(Map m, Queue q, Wave wave, int count)
 {
 	int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
@@ -67,6 +138,8 @@ __global__ void expand(Map m, Queue q, Wave wave, int count)
 	const State &s = wave.nodes[i];
 	int leaf = m.portals[s.prev < 0 ? m.sorted[q.begin + s.row] : s.prev].target;
 	const U *mask = wave.might + i * m.words;
+	if (s.prev >= 0 && covered(m, q, wave, i, mask))
+		return;
 	for (int start = m.start[leaf]; start < m.start[leaf + 1]; start += 32)
 	{
 		int pos = start + lane(), id = pos < m.start[leaf + 1] ? m.edges[pos] : -1;
@@ -238,7 +311,9 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	GPU(cudaMemGetInfo(&freeBytes, &totalBytes));
 	// Two frontiers plus transient transitions and proof paths. Leave half of
 	// available memory for other users. cudaMalloc failure also selects CPU.
-	const size_t persistent = (size_t(n) * w + size_t(width) * (n + w)) * sizeof(U);
+	const size_t exampleCount = size_t(width) * n * SLOTS;
+	const size_t persistent = (size_t(n) * w + size_t(width) * (n + w)) * sizeof(U)
+							  + exampleCount * sizeof(Stamp);
 	const size_t perState = 2 * (sizeof(State) + w * sizeof(U)) + 8 * sizeof(Job) + 16 * sizeof(Link);
 	if (freeBytes / 2 <= persistent)
 		return -1;
@@ -254,6 +329,10 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	Buffer<Job> jobs;
 	Buffer<Link> links;
 	Buffer<Counts> counts;
+	Buffer<Stamp> examples;
+	GPU(examples.make(exampleCount));
+	GPU(cudaMemset(examples.p, 0, exampleCount * sizeof(Stamp)));
+	U epoch = 0;
 	GPU(p.make(n, m.portals));
 	GPU(xyz.make(m.portals[n - 1].start + m.portals[n - 1].count, m.vertices));
 	GPU(start.make(m.leaves + 1, m.start));
@@ -282,7 +361,7 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 			printAt = begin + std::max(1, n / 50);
 		}
 		batch = std::min(batch, n - begin);
-		Queue q = {begin, cap, jobCap, linkCap, jobs.p, links.p, counts.p, output.p, witness.p};
+		Queue q = {begin, cap, jobCap, linkCap, jobs.p, links.p, counts.p, output.p, witness.p, examples.p, 0};
 		Wave in = {nodes.p, masks.p}, out = {nodes.p + cap, masks.p + size_t(cap) * w};
 		GPU(cudaMemset(output.p, 0, batch * w * sizeof(U)));
 		GPU(cudaMemset(witness.p, 0x7f, batch * n * sizeof(int)));
@@ -305,6 +384,12 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 			stats.largest = std::max(stats.largest, active);
 			stats.work += take;
 			GPU(cudaMemset(counts.p, 0, sizeof(int) * 2));
+			if (!++epoch)
+			{
+				GPU(cudaMemset(examples.p, 0, exampleCount * sizeof(Stamp)));
+				++epoch;
+			}
+			q.epoch = epoch;
 			expand<<<(take + WARPS - 1) / WARPS, BLOCK>>>(d, q, top, take);
 			GPU(cudaGetLastError());
 			DOWNLOAD(&c, counts.p, sizeof(c));

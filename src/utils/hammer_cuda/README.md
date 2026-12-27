@@ -268,7 +268,15 @@ python src\utils\hammer_cuda\check_map.py --only vrad --final-sky --transfers --
 
 ## Failure handling
 
-Each VVIS path keeps its own source, aperture and candidate mask. A batch
+VVIS keeps independent path geometry and masks. Within a single
+expansion tile, a path can be skipped if a path for the same source and
+entry portal has bit-identical source and aperture vertices and a
+superset of the candidate mask. A bounded table of four examples per
+source and portal avoids an exhaustive search for duplicates. Missing a
+match costs time only. Masks are never combined and every proposed bit
+must still pass the ordered proof or replay described below.
+
+A batch
 may use an upper bound for unresolved earlier rows. Every new visible bit
 retains a path witness; the host validates the unresolved dependencies in
 order. At the first unverified row the uncommitted suffix is replayed.
