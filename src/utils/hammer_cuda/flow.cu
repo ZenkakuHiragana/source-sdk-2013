@@ -271,6 +271,7 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	std::vector<U> results(size_t(width) * w);
 	std::vector<int> proofs(size_t(width) * n);
 	std::vector<Link> history;
+	const int tile = std::max(1, cap / 32);
 	int begin = 0, batch = width;
 	int printAt = 0;
 	while (begin < n)
@@ -297,7 +298,7 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 			// For a single root use a stack of *tiles*. Consume the top tile,
 			// then put only its successors back. No partial write can overwrite
 			// its own input. For larger batches let the host split on pressure.
-			int take = batch == 1 ? std::min(active, std::max(1, cap / 32)) : active;
+			int take = batch == 1 ? std::min(active, tile) : active;
 			int waiting = active - take;
 			Wave top = {in.nodes + waiting, in.might + size_t(waiting) * w};
 			peak = std::max(peak, active);
@@ -376,7 +377,10 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 			++stats.replay;
 			batch = std::max(1, batch / 2);
 		}
-		else if (batch < width && peak < cap / 3 && c.links < linkCap / 3)
+		// A tiled search stops growing its frontier by processing one slice
+		// at a time. Its stack peak is not a breadth-first peak; using it
+		// to grow the next batch immediately can trigger repeated overflows.
+		else if (batch < width && (batch != 1 || peak <= tile) && peak < cap / 3 && c.links < linkCap / 3)
 			batch = std::min(width, batch * 2);
 	}
 	if (progress)
