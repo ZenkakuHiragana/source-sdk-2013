@@ -96,6 +96,15 @@ matching CUDA and CPU bounces cannot validate content common to both.
 Use `--gmod-lights` with the smoke test below to pass the VRAD switch.
 The test treats an unavailable model reported by VRAD as a failure.
 
+Windows x64 VRAD warns about materials with nonpositive texture dimensions
+referenced by the active faces. A missing material at VBSP time can leave
+its name in the BSP but no size or reflectivity. Fix the material mount
+for **VBSP**, then rebuild from the VMF; changing just the VRAD game path
+cannot repair the saved values. Normal lighting continues with the stored
+data. Strict VRAD CUDA checks stop before lighting. Unused entries, valid
+black materials and VVIS-only comparisons do not trigger this check. It
+does not prove every texture, model or addon is present.
+
 ## Final sky lighting (VRAD, Windows x64)
 
 For a map with a `light_environment`, keep your full-quality options and

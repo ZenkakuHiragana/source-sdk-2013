@@ -2438,6 +2438,39 @@ void VRAD_Init()
 }
 
 
+#ifdef _WIN64
+// VBSP can keep a named texdata entry with no dimensions when it
+// cannot resolve the material. BaseLightForFace consumes that entry;
+// CPU/GPU agreement then says nothing about the missing input.
+static void CheckFaceMaterials()
+{
+	int uses[MAX_MAP_TEXDATA] = {};
+	for (int i = 0; i < numfaces; ++i)
+	{
+		const int info = g_pFaces[i].texinfo;
+		if (info < 0 || info >= texinfo.Count())
+			continue;
+		const int id = texinfo[info].texdata;
+		if (id >= 0 && id < numtexdata)
+			++uses[id];
+	}
+
+	int incomplete = 0;
+	for (int i = 0; i < numtexdata; ++i)
+	{
+		const dtexdata_t &data = dtexdata[i];
+		if (uses[i] && (data.width <= 0 || data.height <= 0))
+		{
+			Warning("Incomplete BSP material: \"%s\" (%d x %d, %d faces). Check VBSP material paths and rebuild.\n",
+				TexDataStringTable_GetString(data.nameStringTableID), data.width, data.height, uses[i]);
+			++incomplete;
+		}
+	}
+	if (incomplete && (g_checkSky || g_checkTransfers || g_checkLeaf || g_checkCudaBounces))
+		Error("Cannot verify lighting: %d referenced BSP materials lack valid dimensions.\n", incomplete);
+}
+#endif
+
 int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 {
 	*onlydetail = false;
@@ -3096,6 +3129,7 @@ int RunVRAD( int argc, char **argv )
 	VRAD_LoadBSP( argv[i] );
 
 #ifdef _WIN64
+	CheckFaceMaterials();
 	if (g_cudaLeaf && (g_pIncremental
 #ifdef MPI
 		|| g_bUseMPI
