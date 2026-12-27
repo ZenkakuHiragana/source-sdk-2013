@@ -29,6 +29,32 @@ use their CPU paths. No engine, BSP format or Hammer changes are required.
    only the stages you want. Keep all your existing arguments. For small
    maps startup and host/device copies may cost more than CPU computation.
 
+## Everyday Hammer use (VVIS only)
+
+Duplicate a full-VIS Expert configuration. Leave VBSP, VRAD and the
+original configuration unchanged. For the VIS step use the absolute
+path to the private **vvis.exe** and prepend `-cuda_auto` to the normal
+arguments. For example, with the standard Hammer variables:
+
+```text
+-cuda_auto -game "$gamedir" "$path\$file"
+```
+
+This uses the same full visibility search, **not** `-fast`. After the
+CPU flood pass, VVIS sums the number of candidate targets across all
+directed portals. It tries CUDA at or above `clamp(portals, 512, 1024)^2 / 4`
+candidate pairs, otherwise it stays on CPU without loading the companion.
+The log reports the count, threshold and decision. This is a startup-cost
+heuristic tuned on one RTX 2070 SUPER, not a guarantee or a time estimate.
+The threshold affects which solver runs, not which paths it explores.
+As noted below, the parallel CPU and ordered GPU can differ.
+
+Use `-cuda` to force a GPU attempt regardless of size; `-cuda_check`
+takes precedence over both options. Neither automatic nor forced CUDA
+changes a fast or trace job into full VIS. Remove the switches to use
+the SDK CPU path or select your original configuration to restore the
+game's toolchain. Do not pass `-cuda_auto` to VRAD.
+
 ## What is accelerated
 
 - **VVIS**: the full PortalFlow search. BasePortalVis, sorting, cluster merge,

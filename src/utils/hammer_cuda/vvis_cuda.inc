@@ -1,7 +1,15 @@
 #include "module.h"
 #include "flow.h"
-static bool g_useCudaFlow = false;
-static bool g_checkCudaFlow = false;
+
+enum CudaFlowMode
+{
+	FlowCPU,
+	FlowAuto,
+	FlowCUDA,
+	FlowCheck
+};
+static CudaFlowMode g_cudaFlowMode = FlowCPU;
+
 #ifdef _WIN64
 // CPU workers independently recompute each row from the proposed *earlier*
 // rows, never from the proposed row being tested. Row zero has no inputs;
@@ -36,12 +44,34 @@ static void FlowProgress(int complete, int count)
 {
 	Msg("CUDA PortalFlow: %d/%d portals complete\n", complete, count);
 }
+// BasePortalVis has already counted the candidate targets for each source.
+// The worker-updated c_flood is neither synchronized nor wide enough. Read
+// the completed rows here, before loading the DLL or initializing CUDA.
+static bool AutoSelectCuda(int n)
+{
+	long long pairs = 0;
+	for (int i = 0; i < n; ++i)
+		pairs += portals[i].nummightsee;
+
+	// Heuristic calibrated on a 2070 SUPER: startup dominates tiny inputs;
+	// for mid-sized inputs, sparse portal graphs are often cheap on CPU.
+	// Cap the density test so large maps need not be 25% interconnected.
+	const int size = clamp(n, 512, 1024);
+	const int threshold = size * size / 4;
+	const bool useGPU = pairs >= threshold;
+	Msg("CUDA auto: %lld candidate pairs, threshold %d; %s\n", pairs, threshold,
+		useGPU ? "trying GPU" : "using CPU");
+	return useGPU;
+}
+
 static bool TryFlow()
 {
 	using namespace portal_flow;
 
 	int n = g_numportals * 2;
-	if (!g_useCudaFlow || !n)
+	if (!n || g_cudaFlowMode == FlowCPU)
+		return false;
+	if (g_cudaFlowMode == FlowAuto && !AutoSelectCuda(n))
 		return false;
 	HMODULE module = hammer_cuda::LoadCompanion();
 	if (!module)
@@ -111,7 +141,7 @@ static bool TryFlow()
 		Warning("CUDA: discarded entire GPU output (code %d), recomputing on CPU\n", rc);
 		return false;
 	}
-	if (g_checkCudaFlow)
+	if (g_cudaFlowMode == FlowCheck)
 	{
 		CheckOrderedFlow(vis.Base(), n);
 		return true;

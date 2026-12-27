@@ -312,7 +312,7 @@ void CalcPortalVis (void)
 	{
 		if ( !TryFlow() )
 		{
-			if ( g_checkCudaFlow )
+			if ( g_cudaFlowMode == FlowCheck )
 				Error( "Cannot verify PortalFlow: GPU result unavailable." );
 			RunThreadsOnIndividual (g_numportals*2, true, PortalFlow);
 		}
@@ -928,11 +928,20 @@ int ParseCommandLine( int argc, char **argv )
 			i++;
 		}
 #ifdef _WIN64
-		else if ( !Q_stricmp( argv[i], "-cuda" ) || !Q_stricmp( argv[i], "-cuda_check" ) )
+		// Checking wins over forced CUDA, which wins over automatic selection.
+		else if ( !Q_stricmp( argv[i], "-cuda_auto" ) )
 		{
-			g_useCudaFlow = true;
-			if ( !Q_stricmp( argv[i], "-cuda_check" ) )
-				g_checkCudaFlow = true;
+			if ( g_cudaFlowMode == FlowCPU )
+				g_cudaFlowMode = FlowAuto;
+		}
+		else if ( !Q_stricmp( argv[i], "-cuda" ) )
+		{
+			if ( g_cudaFlowMode != FlowCheck )
+				g_cudaFlowMode = FlowCUDA;
+		}
+		else if ( !Q_stricmp( argv[i], "-cuda_check" ) )
+		{
+			g_cudaFlowMode = FlowCheck;
 		}
 #endif
 		else if (!Q_stricmp(argv[i], "-fast"))
@@ -1039,8 +1048,9 @@ void PrintUsage( int argc, char **argv )
 		"\n"
 		"Common options:\n"
 		"\n"
-		"  -v (or -verbose): Turn on verbose output (also shows more command\n"
+		"  -v (or -verbose): Turn on verbose output.\n"
 #ifdef _WIN64
+		"  -cuda_auto      : Select CPU or CUDA from the number of portal candidates.\n"
 		"  -cuda           : Experimental CUDA PortalFlow (full VIS only).\n"
 		"  -cuda_check     : Recompute all rows on CPU in serial solve order and compare.\n"
 #endif
@@ -1110,12 +1120,13 @@ int RunVVis( int argc, char **argv )
 
 
 	Msg( "Valve Software - vvis.exe (%s)\n", __DATE__ );
+	g_cudaFlowMode = FlowCPU;
 
 	verbose = false;
 
 	LoadCmdLineFromFile( argc, argv, source, "vvis" );
 	int i = ParseCommandLine( argc, argv );
-	if ( g_checkCudaFlow && ( fastvis || g_TraceClusterStart >= 0 ) )
+	if ( g_cudaFlowMode == FlowCheck && ( fastvis || g_TraceClusterStart >= 0 ) )
 		Error( "-cuda_check requires full visibility (no -fast or -trace)." );
 
 	CmdLib_InitFileSystem( argv[ argc - 1 ] );
