@@ -324,6 +324,20 @@ result on a **new copy**, without re-running VVIS or checking bounces:
 python src\utils\hammer_cuda\check_map.py --only vrad --final-sky --bin game\bin\x64 --game PATH_TO_MOD PATH_TO_MAP.bsp NEW_OUTPUT_DIR
 ```
 
+For a small sky contact test without a BSP, open an x64 MSVC developer
+prompt in `src\utils\hammer_cuda`. Set `BIN` to a writable test directory
+containing a copy of the built `hammer_cuda.dll`. A CUDA GPU is required.
+
+```bat
+cl /nologo /std:c++17 /O2 /EHsc check_sky.cpp /Fo"%BIN%\check_sky.obj" /Fe:"%BIN%\check_sky.exe" && "%BIN%\check_sky.exe"
+```
+
+This checks the SDK rule for a ray starting exactly on a triangle versus
+one representable float above or below it. It checks four-lane masks,
+including sky recursion and skipped directions, not GMod's choice of
+lightmap sample positions. A mismatch, missing DLL or failed trace
+returns a nonzero exit code.
+
 To verify transfer visibility, replace `-cuda_transfers` with
 `-cuda_transfers_check`. VRAD compares each ray with the SDK stream;
 no rays, a failed launch, a retry or disagreement fails the check.
