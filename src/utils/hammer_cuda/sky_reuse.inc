@@ -9,6 +9,9 @@ struct SkyTerm
 	sky::Probe probe;
 	byte bumps[NUM_BUMP_VECTS*sizeof(FourVectors)];
 	byte dots[(NUM_BUMP_VECTS+1)*sizeof(fltx4)];
+	// A regular group owns at most one adaptive quartet per luxel.
+	// One-based indices, never DLL pointers; VirtualAlloc initializes misses.
+	int adaptive[4];
 	int count; // zero until the LDR light loop has actually consumed the masks
 
 	bool Matches(const sky::Probe &p, const FourVectors *normals, int n) const
@@ -57,7 +60,7 @@ struct SkyReuse
 	FaceRange *faces;
 	SkyTerm *terms;
 	volatile LONG64 next;
-	volatile LONG hits;
+	volatile LONG hits, adaptiveHits;
 	int capacity;
 
 	void Begin(const sky::Scene &s)
@@ -87,6 +90,9 @@ struct SkyReuse
 			size_t header=size.used+numfaces*sizeof(FaceRange);
 			if (header>=limit || !groups)
 				return;
+			// Extra space for sparse adaptive samples, within the original cap.
+			// Use the same bounded allocator: either kind of miss just retraces.
+			groups+=groups/4;
 			size_t bytes=header+min(groups,(limit-header)/sizeof(SkyTerm))*sizeof(SkyTerm);
 			buffer->data=VirtualAlloc(NULL,bytes,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);
 			if (!buffer->data)
@@ -127,16 +133,38 @@ struct SkyReuse
 		return range.count==count ? terms+range.first : NULL;
 	}
 
+	// The same worker owns a face and all its supersampling passes.
+	// The set of samples selected by the gradient can change between
+	// LDR and HDR: index by luxel, not by visitation order. This locates
+	// a candidate only. The caller must still match every probe and normal.
+	SkyTerm *Adaptive(int face, int sample)
+	{
+		if (!faces || sample<0 || sample/4>=faces[face].count)
+			return NULL;
+		SkyTerm &group=terms[faces[face].first+sample/4];
+		int &index=group.adaptive[sample%4];
+		if (!g_bHDR && !index)
+		{
+			LONG64 start=InterlockedExchangeAdd64(&next,1);
+			if (start>=capacity)
+				return NULL;
+			index=int(start)+1;
+		}
+		return index ? terms+index-1 : NULL;
+	}
+
 	void End(bool ok)
 	{
 		if (faces && ok)
 			Msg("Sky reuse %s: %ld packets, %.1f MiB.\n",g_bHDR ? "matched" : "saved",hits,buffer->bytes/1048576.0);
+		if (faces && ok)
+			Msg("Adaptive sky %s: %ld packets (included above).\n",g_bHDR ? "matched" : "saved",adaptiveHits);
 		if (buffer && (g_bHDR || !ok))
 			buffer->Clear();
 		faces=NULL;
 		terms=NULL;
 		buffer=NULL;
-		next=hits=0;
+		next=hits=adaptiveHits=0;
 	}
 };
 SkyReuse skyReuse = {};

@@ -2666,7 +2666,7 @@ static void GatherSampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIdx, i
 //-----------------------------------------------------------------------------
 // Iterates over all lights and computes lighting at a sample point
 //-----------------------------------------------------------------------------
-static void ResampleLightAt4Points( SSE_SampleInfo_t& info, int lightStyleIndex, int flags, LightingValue_t pLightmap[4][NUM_BUMP_VECTS+1] )
+static void ResampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIndex, int lightStyleIndex, int flags, LightingValue_t pLightmap[4][NUM_BUMP_VECTS+1] )
 {
 	SSE_sampleLightOutput_t out;
 
@@ -2712,7 +2712,32 @@ static void ResampleLightAt4Points( SSE_SampleInfo_t& info, int lightStyleIndex,
 		// (tested by checking the dot product of the face normal and the light position)
 		// we don't want it to contribute to *any* of the bumped lightmaps. It glows
 		// in disturbing ways if we don't do this.
-		GatherSampleLightSSE( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread );
+#ifdef _WIN64
+		SkyTerm *term = ( dl == gAmbient && dl->light.type == emit_skyambient ) ?
+			skyReuse.Adaptive( info.m_FaceNum, sampleIndex ) : NULL;
+		sky::Probe probe;
+		if ( term )
+			MakeSkyProbe( info.m_Points, info.m_PointNormals[0], probe );
+		if ( term && g_bHDR && term->Matches( probe, info.m_PointNormals, info.m_NormalCount ) )
+		{
+			term->Read( out );
+			InterlockedIncrement( &skyReuse.hits );
+			InterlockedIncrement( &skyReuse.adaptiveHits );
+		}
+		else
+#endif
+		{
+			GatherSampleLightSSE( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread );
+#ifdef _WIN64
+			if ( term && !g_bHDR )
+			{
+				term->SetProbe( probe, info.m_PointNormals, info.m_NormalCount );
+				term->Save( out, info.m_NormalCount );
+				InterlockedIncrement( &skyReuse.hits );
+				InterlockedIncrement( &skyReuse.adaptiveHits );
+			}
+#endif
+		}
 
 		// Apply the PVS check filter and compute falloff x dot
 		fltx4 fxdot[NUM_BUMP_VECTS + 1];
@@ -2835,7 +2860,7 @@ static int SupersampleLightAtPoint( lightinfo_t& l, SSE_SampleInfo_t& info,
 
 			// Resample the non-ambient light at this point...
 			LightingValue_t result[4][NUM_BUMP_VECTS+1];
-			ResampleLightAt4Points( info, lightStyleIndex, NON_AMBIENT_ONLY, result );
+			ResampleLightAt4Points( info, sampleIndex, lightStyleIndex, NON_AMBIENT_ONLY, result );
 
 			// Got more subsamples
 			for ( int i = 0; i < 4; i++ )
@@ -2868,7 +2893,7 @@ static int SupersampleLightAtPoint( lightinfo_t& l, SSE_SampleInfo_t& info,
 		ComputeIlluminationPointAndNormalsSSE( l, superSamplePosition, superSampleNormal, &info, 4 );
 
 		LightingValue_t result[4][NUM_BUMP_VECTS+1];
-		ResampleLightAt4Points( info, lightStyleIndex, AMBIENT_ONLY, result );
+		ResampleLightAt4Points( info, sampleIndex, lightStyleIndex, AMBIENT_ONLY, result );
 
 		// Got more subsamples
 		for ( int i = 0; i < 4; i++ )

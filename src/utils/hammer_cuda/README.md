@@ -129,11 +129,15 @@ per source cluster.
 ## Reusing Final sky samples across -both
 
 A matching x64 launcher and `-cuda_sky` let the HDR pass reuse the
-**uncolored** result of ordinary LDR sky integration. VRAD first compares
+**uncolored** result of LDR sky integration. VRAD first compares
 the ray scene and sampling directions. Each group of four must then match
 positions, normals (including bump bases) and 3D sky recursion inputs
-exactly. HDR still applies its own PVS, light style and color and computes
-its own adaptive supersamples. Unmatched groups are traced normally.
+exactly. HDR still applies its own PVS, light style and color and chooses
+its own adaptive supersamples. An adaptive group looks up the original
+face and sample, not its order in a gradient pass, and must pass the
+same full input comparison. Unmatched groups are traced normally.
+`Adaptive sky matched:` is a subset of `Sky reuse matched:`, not extra
+packets to add to the total.
 
 Look for `Sky reuse saved:` and `Sky reuse matched:`. The optional buffer
 lasts only for this process and uses up to 512 MiB of RAM, also capped at
