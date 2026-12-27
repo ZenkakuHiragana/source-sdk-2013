@@ -4,10 +4,15 @@
 // triangle tree used by direct lighting. All values are in world space.
 namespace leafgpu
 {
-enum { Directions = 162, MaxSamples = 128, MaxRays = Directions*MaxSamples, InlineLeaves = 4, MaxDispLeaves = 128 };
-enum { Miss = -1, Retry = -2 };
-enum { Sky = 1, DetailInLastLeaf = 2 };
+enum { Directions = 162, MaxSamples = 128, MaxRays = Directions*MaxSamples };
+// Vertex lighting uses the SDK fast sequence, not the axial leaf
+// directions. Keep the same fixed ray budget for both jobs.
+enum { VertexDirections = Directions/4, MaxVertices = 512 };
+static_assert(MaxVertices*VertexDirections <= MaxRays, "vertex capacity");
+enum { Miss = -1, Retry = -2, BackFacing = -3 };
+enum { Sky = 1, Visit = 2, NeedMore = 4 };
 struct Vec { float x, y, z; };
+struct Sample { Vec point, normal; };
 struct Node
 {
 	Vec normal;
@@ -27,23 +32,22 @@ struct Face
 	int mins[2], size[2];
 	int firstEdge, edges;
 };
+struct Bounds { Vec mins, maxs; };
+struct Terrain { int face, firstBound, nodes, firstTriangle; };
+struct TerrainVertex { Vec pos; float s, t; };
+struct TerrainTriangle { TerrainVertex a, b, c; };
+
+struct Impact { int face; float fraction, s, t; };
 struct Hit
 {
-	int face;
-	float fraction, s, t;
-	unsigned short flags, count;
-	unsigned short leaves[InlineLeaves];
-	int spill;
+	Impact surface;
+	// In vertex mode the first leaf hit is conditional on the fraction
+	// carried from the preceding direction. Keep a node alternative.
+	Impact first;
+	int flags;
 };
-// Only rays crossing more than InlineLeaves displacement leaves reserve
-// a slot. There can be at most one spill per ray in the batch.
-struct Trail { unsigned short leaves[MaxDispLeaves-InlineLeaves]; };
-struct Batch
-{
-	int used;
-	Hit hits[MaxRays];
-	Trail trails[MaxRays];
-};
+struct Batch { Hit hits[MaxRays]; };
+static_assert(sizeof(Hit)==36, "host/device BSP result layout");
 struct Scene
 {
 	const Node *nodes;
@@ -52,9 +56,13 @@ struct Scene
 	const int *indices;
 	const Vec *edges, *offsets;
 	const Box *boxes;
+	const Terrain *terrain;
+	const Bounds *bounds;
+	const TerrainTriangle *triangles;
 	int nodeCount, leafCount, faceCount, indexCount, edgeCount, boxCount;
+	int terrainCount, boundCount, triangleCount;
 };
 typedef void *(*Create)(const Scene *);
-typedef int (*Trace)(void *, const Vec *, int, Batch *);
+typedef int (*Trace)(void *, const Sample *, int, Batch *);
 typedef void (*Destroy)(void *);
 }

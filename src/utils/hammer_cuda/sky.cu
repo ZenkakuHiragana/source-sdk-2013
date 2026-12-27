@@ -55,12 +55,12 @@ __device__ inline bool invalid(float v)
 struct Pending { int index; float lo, hi; };
 
 __device__ inline void hitTriangle(const Triangle &tri, Vec start, Vec dir,
-								 float &distance, int &id)
+								 float &distance, int &id, int skip)
 {
 	// raytrace.cpp's FourZeros (also used for both edge tests) is 1e-10.
 	const float eps = 1.0e-10f;
 	float d = dot(dir, tri.normal);
-	if (!(fabsf(d) > eps) || tri.id == -1)
+	if (!(fabsf(d) > eps) || tri.id == skip)
 		return;
 	float t = (tri.dist - dot(start, tri.normal)) / d;
 	if (!(t > eps && t < distance))
@@ -78,8 +78,17 @@ __device__ inline void hitTriangle(const Triangle &tri, Vec start, Vec dir,
 
 // Return one visibility bit per lane, or Retry for the whole packet. No
 // callbacks here: with texture coverage enabled VRAD keeps the CPU path.
+template<bool Vertex>
+__device__ inline bool anyLane(unsigned mask, bool test)
+{
+	if (Vertex)
+		return test;
+	return __any_sync(mask,test);
+}
+
+template<bool Vertex=false>
 __device__ inline int walk(const Data &s, unsigned mask, Vec start, Vec dir,
-                           float length, int signs, int allowFlags)
+                           float length, int signs, int allowFlags, int skip=-1)
 {
 	Vec inv = {reciprocal(dir.x,s.math), reciprocal(dir.y,s.math), reciprocal(dir.z,s.math)};
 	float lo = 0, hi = length;
@@ -91,7 +100,7 @@ __device__ inline int walk(const Data &s, unsigned mask, Vec start, Vec dir,
 		lo = fmaxf(lo, fminf(a,b));
 		hi = fminf(hi, fmaxf(a,b));
 	}
-	if (!__any_sync(mask,lo<=hi))
+	if (!anyLane<Vertex>(mask,lo<=hi))
 		return 1;
 	Pending stack[Depth];
 	int top = 0, current = 0, hit = -1;
@@ -105,13 +114,13 @@ __device__ inline int walk(const Data &s, unsigned mask, Vec start, Vec dir,
 		{
 			float t = (node.split - axis(start,dim)) * axis(inv,dim);
 			int side = (signs >> dim) & 1;
-			if (!__any_sync(mask, lo<=hi && t>=lo))
+			if (!anyLane<Vertex>(mask, lo<=hi && t>=lo))
 			{
 				current = left + (side^1);
 				lo = fmaxf(lo,t);
 				continue;
 			}
-			if (__any_sync(mask, lo<=hi && t<=hi))
+			if (anyLane<Vertex>(mask, lo<=hi && t<=hi))
 			{
 				if (top == Depth)
 					return Retry;
@@ -124,8 +133,8 @@ __device__ inline int walk(const Data &s, unsigned mask, Vec start, Vec dir,
 		// Opaque triangles are idempotent: a repeated hit cannot beat
 		// itself (strict less-than). The CPU's mailbox isn't needed.
 		for (int i=0; i<node.count; ++i)
-			hitTriangle(s.triangles[s.indices[left+i]],start,dir,closest,hit);
-		if (node.count && !__any_sync(mask,hi <= closest))
+			hitTriangle(s.triangles[s.indices[left+i]],start,dir,closest,hit,skip);
+		if (node.count && !anyLane<Vertex>(mask,hi <= closest))
 			break;
 		if (!top)
 			break;
@@ -137,20 +146,58 @@ __device__ inline int walk(const Data &s, unsigned mask, Vec start, Vec dir,
 	return hit == -1 || !(closest < length) || (hit & allowFlags);
 }
 
-__device__ int trace(const Data &s, unsigned mask, Vec start, Vec delta, float &invNorm)
+template<bool Vertex=false>
+__device__ int trace(const Data &s, unsigned mask, Vec start, Vec delta, float &invNorm, int skip=-1)
 {
 	unsigned idx = __float_as_uint(dot(delta,delta)) - s.math->middle + Radius;
-	if (__any_sync(mask, idx > 2*Radius))
+	if (anyLane<Vertex>(mask, idx > 2*Radius))
 		return Retry;
 	Scale scale = s.math->lengths[idx];
 	invNorm = scale.rsqrt;
 	Vec dir = mul(delta, scale.inverse);
 	int signs = (__float_as_uint(dir.x) >> 31) | ((__float_as_uint(dir.y) >> 31) << 1)
 	          | ((__float_as_uint(dir.z) >> 31) << 2);
-	int first = __shfl_sync(mask, signs, 0, 4);
-	if (__any_sync(mask, signs != first || invalid(dir.x) || invalid(dir.y) || invalid(dir.z)))
+	int first = Vertex ? signs : __shfl_sync(mask, signs, 0, 4);
+	if (anyLane<Vertex>(mask, signs != first || invalid(dir.x) || invalid(dir.y) || invalid(dir.z)))
 		return Retry;
-	return walk(s,mask,start,dir,scale.length,signs,s.skyFlag);
+	return walk<Vertex>(s,mask,start,dir,scale.length,signs,s.skyFlag,skip);
+}
+
+// The static-prop caller duplicates one position/normal into all four
+// lanes, including for sky recursion. No cross-ray voting is needed.
+__global__ void vertexVisibility(Data s, const VertexRay *rays, int count, unsigned char *out)
+{
+	int i=blockIdx.x*blockDim.x+threadIdx.x;
+	if (i>=count)
+		return;
+	VertexRay r=rays[i];
+	int result=Retry;
+	if (r.direction==-1)
+	{
+		Vec delta=sub(r.target,r.origin);
+		float length=__fsqrt_rn(dot(delta,delta));
+		if (length>=1.e-12f && length<1.e12f)
+		{
+			Vec dir=mul(delta,reciprocal(length,s.math));
+			int signs=(__float_as_uint(dir.x)>>31) | ((__float_as_uint(dir.y)>>31)<<1)
+				| ((__float_as_uint(dir.z)>>31)<<2);
+			if (!(invalid(dir.x) || invalid(dir.y) || invalid(dir.z)))
+				result=walk<true>(s,0,r.origin,dir,length,signs,0,r.skip);
+		}
+	}
+	else if (r.direction>=0 && r.direction<2*VertexSky)
+	{
+		Vec n=s.directions[r.direction%VertexSky];
+		Vec delta=sub(add(mul(n,-s.length),r.origin),r.origin);
+		float invNorm;
+		result=trace<true>(s,0,r.origin,delta,invNorm,r.skip);
+		if (result==1 && r.direction>=VertexSky)
+		{
+			Vec end=add(mul(mul(delta,invNorm),s.length),r.target);
+			result=trace<true>(s,0,r.target,sub(end,r.target),invNorm,r.skip);
+		}
+	}
+	out[i]=static_cast<unsigned char>(result);
 }
 
 // Match AddToRayStream + FlushStreamEntry. The sign bucket was chosen
@@ -292,6 +339,7 @@ struct Context
 	SRWLOCK lock = SRWLOCK_INIT;
 	Request *head = nullptr, *tail = nullptr;
 	bool failed = false;
+	bool vertices = false;
 	const Vec *points = nullptr;
 	int capacity = MaxBatch, inSize = sizeof(Probe), outSize = Directions;
 	Lane lanes[2];
@@ -308,7 +356,13 @@ struct Context
 	}
 	bool init(const Scene &s, const Vec *origins = nullptr, int count = 0)
 	{
-		if (origins)
+		if (vertices)
+		{
+			capacity = MaxVertexRays;
+			inSize = sizeof(VertexRay);
+			outSize = 1;
+		}
+		else if (origins)
 		{
 			if (!upload(points,origins,count))
 				return false;
@@ -366,7 +420,10 @@ struct Context
 	{
 		if (cudaMemcpyAsync(lane.in,lane.hostIn,count*inSize,cudaMemcpyHostToDevice,lane.stream)!=cudaSuccess)
 			return false;
-		if (points)
+		if (vertices)
+			vertexVisibility<<<(count+127)/128,128,0,lane.stream>>>(data,
+				reinterpret_cast<const VertexRay *>(lane.in),count,lane.out);
+		else if (points)
 			segments<<<(count*4+127)/128,128,0,lane.stream>>>(data,points,
 				reinterpret_cast<const SegmentPacket *>(lane.in),count,lane.out);
 		else
@@ -506,6 +563,31 @@ extern "C" __declspec(dllexport) int TraceSegmentsV1(void *handle, const sky::Se
 	sky::Request r;
 	r.count=count;
 	r.input=packets;
+	r.out=out;
+	return static_cast<sky::Context *>(handle)->submit(r);
+}
+
+extern "C" __declspec(dllexport) void *CreateVertexRaysV1(const sky::Scene *scene)
+{
+	auto *c=new(std::nothrow) sky::Context;
+	if (c)
+	{
+		c->vertices=true;
+		if (c->init(*scene))
+			return c;
+		delete c;
+	}
+	return nullptr;
+}
+
+extern "C" __declspec(dllexport) int TraceVertexRaysV1(void *handle, const sky::VertexRay *rays,
+	int count, unsigned char *out)
+{
+	if (count<=0 || count>sky::MaxVertexRays)
+		return 0;
+	sky::Request r;
+	r.count=count;
+	r.input=rays;
 	r.out=out;
 	return static_cast<sky::Context *>(handle)->submit(r);
 }

@@ -1,8 +1,12 @@
-// Included by leaf_ambient_lighting.cpp. No worker accesses the companion
-// outside the joined, local ThreadComputeLeafAmbient pass.
+// Included by leaf_ambient_lighting.cpp. The leaf and static vertex
+// passes are local, sequential, and join all workers before destruction.
+#include "mathlib/halton.h"
+#include "vertex.h"
 #include "module.h"
 #include "leaf.h"
 
+bool CollectTerrain(CUtlVector<leafgpu::Terrain> &trees, CUtlVector<leafgpu::Bounds> &bounds,
+	CUtlVector<leafgpu::TerrainTriangle> &triangles);
 void CollectAmbientBoxes(int leaf, CUtlVector<leafgpu::Box> &boxes);
 
 namespace
@@ -15,7 +19,7 @@ struct LeafPass
 	leafgpu::Destroy destroy;
 	bool check;
 	volatile LONG failed;
-	volatile LONG64 rays, dispRays, retries;
+	volatile LONG64 rays, dispRays, retries, rewalks;
 };
 LeafPass leafPass = {};
 
@@ -24,7 +28,7 @@ leafgpu::Vec LeafVec(const Vector &v)
 	return {v.x,v.y,v.z};
 }
 
-bool UploadLeaves(leafgpu::Create create)
+bool UploadLeaves(leafgpu::Create create, bool vertices)
 {
 	using namespace leafgpu;
 	static_assert(Directions==NUMVERTEXNORMALS && MAX_MAP_LEAFS<=65536, "leaf layout");
@@ -36,9 +40,22 @@ bool UploadLeaves(leafgpu::Create create)
 	CUtlVector<int> indices;
 	CUtlVector<Vec> edges;
 	CUtlVector<Box> boxes;
-	Vec offsets[Directions];
-	for (int i=0; i<Directions; ++i)
-		offsets[i]=LeafVec(g_anorms[i]*(COORD_EXTENT * 1.74));
+	Vec offsets[Directions] = {};
+	if (vertices)
+	{
+		DirectionalSampler_t sampler;
+		for (int i=0; i<VertexDirections; ++i)
+		{
+			Vector delta;
+			VectorScale(sampler.NextValue(), MAX_TRACE_LENGTH, delta);
+			offsets[i]=LeafVec(delta);
+		}
+	}
+	else
+	{
+		for (int i=0; i<Directions; ++i)
+			offsets[i]=LeafVec(g_anorms[i]*(COORD_EXTENT * 1.74));
+	}
 
 	faces.SetCount(numfaces);
 	for (int i=0; i<numfaces; ++i)
@@ -117,38 +134,49 @@ bool UploadLeaves(leafgpu::Create create)
 		}
 		leaf.count=indices.Count()-leaf.first;
 	}
+	CUtlVector<Terrain> trees;
+	CUtlVector<Bounds> bounds;
+	CUtlVector<TerrainTriangle> triangles;
+	if (!CollectTerrain(trees,bounds,triangles))
+		return false;
+	for (int i=0; i<boxes.Count(); ++i)
+		if (boxes[i].id<0 || boxes[i].id>=trees.Count())
+			return false;
 	Scene scene={nodes.Base(),leaves.Base(),faces.Base(),indices.Base(),edges.Base(),offsets,boxes.Base(),
-		nodes.Count(),leaves.Count(),faces.Count(),indices.Count(),edges.Count(),boxes.Count()};
+		trees.Base(),bounds.Base(),triangles.Base(),nodes.Count(),leaves.Count(),faces.Count(),
+		indices.Count(),edges.Count(),boxes.Count(),trees.Count(),bounds.Count(),triangles.Count()};
 	leafPass.context=create(&scene);
 	return leafPass.context!=NULL;
 }
 
-bool BeginLeafPass(bool check)
+bool BeginLeafPass(bool check, bool vertices=false)
 {
 	leafPass.check=check;
 	leafPass.failed=0;
-	leafPass.rays=leafPass.dispRays=leafPass.retries=0;
+	leafPass.rays=leafPass.dispRays=leafPass.retries=leafPass.rewalks=0;
 	leafPass.module=hammer_cuda::LoadCompanion();
 	if (!leafPass.module)
 		return false;
-	auto create=reinterpret_cast<leafgpu::Create>(GetProcAddress(leafPass.module,"CreateLeafV3"));
-	leafPass.trace=reinterpret_cast<leafgpu::Trace>(GetProcAddress(leafPass.module,"TraceLeafV3"));
-	leafPass.destroy=reinterpret_cast<leafgpu::Destroy>(GetProcAddress(leafPass.module,"DestroyLeafV3"));
-	return create && leafPass.trace && leafPass.destroy && UploadLeaves(create);
+	auto create=reinterpret_cast<leafgpu::Create>(GetProcAddress(leafPass.module,"CreateLeafV5"));
+	leafPass.trace=reinterpret_cast<leafgpu::Trace>(GetProcAddress(leafPass.module,vertices ? "TraceVertexBspV3" : "TraceLeafV5"));
+	leafPass.destroy=reinterpret_cast<leafgpu::Destroy>(GetProcAddress(leafPass.module,"DestroyLeafV5"));
+	return create && leafPass.trace && leafPass.destroy && UploadLeaves(create,vertices);
 }
 
-void EndLeafPass()
+void EndLeafPass(const char *stage="leaf")
 {
 	if (leafPass.context)
 	{
 		leafPass.destroy(leafPass.context);
 		leafPass.context=NULL;
 		if (leafPass.check && (leafPass.failed || leafPass.retries || !leafPass.rays))
-			Error("CUDA leaf check incomplete (failure, CPU retries or no rays).\n");
+			Error("CUDA %s check incomplete (failure, CPU retries or no rays).\n",stage);
+		if (leafPass.rewalks)
+			Msg("CUDA vertex BSP: %lld ambiguous leaf paths resolved on CPU.\n",leafPass.rewalks);
 		if (leafPass.failed)
-			Warning("CUDA leaf interrupted; affected leaves recomputed on CPU.\n");
+			Warning("CUDA %s interrupted; affected work recomputed on CPU.\n",stage);
 		else
-			Msg("CUDA leaf %s: %lld rays, %lld with displacement visits, %lld CPU retries.\n",
+			Msg("CUDA %s %s: %lld rays, %lld with displacement visits, %lld CPU retries.\n",stage,
 				leafPass.check ? "verified" : "complete",leafPass.rays,leafPass.dispRays,leafPass.retries);
 	}
 	if (leafPass.module)
@@ -158,34 +186,55 @@ void EndLeafPass()
 
 // Results are direction-major. Only expose them after a complete
 // successful copy. On overflow keep CPU authority for that ray.
-bool TraceLeafSamples(const Vector *points, int count, leafgpu::Batch *batch)
+bool TraceLeafSamples(const Vector *points, int count, leafgpu::Batch *batch, int rays=leafgpu::Directions, const Vector *normals=NULL)
 {
 	if (InterlockedCompareExchange(&leafPass.failed,0,0))
 		return false;
-	leafgpu::Vec starts[leafgpu::MaxSamples];
+	leafgpu::Sample starts[leafgpu::MaxVertices];
 	for (int i=0; i<count; ++i)
-		starts[i]=LeafVec(points[i]);
+		starts[i]={LeafVec(points[i]),normals ? LeafVec(normals[i]) : leafgpu::Vec{}};
 	if (!batch || !leafPass.trace(leafPass.context,starts,count,batch))
 	{
 		InterlockedExchange(&leafPass.failed,1);
 		return false;
 	}
 	const leafgpu::Hit *hits=batch->hits;
-	int disp=0, retries=0;
-	for (int i=0; i<count*leafgpu::Directions; ++i)
+	int disp=0, retries=0, culled=0;
+	for (int i=0; i<count*rays; ++i)
 	{
-		if (hits[i].face==leafgpu::Retry)
+		if (hits[i].surface.face==leafgpu::Retry)
 			++retries;
-		else if (hits[i].count)
-		{
-			if (hits[i].count>leafgpu::InlineLeaves && (hits[i].spill<0 || hits[i].spill>=batch->used))
-				Error("Invalid CUDA leaf visit list.\n");
+		else if (hits[i].surface.face==leafgpu::BackFacing)
+			++culled;
+		else if (hits[i].flags & leafgpu::Visit)
 			++disp;
-		}
 	}
 	InterlockedAdd64(&leafPass.dispRays,disp);
 	InterlockedAdd64(&leafPass.retries,retries);
-	InterlockedAdd64(&leafPass.rays,count*leafgpu::Directions-retries);
+	InterlockedAdd64(&leafPass.rays,count*rays-retries-culled);
 	return true;
 }
+}
+
+bool vertex::BeginIndirect(bool check)
+{
+	if (BeginLeafPass(check,true))
+		return true;
+	EndLeafPass();
+	return false;
+}
+
+void vertex::EndIndirect()
+{
+	EndLeafPass("vertex BSP");
+}
+
+void vertex::CountRewalk()
+{
+	InterlockedIncrement64(&leafPass.rewalks);
+}
+
+bool vertex::TraceIndirect(const Vector *points, const Vector *normals, int count, leafgpu::Batch *batch)
+{
+	return TraceLeafSamples(points,count,batch,leafgpu::VertexDirections,normals);
 }

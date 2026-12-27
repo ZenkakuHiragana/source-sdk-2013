@@ -122,6 +122,15 @@ public:
 	void StartRayTest( DispTested_t &dispTested );
 	void AddPolysForRayTrace( void );
 #ifdef _WIN64
+	bool CopyTerrain(CUtlVector<leafgpu::Terrain> &trees, CUtlVector<leafgpu::Bounds> &bounds,
+		CUtlVector<leafgpu::TerrainTriangle> &triangles)
+	{
+		trees.SetCount(m_DispTrees.Count());
+		for (int i=0; i<trees.Count(); ++i)
+			if (!m_DispTrees[i].m_pDispTree->CopyTerrain(trees[i],bounds,triangles))
+				return false;
+		return true;
+	}
 	void CollectAmbientBoxes(int leaf, CUtlVector<leafgpu::Box> &boxes)
 	{
 		struct Collect : public IBSPTreeDataEnumerator
@@ -229,6 +238,57 @@ private:
 static CVRadDispMgr	s_DispMgr;
 
 #ifdef _WIN64
+bool CVRADDispColl::CopyTerrain(leafgpu::Terrain &tree, CUtlVector<leafgpu::Bounds> &bounds,
+	CUtlVector<leafgpu::TerrainTriangle> &triangles)
+{
+	static_assert(DISPCOLL_DIST_EPSILON==0.03125f, "terrain tolerance");
+	tree={-1,0,0,0};
+	if (CheckFlags(CCoreDispInfo::SURF_NORAY_COLL) || !(GetContents() & MASK_OPAQUE))
+		return true;
+	if (GetPower()<1 || GetPower()>4 || GetParentIndex()<0 || GetParentIndex()>=numfaces ||
+		m_leaves.Count()!=(1<<(2*GetPower())) || 3*m_nodes.Count()+1!=m_leaves.Count())
+		return false;
+	tree={GetParentIndex(),bounds.Count(),m_nodes.Count(),triangles.Count()};
+	for (int i=0; i<m_nodes.Count(); ++i)
+	{
+		for (int j=0; j<4; ++j)
+		{
+			Vector lo=m_nodes[i].m_mins.Vec(j), hi=m_nodes[i].m_maxs.Vec(j);
+			leafgpu::Bounds b={{lo.x,lo.y,lo.z},{hi.x,hi.y,hi.z}};
+			bounds.AddToTail(b);
+		}
+	}
+	// Same two triangles per leaf and winding as AABBTree_Ray.
+	for (int i=0; i<m_leaves.Count(); ++i)
+	{
+		for (int j=0; j<2; ++j)
+		{
+			int id=m_leaves[i].m_tris[j];
+			if (id<0 || id>=m_aTris.Count())
+				return false;
+			leafgpu::TerrainVertex v[3];
+			for (int k=0; k<3; ++k)
+			{
+				int index=m_aTris[id].GetVert(k==0 ? 0 : 3-k);
+				if (index>=m_aVerts.Count() || index>=m_aLuxelCoords.Count())
+					return false;
+				const Vector &p=m_aVerts[index];
+				const Vector2D &uv=m_aLuxelCoords[index];
+				v[k]={{p.x,p.y,p.z},uv.x,uv.y};
+			}
+			leafgpu::TerrainTriangle tri={v[0],v[1],v[2]};
+			triangles.AddToTail(tri);
+		}
+	}
+	return true;
+}
+
+bool CollectTerrain(CUtlVector<leafgpu::Terrain> &trees, CUtlVector<leafgpu::Bounds> &bounds,
+	CUtlVector<leafgpu::TerrainTriangle> &triangles)
+{
+	return s_DispMgr.CopyTerrain(trees,bounds,triangles);
+}
+
 // Ask the same spatial index that ClipRayToDispInLeaf will enumerate.
 void CollectAmbientBoxes(int leaf, CUtlVector<leafgpu::Box> &boxes)
 {

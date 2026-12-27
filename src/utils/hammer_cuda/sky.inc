@@ -18,18 +18,9 @@ struct FinalSky
 };
 FinalSky skyGPU = {};
 
-bool UploadSky(bool reuse)
+void *UploadRayScene(sky::Create create, bool reuse)
 {
-	static_assert(NUMVERTEXNORMALS*16==sky::Directions, "Final quality");
-	skyGPU.module = hammer_cuda::LoadCompanion();
-	if (!skyGPU.module)
-		return false;
-	sky::Create create = reinterpret_cast<sky::Create>(GetProcAddress(skyGPU.module, "CreateSkyV1"));
-	skyGPU.trace = reinterpret_cast<sky::Trace>(GetProcAddress(skyGPU.module, "TraceSkyV2"));
-	skyGPU.destroy = reinterpret_cast<sky::Destroy>(GetProcAddress(skyGPU.module, "DestroySkyV1"));
-	if (!create || !skyGPU.trace || !skyGPU.destroy)
-		return false;
-
+	void *context=NULL;
 	RayGeometry geometry;
 	sky::Scene &scene = geometry.scene;
 	if (scene.nodes)
@@ -45,11 +36,27 @@ bool UploadSky(bool reuse)
 			directions[j] = SkyVec(skyGPU.normals[j]);
 		}
 		scene.directions = directions;
-		skyGPU.context = create(&scene);
-		if (skyGPU.context && reuse)
+		context = create(&scene);
+		if (context && reuse)
 			skyReuse.Begin(scene);
 	}
-	return skyGPU.context != NULL;
+	return context;
+}
+
+bool UploadSky(bool reuse)
+{
+	static_assert(NUMVERTEXNORMALS*16==sky::Directions, "Final quality");
+	skyGPU.module = hammer_cuda::LoadCompanion();
+	if (!skyGPU.module)
+		return false;
+	sky::Create create = reinterpret_cast<sky::Create>(GetProcAddress(skyGPU.module, "CreateSkyV1"));
+	skyGPU.trace = reinterpret_cast<sky::Trace>(GetProcAddress(skyGPU.module, "TraceSkyV2"));
+	skyGPU.destroy = reinterpret_cast<sky::Destroy>(GetProcAddress(skyGPU.module, "DestroySkyV1"));
+	if (!create || !skyGPU.trace || !skyGPU.destroy)
+		return false;
+
+	skyGPU.context=UploadRayScene(create,reuse);
+	return skyGPU.context!=NULL;
 }
 
 void MakeSkyProbe(const FourVectors &pos, const FourVectors &normal, sky::Probe &probe)

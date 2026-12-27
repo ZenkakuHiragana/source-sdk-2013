@@ -1558,6 +1558,7 @@ static void ReceiverNormals( CPatch *patch, Vector *normals )
 
 #include "../hammer_cuda/vrad_cuda.inc"
 #ifdef _WIN64
+bool g_cudaProps, g_checkProps;
 static bool g_autoCuda, g_cudaSky, g_checkSky, g_noSkyReuse;
 static bool g_cudaTransfers, g_checkTransfers, g_noTransferReuse;
 bool RestoreTransferTable();
@@ -2477,7 +2478,7 @@ static void CheckFaceMaterials()
 			++incomplete;
 		}
 	}
-	if (incomplete && (g_checkSky || g_checkTransfers || g_checkLeaf || g_checkCudaBounces))
+	if (incomplete && (g_checkProps || g_checkSky || g_checkTransfers || g_checkLeaf || g_checkCudaBounces))
 		Error("Cannot verify lighting: %d referenced BSP materials lack valid dimensions.\n", incomplete);
 }
 #endif
@@ -2492,6 +2493,7 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 	g_cudaTransfers = g_checkTransfers = g_noTransferReuse = false;
 	g_cudaLeaf = g_checkLeaf = false;
 	g_autoCuda = false;
+	g_cudaProps = g_checkProps = false;
 #endif
 
 	int mapArg = -1;
@@ -2505,6 +2507,11 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 		if ( !Q_stricmp(argv[i],"-cuda_auto") )
 		{
 			g_autoCuda = true;
+			continue;
+		}
+		if ( !Q_stricmp(argv[i],"-cuda_props_check") )
+		{
+			g_cudaProps = g_checkProps = true;
 			continue;
 		}
 		if ( !Q_stricmp(argv[i],"-cuda_leaf") || !Q_stricmp(argv[i],"-cuda_leaf_check") )
@@ -2970,6 +2977,7 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 	// experimental bounce solver or change the game's lighting model.
 	if (g_autoCuda)
 	{
+		g_cudaProps = true;
 		g_cudaLeaf = true;
 		if (!*onlydetail && !g_bOnlyStaticProps)
 		{
@@ -3006,7 +3014,8 @@ void PrintUsage( int argc, char **argv )
 		"\n"
 		"  -v (or -verbose): Turn on verbose output.\n"
 #ifdef _WIN64
-		"  -cuda_auto      : Try CUDA for leaf ambient, transfers and eligible Final sky.\n"
+		"  -cuda_auto      : Try CUDA for leaf, static prop, transfer and eligible Final sky rays.\n"
+		"  -cuda_props_check: Verify accelerated static prop vertices against CPU lighting.\n"
 		"  -cuda_leaf      : Trace leaf ambient BSP rays on CUDA.\n"
 		"  -cuda_leaf_check: Compare each leaf hit and luxel with the CPU.\n"
 		"  -no_sky_reuse  : Recompute all ambient sky probes for -both.\n"
@@ -3150,6 +3159,16 @@ int RunVRAD( int argc, char **argv )
 
 #ifdef _WIN64
 	CheckFaceMaterials();
+	if (g_cudaProps && (g_pIncremental || do_fast || !g_bStaticPropLighting || g_bShowStaticPropNormals
+#ifdef MPI
+		|| g_bUseMPI
+#endif
+		))
+	{
+		if (g_checkProps)
+			Error("CUDA prop check requires local static prop lighting without -fast or normal display.\n");
+		g_cudaProps=false;
+	}
 	if (g_cudaLeaf && (g_pIncremental
 #ifdef MPI
 		|| g_bUseMPI

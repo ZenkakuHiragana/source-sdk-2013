@@ -20,6 +20,10 @@
 
 struct CPatch;
 
+#ifdef _WIN64
+namespace leafgpu { struct Terrain; struct Bounds; struct TerrainTriangle; }
+#endif
+
 class CVRADDispColl : public CDispCollTree
 {
 public:
@@ -52,6 +56,11 @@ public:
 	inline void GetVert( int iVert, Vector &vecVert )					{ Assert( ( iVert >= 0 ) && ( iVert < GetSize() ) ); vecVert = m_aVerts[iVert]; }
 	inline void GetVertNormal( int iVert, Vector &vecNormal )			{ Assert( ( iVert >= 0 ) && ( iVert < GetSize() ) ); vecNormal = m_aVertNormals[iVert]; }
 	inline Vector2D const& GetLuxelCoord( int iLuxel )					{ Assert( ( iLuxel >= 0 ) && ( iLuxel < GetSize() ) ); return m_aLuxelCoords[iLuxel]; }
+
+#ifdef _WIN64
+	bool CopyTerrain(leafgpu::Terrain &tree, CUtlVector<leafgpu::Bounds> &bounds,
+		CUtlVector<leafgpu::TerrainTriangle> &triangles);
+#endif
 
 	// Raytracing
 	void AddPolysForRayTrace( void );

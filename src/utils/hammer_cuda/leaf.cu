@@ -45,8 +45,8 @@ __device__ bool rectangle(const Face &face, Vec pt, Hit &out)
 	t -= face.mins[1];
 	if (s>face.size[0] || t>face.size[1])
 		return false;
-	out.s=s;
-	out.t=t;
+	out.surface.s=s;
+	out.surface.t=t;
 	return true;
 }
 
@@ -64,16 +64,16 @@ __device__ bool nodeHit(const Scene &s, const Node &node, Vec pt, float f, Hit &
 		}
 		else if (rectangle(face,pt,out))
 		{
-			out.face=index;
-			out.fraction=f;
+			out.surface.face=index;
+			out.surface.fraction=f;
 			return true;
 		}
 	}
 	// Prefer ordinary surfaces. The last sky winding wins, with no UV.
 	if (sky==Miss)
 		return false;
-	out.face=sky;
-	out.flags=Sky;
+	out.surface.face=sky;
+	out.flags|=Sky;
 	return true;
 }
 
@@ -101,43 +101,86 @@ __device__ bool intersects(const Box &box, Vec o, Vec d, Vec inv)
 	return lo<=hi;
 }
 
+// Same slabs as IntersectRayWithFourBoxes. Ray_t::InvDelta uses
+// actual division here (unlike the SIMD top-level bounds test).
+__device__ inline bool childHit(const Bounds &box, Vec start, Vec inv)
+{
+	float lo=0.f, hi=1.f;
+#pragma unroll
+	for (int j=0; j<3; ++j)
+	{
+		float a=((axis(box.mins,j)-axis(start,j))-0.03125f)*axis(inv,j);
+		float b=((axis(box.maxs,j)-axis(start,j))+0.03125f)*axis(inv,j);
+		lo=fmaxf(lo,fminf(a,b));
+		hi=fminf(hi,fmaxf(a,b));
+	}
+	return lo<=hi;
+}
+
+__device__ inline Vec cross3(Vec a, Vec b)
+{
+	return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};
+}
+
+__device__ inline void terrainTriangle(const TerrainTriangle &t, int face, Vec o, Vec d, Hit &out)
+{
+	Vec e1=sub(t.b.pos,t.a.pos), e2=sub(t.c.pos,t.a.pos);
+	Vec x=cross3(d,e2);
+	float det=dot(x,e1);
+	if (fabsf(det)<1.e-6f)
+		return;
+	float inv=1.f/det;
+	Vec offset=sub(o,t.a.pos);
+	float u=dot(x,offset)*inv;
+	Vec y=cross3(offset,e1);
+	float v=dot(y,d)*inv;
+	if (!(u>=0 && v>=0 && u+v<=1.f))
+		return;
+	float distance=dot(y,e2)*inv;
+	if (distance>0 && distance<out.surface.fraction)
+	{
+		out.surface.fraction=distance;
+		out.surface.face=face;
+		out.surface.s=(t.a.s+u*(t.b.s-t.a.s))+v*(t.c.s-t.a.s);
+		out.surface.t=(t.a.t+u*(t.b.t-t.a.t))+v*(t.c.t-t.a.t);
+	}
+}
+
+__device__ inline void terrainHit(const Scene &s, const Terrain &tree, Vec o, Vec d, Hit &out)
+{
+	Vec inv={d.x==0 ? FLT_MAX : 1.f/d.x, d.y==0 ? FLT_MAX : 1.f/d.y, d.z==0 ? FLT_MAX : 1.f/d.z};
+	// Every leaf is at the same depth. Walking children in ascending
+	// order reproduces the SDK's BFS leaf order and strict tie breaks.
+	// Node 0 is the root. Every other node has exactly one parent.
+	int node=1;
+	for (;;)
+	{
+		if (childHit(s.bounds[tree.firstBound+node-1],o,inv))
+		{
+			if (node<tree.nodes)
+			{
+				node=4*node+1;
+				continue;
+			}
+			int first=tree.firstTriangle+2*(node-tree.nodes);
+			terrainTriangle(s.triangles[first],tree.face,o,d,out);
+			terrainTriangle(s.triangles[first+1],tree.face,o,d,out);
+		}
+		while ((node&3)==0)
+		{
+			node=(node-1)/4;
+			if (!node)
+				return;
+		}
+		++node;
+	}
+}
+
+template<bool Vertex>
 __device__ bool leafHit(const Scene &s, int index, Vec o, Vec d, Vec inv, int2 &seen,
-                        float lo, float hi, Hit &out, Batch &batch)
+                        float lo, float hi, Hit &out)
 {
 	Leaf leaf = s.leaves[index];
-	// ClipRayToDispInLeaf tests the entire original ray in visit order,
-	// not just [lo,hi]. The host resolves these visits before shading.
-	// Remembering an ID is safe only after scheduling the entire leaf.
-	// Eviction may add redundant visits but never loses a displacement.
-	bool visit=false;
-	for (int j=0; j<leaf.boxes; ++j)
-	{
-		const Box &box=s.boxes[leaf.firstBox+j];
-		if (box.id!=seen.x && box.id!=seen.y && intersects(box,o,d,inv))
-		{
-			seen.y=seen.x;
-			seen.x=box.id;
-			visit=true;
-			break;
-		}
-	}
-	if (visit)
-	{
-		if (out.count==MaxDispLeaves)
-		{
-			out.face=Retry;
-			return true;
-		}
-		if (out.count<InlineLeaves)
-			out.leaves[out.count]=static_cast<unsigned short>(index);
-		else
-		{
-			if (out.count==InlineLeaves)
-				out.spill=atomicAdd(&batch.used,1);
-			batch.trails[out.spill].leaves[out.count-InlineLeaves]=static_cast<unsigned short>(index);
-		}
-		++out.count;
-	}
 	for (int i=0; i<leaf.count; ++i)
 	{
 		int faceIndex = s.indices[leaf.first+i];
@@ -152,19 +195,46 @@ __device__ bool leafHit(const Scene &s, int index, Vec o, Vec d, Vec inv, int2 &
 			continue;
 		float f=front/(front-back);
 		float mid=lo*(1.f-f)+hi*f;
-		if (mid<out.fraction && rectangle(face,add(o,mul(d,mid)),out))
+		if (mid<out.surface.fraction && rectangle(face,add(o,mul(d,mid)),out))
 		{
-			out.fraction=mid;
-			out.face=faceIndex;
+			out.surface.fraction=mid;
+			out.surface.face=faceIndex;
 		}
 	}
-	if (out.face!=Miss && visit)
-		out.flags=DetailInLastLeaf;
-	return out.face!=Miss;
+	// All detail brushes precede all displacements within this leaf.
+	// Each displacement always tests the entire ray, so a repeated ID
+	// cannot improve its own result (strict <) even after eviction.
+	for (int j=0; j<leaf.boxes; ++j)
+	{
+		const Box &box=s.boxes[leaf.firstBox+j];
+		if (box.id==seen.x || box.id==seen.y || !intersects(box,o,d,inv))
+			continue;
+		seen.y=seen.x;
+		seen.x=box.id;
+		out.flags|=Visit;
+		const Terrain &tree=s.terrain[box.id];
+		if (tree.face>=0)
+			terrainHit(s,tree,o,d,out);
+	}
+	if (out.surface.face==Miss)
+		return false;
+	if (!Vertex)
+		return true;
+	if (out.first.face!=Miss)
+	{
+		out.flags|=NeedMore;
+		return true;
+	}
+	out.first=out.surface;
+	// A later leaf only matters if its hit is strictly closer. The
+	// next node surface, on the other hand, may be farther.
+	out.surface.face=Miss;
+	return false;
 }
 
 struct Pending { int node, farChild; float mid, end; };
-__device__ void walk(const Scene &s, Vec o, Vec d, Vec inv, Hit &out, Batch &batch)
+template<bool Vertex>
+__device__ void walk(const Scene &s, Vec o, Vec d, Vec inv, Hit &out)
 {
 	// Iterative form of bsplib.cpp:EnumerateNodesAlongRay_R. The split
 	// fraction is clamped to the original ray, not to the current span.
@@ -191,7 +261,7 @@ __device__ void walk(const Scene &s, Vec o, Vec d, Vec inv, Hit &out, Batch &bat
 			{
 				if (top==depth)
 				{
-					out.face=Retry;
+					out.surface.face=Retry;
 					return;
 				}
 				bool side=front<0;
@@ -201,7 +271,7 @@ __device__ void walk(const Scene &s, Vec o, Vec d, Vec inv, Hit &out, Batch &bat
 				hi=mid;
 			}
 		}
-		if (leafHit(s,-1-index,o,d,inv,seen,lo,hi,out,batch) || !top)
+		if (leafHit<Vertex>(s,-1-index,o,d,inv,seen,lo,hi,out) || !top)
 			return;
 		Pending p=todo[--top];
 		const Node &n=s.nodes[p.node];
@@ -213,31 +283,41 @@ __device__ void walk(const Scene &s, Vec o, Vec d, Vec inv, Hit &out, Batch &bat
 	}
 }
 
-__global__ void ambient(Scene scene, const Vec *origins, int count, Batch *out, const unsigned *rcp)
+template<int Rays>
+__global__ void ambient(Scene scene, const Sample *origins, int count, Batch *out, const unsigned *rcp)
 {
 	int i=blockIdx.x*blockDim.x+threadIdx.x;
-	if (i>=count*Directions)
+	if (i>=count*Rays)
 		return;
 	// Adjacent lanes share one direction in one leaf.
 	int j=i/count;
-	Vec start=origins[i-j*count];
+	const Sample &sample=origins[i-j*count];
+	Vec start=sample.point;
 	Vec delta=sub(add(start,scene.offsets[j]),start);
 	Hit &hit=out->hits[i];
-	hit.face=Miss;
-	hit.fraction=1.f;
-	hit.flags=hit.count=0;
+	hit.surface={Miss,1.f,0.f,0.f};
+	hit.first={Miss,1.f,0.f,0.f};
+	hit.flags=0;
+	// Offsets are already scaled by MAX_TRACE_LENGTH. Reject only
+	// clearly back-facing directions. The host checks actual validity
+	// independently and can retrace a disputed sample.
+	if (Rays==VertexDirections && dot(sample.normal,scene.offsets[j]) < -1.f)
+	{
+		hit.surface.face=BackFacing;
+		return;
+	}
 	Vec inv={sse_rcp::reciprocal(delta.x,rcp),sse_rcp::reciprocal(delta.y,rcp),sse_rcp::reciprocal(delta.z,rcp)};
-	walk(scene,start,delta,inv,hit,*out);
+	walk<Rays==VertexDirections>(scene,start,delta,inv,hit);
 }
 
-// One stream and a fixed staging area per pass. CPU workers perform
-// displacement and lightmap work concurrently outside the submission lock.
+// One stream and a fixed staging area per pass. CPU workers shade
+// resolved hits concurrently outside the submission lock.
 struct Context
 {
 	Scene scene = {};
 	SRWLOCK lock = SRWLOCK_INIT;
 	cudaStream_t stream = nullptr;
-	Vec *origins = nullptr;
+	Sample *origins = nullptr;
 	const unsigned *rcp = nullptr;
 	Batch *result = nullptr, *staging = nullptr;
 	bool failed = false;
@@ -259,6 +339,9 @@ struct Context
 		unsigned seeds[sse_rcp::Seeds];
 		return sse_rcp::build(seeds) && cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking)==cudaSuccess
 			&& upload(rcp,seeds,sse_rcp::Seeds)
+			&& upload(scene.terrain,s.terrain,s.terrainCount)
+			&& upload(scene.bounds,s.bounds,s.boundCount)
+			&& upload(scene.triangles,s.triangles,s.triangleCount)
 			&& upload(scene.boxes,s.boxes,s.boxCount)
 			&& upload(scene.nodes,s.nodes,s.nodeCount)
 			&& upload(scene.leaves,s.leaves,s.leafCount)
@@ -268,7 +351,7 @@ struct Context
 			&& upload(scene.offsets,s.offsets,Directions)
 			// The nonblocking stream does not wait on default-stream uploads.
 			&& cudaStreamSynchronize(nullptr)==cudaSuccess
-			&& cudaMalloc(&origins,sizeof(Vec)*MaxSamples)==cudaSuccess
+			&& cudaMalloc(&origins,sizeof(Sample)*MaxVertices)==cudaSuccess
 			&& cudaMalloc(&result,bytes)==cudaSuccess
 			&& cudaMallocHost(&staging,bytes)==cudaSuccess;
 	}
@@ -280,6 +363,9 @@ struct Context
 		if (result) cudaFree(result);
 		if (origins) cudaFree(origins);
 		if (rcp) cudaFree((void *)rcp);
+		if (scene.terrain) cudaFree((void *)scene.terrain);
+		if (scene.bounds) cudaFree((void *)scene.bounds);
+		if (scene.triangles) cudaFree((void *)scene.triangles);
 		if (scene.boxes) cudaFree((void *)scene.boxes);
 		if (scene.nodes) cudaFree((void *)scene.nodes);
 		if (scene.leaves) cudaFree((void *)scene.leaves);
@@ -289,34 +375,24 @@ struct Context
 		if (scene.offsets) cudaFree((void *)scene.offsets);
 	}
 
-	bool execute(const Vec *in, int count, Batch *out)
+	template<int Rays>
+	bool execute(const Sample *in, int count, Batch *out)
 	{
-		if (cudaMemsetAsync(&result->used,0,sizeof(int),stream)!=cudaSuccess ||
-			cudaMemcpyAsync(origins,in,sizeof(Vec)*count,cudaMemcpyHostToDevice,stream)!=cudaSuccess)
+		if (cudaMemcpyAsync(origins,in,sizeof(Sample)*count,cudaMemcpyHostToDevice,stream)!=cudaSuccess)
 			return false;
-		ambient<<<(Directions*count+127)/128,128,0,stream>>>(scene,origins,count,result,rcp);
-		size_t bytes=offsetof(Batch,hits)+sizeof(Hit)*Directions*count;
+		ambient<Rays><<<(Rays*count+127)/128,128,0,stream>>>(scene,origins,count,result,rcp);
+		size_t bytes=sizeof(Hit)*Rays*count;
 		if (cudaGetLastError()!=cudaSuccess ||
 			cudaMemcpyAsync(staging,result,bytes,cudaMemcpyDeviceToHost,stream)!=cudaSuccess ||
 			cudaStreamSynchronize(stream)!=cudaSuccess)
 			return false;
-		if (staging->used<0 || staging->used>count*Directions)
-			return false;
-		memcpy(out,staging,bytes);
-		if (staging->used)
-		{
-			size_t extra=sizeof(Trail)*staging->used;
-			if (cudaMemcpyAsync(staging->trails,result->trails,extra,cudaMemcpyDeviceToHost,stream)!=cudaSuccess ||
-				cudaStreamSynchronize(stream)!=cudaSuccess)
-				return false;
-			memcpy(out->trails,staging->trails,extra);
-		}
+		memcpy(out->hits,staging->hits,bytes);
 		return true;
 	}
 };
 }
 
-extern "C" __declspec(dllexport) void *CreateLeafV3(const leafgpu::Scene *s)
+extern "C" __declspec(dllexport) void *CreateLeafV5(const leafgpu::Scene *s)
 {
 	auto *c = new(std::nothrow) leafgpu::Context;
 	if (c && c->init(*s))
@@ -325,13 +401,14 @@ extern "C" __declspec(dllexport) void *CreateLeafV3(const leafgpu::Scene *s)
 	return nullptr;
 }
 
-extern "C" __declspec(dllexport) int TraceLeafV3(void *handle, const leafgpu::Vec *in, int count, leafgpu::Batch *out)
+template<int Rays, int Capacity>
+static int traceBatch(void *handle, const leafgpu::Sample *in, int count, leafgpu::Batch *out)
 {
-	if (count<1 || count>leafgpu::MaxSamples)
+	if (count<1 || count>Capacity)
 		return 0;
 	auto *c=static_cast<leafgpu::Context *>(handle);
 	AcquireSRWLockExclusive(&c->lock);
-	bool ok=!c->failed && c->execute(in,count,out);
+	bool ok=!c->failed && c->execute<Rays>(in,count,out);
 	// A launch or download can fail after an asynchronous copy from
 	// the caller's input. Drain it before that storage can be reused.
 	if (!ok && !c->failed)
@@ -341,7 +418,17 @@ extern "C" __declspec(dllexport) int TraceLeafV3(void *handle, const leafgpu::Ve
 	return ok;
 }
 
-extern "C" __declspec(dllexport) void DestroyLeafV3(void *handle)
+extern "C" __declspec(dllexport) int TraceLeafV5(void *handle, const leafgpu::Sample *in, int count, leafgpu::Batch *out)
+{
+	return traceBatch<leafgpu::Directions,leafgpu::MaxSamples>(handle,in,count,out);
+}
+
+extern "C" __declspec(dllexport) int TraceVertexBspV3(void *handle, const leafgpu::Sample *in, int count, leafgpu::Batch *out)
+{
+	return traceBatch<leafgpu::VertexDirections,leafgpu::MaxVertices>(handle,in,count,out);
+}
+
+extern "C" __declspec(dllexport) void DestroyLeafV5(void *handle)
 {
 	delete static_cast<leafgpu::Context *>(handle);
 }

@@ -1774,7 +1774,7 @@ void GatherSampleSkyLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, i
 void GatherSampleAmbientSkySSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
 							   FourVectors const& pos, FourVectors *pNormals, int normalCount, int iThread,
 							   int nLFlags, int static_prop_index_to_ignore,
-							   float flEpsilon, const byte *skyVisibility )
+							   float flEpsilon, const byte *skyVisibility, const byte *vertexVisibility = NULL )
 {
 
 	bool bIgnoreNormals = ( nLFlags & GATHERLFLAGS_IGNORE_NORMALS ) != 0;
@@ -1818,7 +1818,7 @@ void GatherSampleAmbientSkySSE( SSE_sampleLightOutput_t &out, directlight_t *dl,
 	{
 		FourVectors anorm;
 #ifdef _WIN64
-		if (useSky && !skyGPU.check)
+		if ((useSky && !skyGPU.check) || vertexVisibility)
 			anorm.DuplicateVector(skyGPU.normals[j]);
 		else
 #endif
@@ -1858,7 +1858,9 @@ void GatherSampleAmbientSkySSE( SSE_sampleLightOutput_t &out, directlight_t *dl,
 
 		fltx4 fractionVisible = Four_Ones;
 #ifdef _WIN64
-		if (useSky && masks[j] < sky::Retry && !skyGPU.check)
+		if (vertexVisibility)
+			fractionVisible=vertexVisibility[j] ? Four_Ones : Four_Zeros;
+		else if (useSky && masks[j] < sky::Retry && !skyGPU.check)
 			fractionVisible = SkyFraction(masks[j]);
 		else
 #endif
@@ -1912,7 +1914,7 @@ void GatherSampleAmbientSkySSE( SSE_sampleLightOutput_t &out, directlight_t *dl,
 void GatherSampleStandardLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
 								  FourVectors const& pos, FourVectors *pNormals, int normalCount, int iThread,
 								  int nLFlags, int static_prop_index_to_ignore,
-								  float flEpsilon )
+								  float flEpsilon, Vector *deferredTarget = NULL )
 {
 	bool bIgnoreNormals = ( nLFlags & GATHERLFLAGS_IGNORE_NORMALS ) != 0;
 
@@ -2052,9 +2054,20 @@ void GatherSampleStandardLightSSE( SSE_sampleLightOutput_t &out, directlight_t *
 		out.m_flFalloff = MulSIMD( mult, out.m_flFalloff );
 	}
 
+	// The caller initializes all dots to zero and masks every bump
+	// basis by the first. With all four lanes facing away, a shadow
+	// ray cannot affect any result. Preserve the computed falloff.
+	if (!g_bTextureShadows && TestSignSIMD(CmpEqSIMD(dot,Four_Zeros))==0xF)
+		return;
+
 	// Raytrace for visibility function
 	fltx4 fractionVisible = Four_Ones;
-	TestLine( pos, src, &fractionVisible, static_prop_index_to_ignore);
+	// Only the static vertex batch supplies a target. Its four lanes
+	// are identical; defer the binary visibility test, not attenuation.
+	if (deferredTarget)
+		*deferredTarget=src.Vec(0);
+	else
+		TestLine( pos, src, &fractionVisible, static_prop_index_to_ignore );
 	dot = MulSIMD( fractionVisible, dot );
 	out.m_flDot[0] = dot;
 
@@ -2069,6 +2082,10 @@ void GatherSampleStandardLightSSE( SSE_sampleLightOutput_t &out, directlight_t *
 		}
 	}
 }
+
+#ifdef _WIN64
+#include "../hammer_cuda/vertex_direct.inc"
+#endif
 
 // returns dot product with normal and delta
 // dl - light

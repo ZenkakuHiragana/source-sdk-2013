@@ -46,6 +46,17 @@ enum { MaxSegments = 65536 };
 typedef void *(*CreateSegments)(const Scene *, const Vec *, int);
 typedef int (*TraceSegments)(void *, const SegmentPacket *, int, unsigned char *);
 
+// Four equal SSE lanes (one static prop vertex), never a general
+// packet. Local lights supply an endpoint. Sky rays supply a direction
+// index and optionally the transformed origin for one sky camera.
+enum { VertexSky = Directions/(16*4), MaxVertexRays = 65536 };
+struct VertexRay
+{
+	Vec origin, target;
+	int skip, direction; // -1 local; 0..39 sky; 40..79 sky with recursion
+};
+typedef int (*TraceVertices)(void *, const VertexRay *, int, unsigned char *);
+
 struct Stats
 {
 	unsigned long long batches, packets;

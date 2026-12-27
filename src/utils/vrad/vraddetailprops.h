@@ -15,7 +15,7 @@
 #include "mathlib/anorms.h"
 
 
-namespace leafgpu { struct Hit; struct Trail; }
+namespace leafgpu { struct Hit; }
 
 // Calculate the lighting at whatever surface the ray hits.
 // Note: this ADDS to the values already in color. So if you want absolute
@@ -26,7 +26,7 @@ void CalcRayAmbientLighting(
 	const Vector &vEnd,
 	float tanTheta,			// tangent of the inner angle of the cone
 	Vector color[MAX_LIGHTSTYLES], // The color contribution from each lightstyle.
-	const leafgpu::Hit *hit = nullptr, const leafgpu::Trail *trails = nullptr, bool verify = false
+	const leafgpu::Hit *hit = nullptr, bool verify = false
 	);
 
 bool CastRayInLeaf( int iThread, const Vector &start, const Vector &end, int leafIndex, float *pFraction, Vector *pNormal );

@@ -155,9 +155,9 @@ static void ComputeAmbientFromSphericalSamples( int iThread, const Vector &vStar
 		Vector lightStyleColors[MAX_LIGHTSTYLES];
 		lightStyleColors[0].Init();	// We only care about light style 0 here.
 		const leafgpu::Hit *hit=batch ? &batch->hits[i*stride+point] : NULL;
-		if (hit && hit->face==leafgpu::Retry)
+		if (hit && hit->surface.face==leafgpu::Retry)
 			hit=NULL;
-		CalcRayAmbientLighting( iThread, vStart, vEnd, tanTheta, lightStyleColors, hit, batch ? batch->trails : NULL, check );
+		CalcRayAmbientLighting( iThread, vStart, vEnd, tanTheta, lightStyleColors, hit, check );
 	
 		radcolor[i] = lightStyleColors[0];
 	}

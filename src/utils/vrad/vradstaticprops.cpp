@@ -55,6 +55,12 @@ struct colorVertex_t
 	bool	m_bValid;
 };
 
+#include "../hammer_cuda/vertex.h"
+struct VertexQueue;
+#ifdef _WIN64
+#include "../hammer_cuda/vertex_queue.inc"
+#endif
+
 // a texel suitable for a model
 struct colorTexel_t
 {
@@ -265,7 +271,7 @@ private:
 	
 	// local thread version
 	static void ThreadComputeStaticPropLighting( int iThread, void *pUserData );
-	void ComputeLightingForProp( int iThread, int iStaticProp );
+	void ComputeLightingForProp( int iThread, int iStaticProp, VertexQueue *queue );
 
 	// Methods associated with unserializing static props
 	void UnserializeModelDict( CUtlBuffer& buf );
@@ -333,7 +339,7 @@ private:
 
 	bool m_bIgnoreStaticPropTrace;
 
-	void ComputeLighting( CStaticProp &prop, int iThread, int prop_index, CComputeStaticPropLightingResults *pResults );
+	void ComputeLighting( CStaticProp &prop, int iThread, int prop_index, CComputeStaticPropLightingResults *pResults, VertexQueue *queue = NULL );
 	void ApplyLightingToStaticProp( int iStaticProp, CStaticProp &prop, const CComputeStaticPropLightingResults *pResults );
 
 	void SerializeLighting();
@@ -1222,30 +1228,8 @@ void ComputeDirectLightingAtPoint( Vector &position, Vector &normal, Vector &out
 		if ( !PVSCheck( dl->pvs, cluster ) )
 			continue;
 
-		// push the vertex towards the light to avoid surface acne
-		Vector adjusted_pos = position;
-		float flEpsilon = 0.0;
-
-		if  (dl->light.type != emit_skyambient)
-		{
-			// push towards the light
-			Vector fudge;
-			if ( dl->light.type == emit_skylight )
-				fudge = -( dl->light.normal);
-			else
-			{
-				fudge = dl->light.origin-position;
-				VectorNormalize( fudge );
-			}
-			fudge *= 4.0;
-			adjusted_pos += fudge;
-		}
-		else 
-		{
-			// push out along normal
-			adjusted_pos += 4.0 * normal;
-//			flEpsilon = 1.0;
-		}
+		const Vector adjusted_pos=vertex::Offset(dl,position,normal);
+		const float flEpsilon=0.0f;
 
 		FourVectors adjusted_pos4;
 		FourVectors normal4;
@@ -1360,7 +1344,7 @@ void CVradStaticPropMgr::ApplyLightingToStaticProp( int iStaticProp, CStaticProp
 // sources at each ray termination. Use the winding data to distribute the unique vertexes
 // into the rendering layout.
 //-----------------------------------------------------------------------------
-void CVradStaticPropMgr::ComputeLighting( CStaticProp &prop, int iThread, int prop_index, CComputeStaticPropLightingResults *pResults )
+void CVradStaticPropMgr::ComputeLighting( CStaticProp &prop, int iThread, int prop_index, CComputeStaticPropLightingResults *pResults, VertexQueue *queue )
 {
 	CUtlVector<badVertex_t>		badVerts;
 
@@ -1449,6 +1433,13 @@ void CVradStaticPropMgr::ComputeLighting( CStaticProp &prop, int iThread, int pr
 					}
 					else
 					{
+#ifdef _WIN64
+						if (queue)
+						{
+							queue->append(colorVerts[numVertexes++],samplePosition,sampleNormal,skip_prop,nFlags);
+							continue;
+						}
+#endif
 						Vector direct_pos=samplePosition;
 							
 						
@@ -1483,6 +1474,12 @@ void CVradStaticPropMgr::ComputeLighting( CStaticProp &prop, int iThread, int pr
 				}
 			}
 			
+#ifdef _WIN64
+			// Recovered positions use the original CPU routine and flags.
+			// No pending item may cross a model (or an output allocation).
+			if (queue)
+				queue->flush(skip_prop,nFlags);
+#endif
 			// color in the bad vertexes
 			// when entire model has no lighting origin and no valid neighbors
 			// must punt, leave black coloring
@@ -1800,23 +1797,28 @@ void CVradStaticPropMgr::VMPI_ReceiveStaticPropResults( int iStaticProp, Message
 }
 #endif
 
-void CVradStaticPropMgr::ComputeLightingForProp( int iThread, int iStaticProp )
+void CVradStaticPropMgr::ComputeLightingForProp( int iThread, int iStaticProp, VertexQueue *queue )
 {
 	// Compute the lighting.
 	CComputeStaticPropLightingResults results;
-	ComputeLighting( m_StaticProps[iStaticProp], iThread, iStaticProp, &results );
+	ComputeLighting( m_StaticProps[iStaticProp], iThread, iStaticProp, &results, queue );
 	ApplyLightingToStaticProp( iStaticProp, m_StaticProps[iStaticProp], &results );
 }
 
 void CVradStaticPropMgr::ThreadComputeStaticPropLighting( int iThread, void *pUserData )
 {
+	VertexQueue *queue = NULL;
+#ifdef _WIN64
+	VertexQueue local(iThread);
+	if (local.active())
+		queue = &local;
+#endif
 	while (1)
 	{
 		int j = GetThreadWork ();
 		if (j == -1)
 			break;
-		CComputeStaticPropLightingResults results;
-		g_StaticPropMgr.ComputeLightingForProp( iThread, j );
+		g_StaticPropMgr.ComputeLightingForProp( iThread, j, queue );
 	}
 }
 
@@ -1830,7 +1832,10 @@ void CVradStaticPropMgr::ComputeLighting( int iThread )
 	int count = m_StaticProps.Count();
 	if ( !count )
 	{
-		// nothing to do
+#ifdef _WIN64
+		if (g_checkProps)
+			Error("CUDA prop check requires at least one static prop.\n");
+#endif
 		return;
 	}
 
@@ -1853,7 +1858,13 @@ void CVradStaticPropMgr::ComputeLighting( int iThread )
 	else
 #endif
 	{
+#ifdef _WIN64
+		BeginVertexPass();
+#endif
 		RunThreadsOn(count, true, ThreadComputeStaticPropLighting);
+#ifdef _WIN64
+		EndVertexPass();
+#endif
 	}
 
 	// restore default

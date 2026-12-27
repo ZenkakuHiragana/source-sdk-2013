@@ -18,7 +18,7 @@
 #include "studio.h"
 #include "pacifier.h"
 #include "vraddetailprops.h"
-#include "../hammer_cuda/leaf.h"
+#include "../hammer_cuda/vertex.h"
 #include "mathlib/halton.h"
 #include "byteswap.h"
 
@@ -573,50 +573,18 @@ bool CastRayInLeaf( int iThread, const Vector &start, const Vector &end, int lea
 	return pFraction[0] != 1.0f ? true : false;
 }
 
-// A displacement can win even if the hit is outside the leaf span.
-// The first leaf with any hit ends the SDK walk. Only compare distance
-// to a detail brush when that brush was hit in the very same leaf.
-static void ResolveAmbientHit(CLightSurface &result, const Ray_t &ray, const leafgpu::Hit &hit,
-	const leafgpu::Trail *trails)
+// Intersections from nodes are unconditional, even when the previous
+// ray left a smaller distance. Sky surfaces do not change that distance.
+static void SetSurface(CLightSurface &result, const leafgpu::Impact &hit, bool sky)
 {
-	using namespace leafgpu;
-	if (hit.face < Miss || hit.face >= numfaces || hit.count > MaxDispLeaves)
-		Error("Invalid CUDA leaf result.\n");
-
-	if (hit.count)
+	if (hit.face<leafgpu::Miss || hit.face>=numfaces)
+		Error("Invalid CUDA BSP hit.\n");
+	result.m_pSurface=hit.face<0 ? NULL : &g_pFaces[hit.face];
+	if (result.m_pSurface && !sky)
 	{
-		DispTested_t &tested = s_DispTested[result.m_iThread];
-		StaticDispMgr()->StartRayTest(tested);
-		for (int i=0; i<hit.count; ++i)
-		{
-			int leaf=i<InlineLeaves ? hit.leaves[i] : trails[hit.spill].leaves[i-InlineLeaves];
-			if (leaf >= numleafs)
-				Error("Invalid CUDA displacement leaf.\n");
-			float dist;
-			dface_t *face;
-			Vector2D uv;
-			StaticDispMgr()->ClipRayToDispInLeaf(tested,ray,leaf,dist,face,uv);
-			bool sameLeaf = (i+1==hit.count) && (hit.flags & DetailInLastLeaf);
-			if (dist < (sameLeaf ? hit.fraction : 1.f))
-			{
-				result.m_pSurface=face;
-				result.m_HitFrac=dist;
-				result.m_LuxelCoord=uv;
-				result.m_bHasLuxel=true;
-				return;
-			}
-		}
-	}
-
-	if (hit.face!=Miss)
-	{
-		result.m_pSurface=&g_pFaces[hit.face];
 		result.m_HitFrac=hit.fraction;
-		if (!(hit.flags & Sky))
-		{
-			result.m_bHasLuxel=true;
-			result.m_LuxelCoord.Init(hit.s,hit.t);
-		}
+		result.m_bHasLuxel=true;
+		result.m_LuxelCoord.Init(hit.s,hit.t);
 	}
 }
 
@@ -642,7 +610,7 @@ static void CheckAmbientHit(CLightSurface &gpu, const Ray_t &ray)
 // Ray represents a cone, tanTheta is the tan of the inner cone angle
 //-----------------------------------------------------------------------------
 void CalcRayAmbientLighting( int iThread, const Vector &vStart, const Vector &vEnd, float tanTheta, Vector color[MAX_LIGHTSTYLES],
-	const leafgpu::Hit *hit, const leafgpu::Trail *trails, bool verify )
+	const leafgpu::Hit *hit, bool verify )
 {
 	Ray_t ray;
 	ray.Init( vStart, vEnd, vec3_origin, vec3_origin );
@@ -652,7 +620,7 @@ void CalcRayAmbientLighting( int iThread, const Vector &vStart, const Vector &vE
 	CLightSurface surfEnum(iThread);
 	if (hit)
 	{
-		ResolveAmbientHit(surfEnum,ray,*hit,trails);
+		SetSurface(surfEnum,hit->surface,(hit->flags & leafgpu::Sky)!=0);
 		if (verify)
 			CheckAmbientHit(surfEnum,ray);
 		if (!surfEnum.m_pSurface)
@@ -729,8 +697,8 @@ static void ComputeAmbientLightingAtPoint( int iThread, const Vector &origin, Ve
 // Trace hemispherical rays from a vertex, accumulating indirect
 // sources at each ray termination.
 //-----------------------------------------------------------------------------
-void ComputeIndirectLightingAtPoint( Vector &position, Vector &normal, Vector &outColor,
-									 int iThread, bool force_fast, bool bIgnoreNormals )
+static void GatherIndirectSamples(Vector &position, Vector &normal, Vector &outColor,
+	int iThread, bool force_fast, bool bIgnoreNormals, const leafgpu::Batch *batch, int index, int stride)
 {
 	Ray_t			ray;
 	CLightSurface	surfEnum(iThread);
@@ -770,8 +738,35 @@ void ComputeIndirectLightingAtPoint( Vector &position, Vector &normal, Vector &o
 		VectorAdd( position, vEnd, vEnd );
 
 		ray.Init( position, vEnd, vec3_origin, vec3_origin );
-		if ( !surfEnum.FindIntersection( ray ) )
-			continue;
+		if (!batch)
+		{
+			if (!surfEnum.FindIntersection(ray))
+				continue;
+		}
+		else
+		{
+			const leafgpu::Hit &hit=batch->hits[j*stride+index];
+			// CLightSurface carries its previous distance across directions.
+			// If two successively closer leaves could compete, the stored
+			// first one may not suffice. Rewalk only that ambiguous ray.
+			if (hit.surface.face!=leafgpu::Retry && hit.first.face>=0 && hit.first.fraction<surfEnum.m_HitFrac)
+				SetSurface(surfEnum,hit.first,false);
+			else if (hit.surface.face<leafgpu::Miss || (hit.flags & leafgpu::NeedMore))
+			{
+#ifdef _WIN64
+				if (hit.surface.face!=leafgpu::Retry)
+					vertex::CountRewalk();
+#endif
+				if (!surfEnum.FindIntersection(ray))
+					continue;
+			}
+			else
+			{
+				SetSurface(surfEnum,hit.surface,(hit.flags & leafgpu::Sky)!=0);
+				if (!surfEnum.m_pSurface)
+					continue;
+			}
+		}
 
 		// get color from surface lightmap
 		texinfo_t* pTex = &texinfo[surfEnum.m_pSurface->texinfo];
@@ -821,6 +816,18 @@ void ComputeIndirectLightingAtPoint( Vector &position, Vector &normal, Vector &o
 	{
 		VectorScale( outColor, 1.0f/totalDot, outColor );
 	}
+}
+
+void ComputeIndirectLightingAtPoint( Vector &position, Vector &normal, Vector &outColor,
+									 int iThread, bool force_fast, bool bIgnoreNormals )
+{
+	GatherIndirectSamples(position,normal,outColor,iThread,force_fast,bIgnoreNormals,NULL,0,0);
+}
+
+void vertex::GatherIndirect(Vector &point, Vector &normal, Vector &color, int thread, bool ignoreNormals,
+	const leafgpu::Batch *batch, int index, int stride)
+{
+	GatherIndirectSamples(point,normal,color,thread,true,ignoreNormals,batch,index,stride);
 }
 
 static void ComputeAmbientLighting( int iThread, DetailObjectLump_t& prop, Vector color[MAX_LIGHTSTYLES] )
