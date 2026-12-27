@@ -14,7 +14,7 @@ struct TransferPass
 	sky::Vec *points;
 	bool check, complete;
 	volatile LONG failed;
-	volatile LONG64 rays;
+	volatile LONG64 rays, retries;
 };
 TransferPass pass = {};
 
@@ -42,6 +42,26 @@ bool StartTransfers()
 	}
 	pass.context = create(&geometry.scene,pass.points,count);
 	return pass.context != NULL;
+}
+
+// Replay the original octant packet including replicated padding lanes.
+// Even a lane with no useful intersection can affect traversal of its peers.
+byte RetryTransferPacket(const sky::SegmentPacket &packet)
+{
+	const sky::Vec &a = pass.points[packet.from];
+	RayStream stream;
+	RayTracingSingleResult results[4];
+	for (int i=0; i<4; ++i)
+	{
+		const sky::Vec &b = pass.points[packet.to[i]];
+		g_RtEnv.AddToRayStream(stream,Vector(a.x,a.y,a.z),Vector(b.x,b.y,b.z),&results[i]);
+	}
+	g_RtEnv.FinishRayStream(stream);
+	byte mask = 0;
+	for (int i=0; i<4; ++i)
+		if (results[i].HitID == -1 || results[i].HitDistance >= results[i].ray_length)
+			mask |= byte(1 << i);
+	return mask;
 }
 
 // The CPU fills one four-wide stream per octant, independently per row.
@@ -111,11 +131,17 @@ public:
 		}
 		for (int i=0; i<size; ++i)
 		{
-			if (masks[i] >= sky::Retry)
+			if (masks[i] < sky::Retry)
+				continue;
+			// A per-packet rejection is not a device failure. Unknown
+			// replies and strict checks still reject the entire batch.
+			if (masks[i] != sky::Retry || pass.check)
 			{
 				InterlockedExchange(&pass.failed,1);
 				return false;
 			}
+			masks[i] = RetryTransferPacket(packets[i]);
+			InterlockedIncrement64(&pass.retries);
 		}
 		InterlockedAdd64(&pass.rays,tests);
 		return true;
@@ -135,7 +161,7 @@ void BeginTransferRays(bool check)
 {
 	pass.check = check;
 	pass.complete = false;
-	pass.rays = pass.failed = 0;
+	pass.rays = pass.retries = pass.failed = 0;
 	if (!StartTransfers())
 	{
 		if (check)
@@ -151,10 +177,13 @@ void EndTransferRays()
 		sky::Stats stats = {};
 		bool ok = pass.destroy(pass.context,&stats) && !pass.failed;
 		pass.context = NULL;
-		pass.complete = ok && pass.rays != 0;
+		pass.complete = ok && pass.rays != 0 && !pass.retries;
 		if (pass.check && (!ok || !pass.rays))
 			Error("CUDA transfer check incomplete (failure, CPU retry or no rays).\n");
-		if (ok)
+		if (ok && pass.retries)
+			Warning("CUDA transfers mixed: %lld CPU packet retries out of %llu packets; reuse disabled.\n",
+				pass.retries,stats.packets);
+		else if (ok)
 			Msg("CUDA transfers %s: %lld rays, %llu packets, %llu batches.\n",
 				pass.check ? "verified" : "complete",pass.rays,stats.packets,stats.batches);
 		else

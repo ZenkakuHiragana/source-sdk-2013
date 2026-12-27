@@ -248,8 +248,11 @@ the CPU; an interrupted batch is recomputed there as well. Remove just
   including padding, per row. Independent rows are batched. Form factors,
   thresholds and accumulation stay on CPU in the original order. Local
   workers share the load of large clusters in ranges of complete rows;
-  the MPI callback path still processes whole clusters. An
-  unsuccessful batch is replayed on CPU before committing its transfers.
+  the MPI callback path still processes whole clusters. A rejected
+  packet is recomputed on CPU as the original four rays; the log reports
+  a mixed pass and HDR transfer reuse is disabled. Device errors and
+  unknown results still replay complete uncommitted batches on CPU.
+  Strict transfer verification rejects any retry.
 - **VRAD, `-cuda_leaf`**: walk the BSP, test sky windings, lightmap
   rectangles and displacement bounds for the 162 directions per sample.
   The SDK still generates positions, resolves candidate displacements in
