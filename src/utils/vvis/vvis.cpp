@@ -929,6 +929,12 @@ int ParseCommandLine( int argc, char **argv )
 		}
 #ifdef _WIN64
 		// Checking wins over forced CUDA, which wins over automatic selection.
+		else if ( !Q_stricmp( argv[i], "-viscache" ) )
+		{
+			if ( i + 2 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-' )
+				Error( "-viscache requires a private directory before the map." );
+			g_flowCacheDir = argv[++i];
+		}
 		else if ( !Q_stricmp( argv[i], "-cuda_auto" ) )
 		{
 			if ( g_cudaFlowMode == FlowCPU )
@@ -1051,6 +1057,7 @@ void PrintUsage( int argc, char **argv )
 		"  -v (or -verbose): Turn on verbose output.\n"
 #ifdef _WIN64
 		"  -cuda_auto      : Select CPU or CUDA from the number of portal candidates.\n"
+		"  -viscache <dir> : Reuse Full VIS rows with -cuda_auto (existing private absolute directory).\n"
 		"  -cuda           : Experimental CUDA PortalFlow (full VIS only).\n"
 		"  -cuda_check     : Recompute all rows on CPU in serial solve order and compare.\n"
 #endif
@@ -1121,11 +1128,18 @@ int RunVVis( int argc, char **argv )
 
 	Msg( "Valve Software - vvis.exe (%s)\n", __DATE__ );
 	g_cudaFlowMode = FlowCPU;
+#ifdef _WIN64
+	g_flowCacheDir = NULL;
+#endif
 
 	verbose = false;
 
 	LoadCmdLineFromFile( argc, argv, source, "vvis" );
 	int i = ParseCommandLine( argc, argv );
+#ifdef _WIN64
+	if ( g_flowCacheDir && ( g_cudaFlowMode != FlowAuto || fastvis || g_TraceClusterStart >= 0 ) )
+		Warning( "PortalFlow cache: ignored outside automatic full VIS.\n" );
+#endif
 	if ( g_cudaFlowMode == FlowCheck && ( fastvis || g_TraceClusterStart >= 0 ) )
 		Error( "-cuda_check requires full visibility (no -fast or -trace)." );
 

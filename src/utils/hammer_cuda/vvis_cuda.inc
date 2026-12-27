@@ -11,6 +11,10 @@ enum CudaFlowMode
 static CudaFlowMode g_cudaFlowMode = FlowCPU;
 
 #ifdef _WIN64
+#include "flow_cache.h"
+
+static const char *g_flowCacheDir = NULL;
+
 // CPU workers independently recompute each row from the proposed *earlier*
 // rows, never from the proposed row being tested. Row zero has no inputs;
 // matching every row proves equality with serial PortalFlow by induction.
@@ -132,9 +136,21 @@ static bool TryFlow()
 			 edges.Base(),
 			 order.Base(),
 			 flood.Base()};
+	FlowCache cache;
+	const bool requested = g_cudaFlowMode == FlowAuto && g_flowCacheDir;
+	const bool prepared = requested && cache.Prepare(g_flowCacheDir, module, m, vertices.Count());
+	if (requested && !prepared)
+		Warning("PortalFlow cache: unavailable; check the directory and size limit.\n");
+	const bool hit = prepared && cache.Load(vis.Base());
+	if (prepared && !hit)
+	{
+		Msg("PortalFlow cache: miss; solving normally.\n");
+		// A short read or checksum failure may have overwritten some rows.
+		memset(vis.Base(), 0, size_t(n) * portalbytes);
+	}
 	Stats stats = {};
 	double t = Plat_FloatTime();
-	int rc = run(m, vis.Base(), &stats, FlowProgress);
+	int rc = hit ? 0 : run(m, vis.Base(), &stats, FlowProgress);
 	FreeLibrary(module);
 	if (rc)
 	{
@@ -151,10 +167,19 @@ static bool TryFlow()
 		memcpy(portals[i].portalvis, vis.Base() + i * portallongs, portalbytes);
 		portals[i].status = stat_done;
 	}
-	Msg("CUDA PortalFlow: %.4fs, batches %d, capacity retries %d, proof retries %d, peak %d, jobs %lld, "
-		"states %lld\n",
-		Plat_FloatTime() - t, stats.batches, stats.overflow, stats.replay, stats.largest, stats.jobs,
-		stats.work);
+	if (hit)
+	{
+		Msg("PortalFlow cache: hit, reused %d rows (no GPU solve).\n", n);
+	}
+	else
+	{
+		Msg("CUDA PortalFlow: %.4fs, batches %d, capacity retries %d, proof retries %d, peak %d, jobs %lld, "
+			"states %lld\n",
+			Plat_FloatTime() - t, stats.batches, stats.overflow, stats.replay, stats.largest, stats.jobs,
+			stats.work);
+		if (prepared && !cache.Save(vis.Base()))
+			Warning("PortalFlow cache: could not publish rows; keeping the computed result.\n");
+	}
 	return true;
 }
 #else

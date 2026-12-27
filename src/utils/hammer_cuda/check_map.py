@@ -63,6 +63,42 @@ def run(tool, options, args):
         print(f"Verified {sum(counts)} bounces across LDR and HDR")
 
 
+def check_viscache(prt, args):
+    # Never seed the cache with the verifier's result. Exercise the actual
+    # automatic solver, hit, corruption recovery and subsequent hit.
+    slot = (args.output / "viscache").resolve()
+    slot.mkdir()
+    record = slot / "vvis-flow-v1.bin"
+    checked = (args.output / args.bsp.name).read_bytes()
+    for case, hit in (("cold", False), ("warm", True), ("damaged", False), ("repaired", True)):
+        if case == "damaged":
+            with record.open("r+b") as file:
+                file.seek(-1, 2)
+                flipped = file.read(1)[0] ^ 1
+                file.seek(-1, 2)
+                file.write(bytes([flipped]))
+        directory = slot / case
+        directory.mkdir()
+        shutil.copyfile(args.bsp, directory / args.bsp.name)
+        shutil.copyfile(prt, directory / prt.name)
+        command = [str(args.bin / "vvis.exe"), "-cuda_auto", "-viscache", str(slot),
+                   "-threads", str(args.threads), "-game", str(args.game), args.bsp.name]
+        log = directory / "vvis.txt"
+        with log.open("xb") as stream:
+            subprocess.run(command, cwd=directory, stdout=stream, stderr=subprocess.STDOUT, check=True)
+        data = log.read_bytes()
+        if b"trying GPU" not in data:
+            raise RuntimeError(f"Use a map large enough for automatic CUDA selection: {log}")
+        if (data.count(b"PortalFlow cache: hit,") != int(hit)
+                or data.count(b"PortalFlow cache: miss;") != int(not hit)
+                or data.count(b"proof retries") != int(not hit)
+                or b"could not publish" in data or b"discarded entire GPU" in data):
+            raise RuntimeError(f"Unexpected PortalFlow cache behavior: {log}")
+        if not record.is_file() or (directory / args.bsp.name).read_bytes() != checked:
+            raise RuntimeError(f"Missing cache or output differs from ordered verification: {log}")
+    print("Verified PortalFlow cache hit and corruption recovery")
+
+
 def check_reuse(options, args):
     # The normal *_check modes deliberately bypass their own reuse path.
     # Re-run the same input without checks and require evidence of real hits.
@@ -128,10 +164,14 @@ def main():
                         help="check Final leaf ambient hits instead of bounces; can combine with sky or transfers")
     parser.add_argument("--reuse", action="store_true",
                         help="also require cache hits and byte-identical VRAD output from a second copy")
+    parser.add_argument("--viscache", action="store_true",
+                        help="also check VVIS cache reuse and corruption recovery on an auto-CUDA map")
     parser.add_argument("--only", choices=("vvis", "vrad"))
     parser.add_argument("bsp", type=Path, help="input BSP (needs matching PRT for VVIS)")
     parser.add_argument("output", type=Path, help="new, non-existing directory for copies and logs")
     args = parser.parse_args()
+    if args.viscache and args.only == "vrad":
+        parser.error("--viscache requires VVIS")
     if args.reuse and not (args.final_sky or args.transfers):
         parser.error("--reuse requires --final-sky or --transfers")
     if args.leaf and args.only == "vvis":
@@ -156,6 +196,8 @@ def main():
     if args.only != "vrad":
         shutil.copyfile(prt, args.output / prt.name)
         run("vvis", [], args)
+        if args.viscache:
+            check_viscache(prt, args)
     if args.only != "vvis":
         options = ["-both"]
         if args.final_sky or args.transfers or args.leaf:

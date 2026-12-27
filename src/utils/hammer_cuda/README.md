@@ -45,6 +45,30 @@ directory that can resolve the map's models and materials. The auto
 flag never selects a game, changes quality, or enables the experimental
 `-cuda` bounce solver.
 
+### Optional repeat builds (VVIS only)
+
+When iterating on lighting, add `-viscache "D:\private\vis"` to
+`-cuda_auto` on VVIS. Specify an existing, trusted, writable local
+directory with an absolute drive path. Reserve `vvis-flow-v1.bin` in it
+for the tool. It holds one result (up to 128 MiB of portal rows); use
+a separate directory per map to avoid eviction. No cache is used by
+default, in forced CUDA or verification mode, or on the CPU/fast/trace
+paths. A hit still builds the current BSP's PVS, PAS, fog and water data.
+
+The tool compares SHA-256 digests of both DLLs and the full solver
+inputs, including geometry, ordering and flood masks. Missing, stale or
+damaged entries cause a normal solve. Only completed GPU results replace
+the slot; a write failure does not invalidate the compile. Checksums
+detect accidental damage, not malicious replacement. Never use untrusted
+or shared download directories. To reset, remove the file when idle;
+after a crash, leftover `vvis-flow-v1.bin.<pid>.tmp` files can also be
+removed when idle. Omit the option for a clean timing or a fresh solve.
+
+To test this on a private copy, add `--viscache` to the VVIS smoke test
+below. Choose a modest map that selects CUDA automatically. The test
+always runs the full ordered CPU check first, then compares the entire
+BSP after a miss, hit, deliberately damaged entry and repaired hit.
+
 ### VRAD
 
 On local full Final jobs this requests `-cuda_sky`, `-cuda_transfers`
