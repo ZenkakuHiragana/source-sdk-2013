@@ -18,6 +18,7 @@
 #include "studio.h"
 #include "pacifier.h"
 #include "vraddetailprops.h"
+#include "../hammer_cuda/leaf.h"
 #include "mathlib/halton.h"
 #include "byteswap.h"
 
@@ -571,11 +572,76 @@ bool CastRayInLeaf( int iThread, const Vector &start, const Vector &end, int lea
 	return pFraction[0] != 1.0f ? true : false;
 }
 
+// A displacement can win even if the hit is outside the leaf span.
+// The first leaf with any hit ends the SDK walk. Only compare distance
+// to a detail brush when that brush was hit in the very same leaf.
+static void ResolveAmbientHit(CLightSurface &result, const Ray_t &ray, const leafgpu::Hit &hit,
+	const leafgpu::Trail *trails)
+{
+	using namespace leafgpu;
+	if (hit.face < Miss || hit.face >= numfaces || hit.count > MaxDispLeaves)
+		Error("Invalid CUDA leaf result.\n");
+
+	if (hit.count)
+	{
+		DispTested_t &tested = s_DispTested[result.m_iThread];
+		StaticDispMgr()->StartRayTest(tested);
+		for (int i=0; i<hit.count; ++i)
+		{
+			int leaf=i<InlineLeaves ? hit.leaves[i] : trails[hit.spill].leaves[i-InlineLeaves];
+			if (leaf >= numleafs)
+				Error("Invalid CUDA displacement leaf.\n");
+			float dist;
+			dface_t *face;
+			Vector2D uv;
+			StaticDispMgr()->ClipRayToDispInLeaf(tested,ray,leaf,dist,face,uv);
+			bool sameLeaf = (i+1==hit.count) && (hit.flags & DetailInLastLeaf);
+			if (dist < (sameLeaf ? hit.fraction : 1.f))
+			{
+				result.m_pSurface=face;
+				result.m_HitFrac=dist;
+				result.m_LuxelCoord=uv;
+				result.m_bHasLuxel=true;
+				return;
+			}
+		}
+	}
+
+	if (hit.face!=Miss)
+	{
+		result.m_pSurface=&g_pFaces[hit.face];
+		result.m_HitFrac=hit.fraction;
+		if (!(hit.flags & Sky))
+		{
+			result.m_bHasLuxel=true;
+			result.m_LuxelCoord.Init(hit.s,hit.t);
+		}
+	}
+}
+
+static void CheckAmbientHit(CLightSurface &gpu, const Ray_t &ray)
+{
+	CLightSurface cpu(gpu.m_iThread);
+	cpu.FindIntersection(ray);
+	if (cpu.m_pSurface!=gpu.m_pSurface || cpu.m_bHasLuxel!=gpu.m_bHasLuxel ||
+		cpu.m_HitFrac!=gpu.m_HitFrac ||
+		(cpu.m_bHasLuxel && (cpu.m_LuxelCoord.x!=gpu.m_LuxelCoord.x || cpu.m_LuxelCoord.y!=gpu.m_LuxelCoord.y)))
+	{
+		Error("CUDA leaf mismatch: (%g %g %g) + (%g %g %g); CPU %d %.9g (%.9g %.9g), GPU %d %.9g (%.9g %.9g).\n",
+			ray.m_Start.x,ray.m_Start.y,ray.m_Start.z,ray.m_Delta.x,ray.m_Delta.y,ray.m_Delta.z,
+			cpu.m_pSurface ? int(cpu.m_pSurface-g_pFaces) : -1,cpu.m_HitFrac,
+			cpu.m_bHasLuxel ? cpu.m_LuxelCoord.x : 0.f,cpu.m_bHasLuxel ? cpu.m_LuxelCoord.y : 0.f,
+			gpu.m_pSurface ? int(gpu.m_pSurface-g_pFaces) : -1,gpu.m_HitFrac,
+			gpu.m_bHasLuxel ? gpu.m_LuxelCoord.x : 0.f,gpu.m_bHasLuxel ? gpu.m_LuxelCoord.y : 0.f);
+	}
+}
+
 //-----------------------------------------------------------------------------
 // Computes ambient lighting along a specified ray.  
 // Ray represents a cone, tanTheta is the tan of the inner cone angle
 //-----------------------------------------------------------------------------
-void CalcRayAmbientLighting( int iThread, const Vector &vStart, const Vector &vEnd, float tanTheta, Vector color[MAX_LIGHTSTYLES] )
+void CalcRayAmbientLighting( int iThread, const Vector &vStart, const Vector &vEnd, float tanTheta, Vector color[MAX_LIGHTSTYLES],
+	const leafgpu::Hit *hit, const leafgpu::Trail *trails, bool verify )
 {
 	Ray_t ray;
 	ray.Init( vStart, vEnd, vec3_origin, vec3_origin );
@@ -583,7 +649,15 @@ void CalcRayAmbientLighting( int iThread, const Vector &vStart, const Vector &vE
 	directlight_t *pSkyLight = FindAmbientSkyLight();
 
 	CLightSurface surfEnum(iThread);
-	if (!surfEnum.FindIntersection( ray ))
+	if (hit)
+	{
+		ResolveAmbientHit(surfEnum,ray,*hit,trails);
+		if (verify)
+			CheckAmbientHit(surfEnum,ray);
+		if (!surfEnum.m_pSurface)
+			return;
+	}
+	else if (!surfEnum.FindIntersection( ray ))
 		return;
 
 	// compute the approximate radius of a circle centered around the intersection point

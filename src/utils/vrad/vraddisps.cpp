@@ -18,6 +18,9 @@
 #include "utlrbtree.h"
 #include "tier0/fasttimer.h"
 #include "disp_vrad.h"
+#ifdef _WIN64
+#include "../hammer_cuda/leaf.h"
+#endif
 
 class CBSPDispRayDistanceEnumerator;
 
@@ -118,6 +121,27 @@ public:
 
 	void StartRayTest( DispTested_t &dispTested );
 	void AddPolysForRayTrace( void );
+#ifdef _WIN64
+	void CollectAmbientBoxes(int leaf, CUtlVector<leafgpu::Box> &boxes)
+	{
+		struct Collect : public IBSPTreeDataEnumerator
+		{
+			CVRadDispMgr &manager;
+			CUtlVector<leafgpu::Box> &boxes;
+			Collect(CVRadDispMgr &m, CUtlVector<leafgpu::Box> &b) : manager(m), boxes(b) {}
+			bool FASTCALL EnumerateElement(int id, intp) override
+			{
+				Vector lo, hi;
+				manager.m_DispTrees[id].m_pDispTree->GetBounds(lo,hi);
+				leafgpu::Box box={{lo.x,lo.y,lo.z},{hi.x,hi.y,hi.z},id};
+				boxes.AddToTail(box);
+				return true;
+			}
+		} collect(*this,boxes);
+		if (m_DispTrees.Count())
+			m_pBSPTreeData->EnumerateElementsInLeaf(leaf,&collect,0);
+	}
+#endif
 
 	// general timing -- should be moved!!
 	void StartTimer( const char *name );
@@ -203,6 +227,14 @@ private:
 //-----------------------------------------------------------------------------
 
 static CVRadDispMgr	s_DispMgr;
+
+#ifdef _WIN64
+// Ask the same spatial index that ClipRayToDispInLeaf will enumerate.
+void CollectAmbientBoxes(int leaf, CUtlVector<leafgpu::Box> &boxes)
+{
+	s_DispMgr.CollectAmbientBoxes(leaf,boxes);
+}
+#endif
 
 IVRadDispMgr *StaticDispMgr( void )
 {

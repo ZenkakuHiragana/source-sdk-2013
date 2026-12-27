@@ -13,6 +13,11 @@
 #include "coordsize.h"
 #include "vstdlib/random.h"
 #include "bsptreedata.h"
+#include "../hammer_cuda/leaf.h"
+#ifdef _WIN64
+#include "../hammer_cuda/leaf.inc"
+bool g_cudaLeaf, g_checkLeaf;
+#endif
 
 static TableVector g_BoxDirections[6] = 
 {
@@ -133,7 +138,8 @@ void AddEmitSurfaceLights( const Vector &vStart, Vector lightBoxColor[6] )
 }
 
 
-void ComputeAmbientFromSphericalSamples( int iThread, const Vector &vStart, Vector lightBoxColor[6] )
+static void ComputeAmbientFromSphericalSamples( int iThread, const Vector &vStart, Vector lightBoxColor[6],
+	const leafgpu::Batch *batch, int point, int stride, bool check )
 {
 	// Figure out the color that rays hit when shot out from this position.
 	Vector radcolor[NUMVERTEXNORMALS];
@@ -146,7 +152,10 @@ void ComputeAmbientFromSphericalSamples( int iThread, const Vector &vStart, Vect
 		// Now that we've got a ray, see what surface we've hit
 		Vector lightStyleColors[MAX_LIGHTSTYLES];
 		lightStyleColors[0].Init();	// We only care about light style 0 here.
-		CalcRayAmbientLighting( iThread, vStart, vEnd, tanTheta, lightStyleColors );
+		const leafgpu::Hit *hit=batch ? &batch->hits[i*stride+point] : NULL;
+		if (hit && hit->face==leafgpu::Retry)
+			hit=NULL;
+		CalcRayAmbientLighting( iThread, vStart, vEnd, tanTheta, lightStyleColors, hit, batch ? batch->trails : NULL, check );
 	
 		radcolor[i] = lightStyleColors[0];
 	}
@@ -519,7 +528,8 @@ static byte Fixed8Fraction( float t, float tMin, float tMax )
 
 CUtlVector< CUtlVector<ambientsample_t> > g_LeafAmbientSamples;
 
-void ComputeAmbientForLeaf( int iThread, int leafID, CUtlVector<ambientsample_t> &list )
+void ComputeAmbientForLeaf( int iThread, int leafID, CUtlVector<ambientsample_t> &list,
+	leafgpu::Batch *scratch = NULL )
 {
 	CUtlVector<dplane_t> leafPlanes;
 	CLeafSampler sampler( iThread );
@@ -540,22 +550,32 @@ void ComputeAmbientForLeaf( int iThread, int leafID, CUtlVector<ambientsample_t>
 		// save compute time, only do one sample
 		volumeCount = 1;
 	}
-	int sampleCount = clamp( volumeCount, 1, 128 );
+	int sampleCount = clamp( volumeCount, 1, int(leafgpu::MaxSamples) );
 	if ( dleafs[leafID].contents & CONTENTS_SOLID )
 	{
 		// don't generate any samples in solid leaves
 		// NOTE: We copy the nearest non-solid leaf sample pointers into this leaf at the end
 		return;
 	}
-	Vector cube[6];
-	for ( int i = 0; i < sampleCount; i++ )
+	// Sampling uses a per-leaf generator. Neither color accumulation nor
+	// pruning consumes random numbers. Preserve the input and output order.
+	Vector points[leafgpu::MaxSamples];
+	for (int i=0; i<sampleCount; ++i)
+		sampler.GenerateLeafSamplePosition(leafID,leafPlanes,points[i]);
+	bool check=false;
+#ifdef _WIN64
+	if (leafPass.context)
 	{
-		// compute each candidate sample and add to the list
-		Vector samplePosition;
-		sampler.GenerateLeafSamplePosition( leafID, leafPlanes, samplePosition );
-		ComputeAmbientFromSphericalSamples( iThread, samplePosition, cube );
-		// note this will remove the least valuable sample once the limit is reached
-		AddSampleToList( list, samplePosition, cube );
+		if (!TraceLeafSamples(points,sampleCount,scratch))
+			scratch=NULL;
+		check=leafPass.check;
+	}
+#endif
+	for (int i=0; i<sampleCount; ++i)
+	{
+		Vector cube[6];
+		ComputeAmbientFromSphericalSamples(iThread,points[i],cube,scratch,i,sampleCount,check);
+		AddSampleToList(list,points[i],cube);
 	}
 
 	// remove any samples that can be reconstructed with the remaining data
@@ -565,13 +585,18 @@ void ComputeAmbientForLeaf( int iThread, int leafID, CUtlVector<ambientsample_t>
 static void ThreadComputeLeafAmbient( int iThread, void *pUserData )
 {
 	CUtlVector<ambientsample_t> list;
+	leafgpu::Batch *scratch=NULL;
+#ifdef _WIN64
+	if (leafPass.context)
+		scratch=(leafgpu::Batch *)malloc(sizeof(*scratch));
+#endif
 	while (1)
 	{
 		int leafID = GetThreadWork ();
 		if (leafID == -1)
 			break;
 		list.RemoveAll();
-		ComputeAmbientForLeaf(iThread, leafID, list);
+		ComputeAmbientForLeaf(iThread, leafID, list, scratch);
 		// copy to the output array
 		g_LeafAmbientSamples[leafID].SetCount( list.Count() );
 		for ( int i = 0; i < list.Count(); i++ )
@@ -579,6 +604,7 @@ static void ThreadComputeLeafAmbient( int iThread, void *pUserData )
 			g_LeafAmbientSamples[leafID].Element(i) = list.Element(i);
 		}
 	}
+	free(scratch);
 }
 
 #ifdef MPI
@@ -650,7 +676,19 @@ void ComputePerLeafAmbientLighting()
 	else
 #endif
 	{
+#ifdef _WIN64
+		if (g_cudaLeaf && !BeginLeafPass(g_checkLeaf))
+		{
+			if (g_checkLeaf)
+				Error("CUDA leaf check unavailable.\n");
+			Warning("CUDA leaf unavailable; using CPU.\n");
+		}
+#endif
 		RunThreadsOn(numleafs, true, ThreadComputeLeafAmbient);
+#ifdef _WIN64
+		if (g_cudaLeaf)
+			EndLeafPass();
+#endif
 	}
 
 	// now write out the data

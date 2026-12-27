@@ -1,4 +1,4 @@
-"""Run the ordered VVIS and/or VRAD bounce, sky or transfer checks on a private BSP copy."""
+"""Run the ordered VVIS and/or VRAD bounce, sky, leaf or transfer checks on a private BSP copy."""
 import argparse
 from pathlib import Path
 import re
@@ -10,11 +10,14 @@ def run(tool, options, args):
     log = args.output / (tool + ".txt")
     sky = tool == "vrad" and args.final_sky
     transfers = tool == "vrad" and args.transfers
+    leaf = tool == "vrad" and args.leaf
     flags = []
     if sky:
         flags.append("-cuda_sky_check")
     if transfers:
         flags.append("-cuda_transfers_check")
+    if leaf:
+        flags.append("-cuda_leaf_check")
     if not flags:
         flags.append("-cuda_check")
     command = [str(args.bin / (tool + ".exe")), *flags, "-threads", str(args.threads),
@@ -42,7 +45,12 @@ def run(tool, options, args):
             if len(rays) != 2:
                 raise RuntimeError(f"Expected two verified transfer passes (-both): {log}")
             print(f"Verified {sum(map(int, rays))} transfer rays across LDR and HDR")
-        if sky or transfers:
+        if leaf:
+            rays = re.findall(rb"CUDA leaf verified: ([1-9][0-9]*) rays, [0-9]+ with displacement visits, 0 CPU retries\.", data)
+            if len(rays) != 2:
+                raise RuntimeError(f"Expected two verified leaf passes (-both): {log}")
+            print(f"Verified {sum(map(int, rays))} ambient rays across LDR and HDR")
+        if sky or transfers or leaf:
             return
         counts = []
         for part in data.split(b"CUDA transfer table ready:")[1:]:
@@ -66,10 +74,14 @@ def main():
                         help="check -both -final sky visibility instead of bounces (needs light_environment)")
     parser.add_argument("--transfers", action="store_true",
                         help="check transfer rays instead of bounces; combine with --final-sky to check both")
+    parser.add_argument("--leaf", action="store_true",
+                        help="check Final leaf ambient hits instead of bounces; can combine with sky or transfers")
     parser.add_argument("--only", choices=("vvis", "vrad"))
     parser.add_argument("bsp", type=Path, help="input BSP (needs matching PRT for VVIS)")
     parser.add_argument("output", type=Path, help="new, non-existing directory for copies and logs")
     args = parser.parse_args()
+    if args.leaf and args.only == "vvis":
+        parser.error("--leaf requires VRAD")
     if args.transfers and args.only == "vvis":
         parser.error("--transfers requires VRAD")
     if args.final_sky and args.only == "vvis":
@@ -90,7 +102,7 @@ def main():
         run("vvis", [], args)
     if args.only != "vvis":
         options = ["-both"]
-        if args.final_sky or args.transfers:
+        if args.final_sky or args.transfers or args.leaf:
             options.append("-final")
         if args.gmod_lights:
             options.append("-gmod_lights")

@@ -1566,6 +1566,7 @@ static void ReceiverNormals( CPatch *patch, Vector *normals )
 #ifdef _WIN64
 static bool g_cudaSky, g_checkSky;
 static bool g_cudaTransfers, g_checkTransfers;
+extern bool g_cudaLeaf, g_checkLeaf;
 void BeginTransferRays(bool check);
 void EndTransferRays();
 void BeginFinalSky(bool check);
@@ -2430,6 +2431,7 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 #ifdef _WIN64
 	g_cudaSky = g_checkSky = false;
 	g_cudaTransfers = g_checkTransfers = false;
+	g_cudaLeaf = g_checkLeaf = false;
 #endif
 
 	int mapArg = -1;
@@ -2440,6 +2442,13 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 	for( i=1 ; i<argc ; i++ )
 	{
 #ifdef _WIN64
+		if ( !Q_stricmp(argv[i],"-cuda_leaf") || !Q_stricmp(argv[i],"-cuda_leaf_check") )
+		{
+			g_cudaLeaf = true;
+			if ( !Q_stricmp(argv[i],"-cuda_leaf_check") )
+				g_checkLeaf = true;
+			continue;
+		}
 		if ( !Q_stricmp(argv[i],"-cuda_transfers") || !Q_stricmp(argv[i],"-cuda_transfers_check") )
 		{
 			g_cudaTransfers = true;
@@ -2900,6 +2909,8 @@ void PrintUsage( int argc, char **argv )
 		"\n"
 		"  -v (or -verbose): Turn on verbose output.\n"
 #ifdef _WIN64
+		"  -cuda_leaf      : Trace leaf ambient BSP rays on CUDA.\n"
+		"  -cuda_leaf_check: Compare each leaf hit and luxel with the CPU.\n"
 		"  -cuda_transfers : Trace patch-to-patch visibility on CUDA.\n"
 		"  -cuda_transfers_check : Compare every transfer ray with the CPU.\n"
 		"  -cuda_sky       : Accelerate -final ambient sky visibility on CUDA.\n"
@@ -3037,6 +3048,17 @@ int RunVRAD( int argc, char **argv )
 	VRAD_LoadBSP( argv[i] );
 
 #ifdef _WIN64
+	if (g_cudaLeaf && (g_pIncremental
+#ifdef MPI
+		|| g_bUseMPI
+#endif
+		))
+	{
+		if (g_checkLeaf)
+			Error("CUDA leaf check requires local non-incremental lighting.\n");
+		Warning("CUDA leaf skipped: requires local non-incremental lighting.\n");
+		g_cudaLeaf = false;
+	}
 	if (g_cudaTransfers && (!visdatasize || !numbounce || g_pIncremental ||
 		onlydetail || g_bOnlyStaticProps
 #ifdef MPI

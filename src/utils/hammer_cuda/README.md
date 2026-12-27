@@ -124,6 +124,23 @@ can exceed the saving. Time the same input with and without just this
 switch. Remove it if it is slower; the CPU path still caches visible faces
 per source cluster.
 
+## Leaf ambient lighting (VRAD, Windows x64)
+
+Add `-cuda_leaf` for local, non-incremental ambient cubes. This can run
+even without VIS or bounces. A typical high-quality invocation is:
+
+```text
+-both -final -cuda_sky -cuda_transfers -cuda_leaf -game "$gamedir" "$path\$file"
+```
+
+As above, a separate GMod install needs a private mod profile and
+`-gmod_lights`. For each mode look for `CUDA leaf complete:`, the traced
+ray count and the number of CPU retries. The SDK resolves displacement
+intersections on the CPU even when there are no retries. A deep tree
+or a long displacement visit list can send an individual ray back to
+the CPU; an interrupted batch is recomputed there as well. Remove just
+`-cuda_leaf` to use ordinary leaf tracing.
+
 ## What is accelerated
 
 - **VVIS**: the full PortalFlow search. BasePortalVis, sorting, cluster merge,
@@ -142,6 +159,10 @@ per source cluster.
   including padding, per row. Independent rows are batched. Form factors,
   thresholds and accumulation stay on CPU in the original order. An
   unsuccessful batch is replayed on CPU before committing its transfers.
+- **VRAD, `-cuda_leaf`**: walk the BSP, test sky windings, lightmap
+  rectangles and displacement bounds for the 162 directions per sample.
+  The SDK still generates positions, resolves candidate displacements in
+  visit order, reads luxels, computes colors and prunes ambient samples.
 - **VRAD, `-cuda`**: gathering indirect light for each bounce.
   Direction factors are computed once on the CPU using SDK normalization.
   The GPU sums in original transfer order. The CPU still propagates light
@@ -188,6 +209,18 @@ The following checks both LDR and HDR in a new directory. Add
 ```bat
 python src\utils\hammer_cuda\check_map.py --only vrad --transfers --bin game\bin\x64 --game PATH_TO_MOD PATH_TO_MAP.bsp NEW_OUTPUT_DIR
 ```
+
+For leaf ambient lighting use `-cuda_leaf_check`. Each hit is checked
+against CPU traversal for surface, fraction and, when present, luxel
+coordinates. A missing result, CPU retry, unavailability or disagreement
+fails the test. To run both LDR and HDR checks on a private copy:
+
+```bat
+python src\utils\hammer_cuda\check_map.py --only vrad --leaf --bin game\bin\x64 --game PATH_TO_MOD PATH_TO_MAP.bsp NEW_OUTPUT_DIR
+```
+
+Combine `--leaf` with `--final-sky` and/or `--transfers` only if the map
+can run those stages. The checks do not validate material mounting.
 
 ## Failure handling
 

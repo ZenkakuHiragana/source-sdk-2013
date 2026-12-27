@@ -10,7 +10,7 @@ if not exist "%~1\" exit /b 1
 set "ARCH=%~2"
 if not defined ARCH set "ARCH=sm_75"
 pushd "%~1" || exit /b 1
-nvcc -std=c++17 -arch=%ARCH% --fmad=false -O3 --shared "%~dp0flow.cu" "%~dp0gather.cu" "%~dp0sky.cu" -o hammer_cuda.dll
+nvcc -std=c++17 -arch=%ARCH% --fmad=false -O3 --shared "%~dp0flow.cu" "%~dp0gather.cu" "%~dp0sky.cu" "%~dp0leaf.cu" -o hammer_cuda.dll
 set RESULT=%ERRORLEVEL%
 popd
 exit /b %RESULT%

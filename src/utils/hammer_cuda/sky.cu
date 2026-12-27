@@ -1,4 +1,5 @@
 #include "sky.h"
+#include "sse_rcp.cuh"
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <cmath>
@@ -14,12 +15,12 @@ namespace sky
 // Geometry is the SDK's own optimized tree. The CPU does not intersect each
 // ray independently: even an inactive lane may hit a triangle in a leaf
 // visited on behalf of another lane. Keep each SSE packet in four CUDA lanes.
-enum { MaxBatch = 128, Depth = 24, Radius = 128, Seeds = 4096 };
+enum { MaxBatch = 128, Depth = 24, Radius = 128 };
 struct Scale { float length, inverse, rsqrt; };
 struct Tables
 {
 	Scale lengths[2 * Radius + 1];
-	unsigned rcp[Seeds];
+	unsigned rcp[sse_rcp::Seeds];
 	unsigned middle;
 };
 struct Data
@@ -42,17 +43,9 @@ __device__ inline Vec sub(Vec a, Vec b) { return {a.x-b.x, a.y-b.y, a.z-b.z}; }
 __device__ inline Vec mul(Vec v, float f) { return {v.x*f, v.y*f, v.z*f}; }
 __device__ inline float dot(Vec a, Vec b) { return (a.x*b.x + a.y*b.y) + a.z*b.z; }
 
-// Match ReciprocalSaturateSIMD, including the host's estimate and its
-// Newton step. An ordinary correctly-rounded 1/x is NOT equivalent.
 __device__ inline float reciprocal(float a, const Tables *t)
 {
-	if (a == 0.0f)
-		a = copysignf(FLT_EPSILON, a);
-	unsigned bits = __float_as_uint(a);
-	unsigned exp = (bits >> 23) & 255;
-	unsigned seed = t->rcp[(bits >> 11) & (Seeds-1)] + ((127u-exp) << 23);
-	float r = __uint_as_float(seed | (bits & 0x80000000u));
-	return (r+r) - a*(r*r);
+	return sse_rcp::reciprocal(a,t->rcp);
 }
 __device__ inline bool invalid(float v)
 {
@@ -241,22 +234,7 @@ static bool makeTables(Tables &t, float length)
 		__m128 invNorm = _mm_mul_ps(_mm_set1_ps(.5f), _mm_mul_ps(q,factor));
 		t.lengths[j] = {_mm_cvtss_f32(len),_mm_cvtss_f32(inverse),_mm_cvtss_f32(invNorm)};
 	}
-	// RCPPS is implementation-specific. Prove that the top 12 significand
-	// bits suffice on this host before using this representation.
-	for (int i=0; i<Seeds; ++i)
-	{
-		int base = 0x3f800000 + (i<<11);
-		__m128 seed = _mm_rcp_ps(_mm_castsi128_ps(_mm_set1_epi32(base)));
-		t.rcp[i] = _mm_cvtsi128_si32(_mm_castps_si128(seed));
-		for (int k=0; k<2048; k+=4)
-		{
-			int x = base+k;
-			__m128 a = _mm_rcp_ps(_mm_castsi128_ps(_mm_setr_epi32(x,x+1,x+2,x+3)));
-			if (_mm_movemask_ps(_mm_cmpeq_ps(seed,a)) != 15)
-				return false;
-		}
-	}
-	return true;
+	return sse_rcp::build(t.rcp);
 }
 
 struct Request
