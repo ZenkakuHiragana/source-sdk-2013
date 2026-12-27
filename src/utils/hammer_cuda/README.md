@@ -156,6 +156,14 @@ matching CUDA and CPU bounces cannot validate content common to both.
 Use `--gmod-lights` with the smoke test below to pass the VRAD switch.
 The test treats an unavailable model reported by VRAD as a failure.
 
+VRAD also accepts the SDK's 64-byte v6 static prop records on input.
+It expands each record in memory but keeps the original v6 game lump.
+Other unsupported versions or an inconsistent v6 layout still require
+rebuilding the map. This does not supply missing models. For a previously
+lit BSP, include `-staticproplighting` to rebuild baked vertex lighting
+and set its level flags; otherwise the flags are cleared even if the
+old embedded VHV files remain. The switch adds CPU work.
+
 Windows x64 VRAD warns about materials with nonpositive texture dimensions
 referenced by the active faces. A missing material at VBSP time can leave
 its name in the BSP but no size or reflectivity. Fix the material mount

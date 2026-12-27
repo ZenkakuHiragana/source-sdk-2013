@@ -269,7 +269,7 @@ private:
 
 	// Methods associated with unserializing static props
 	void UnserializeModelDict( CUtlBuffer& buf );
-	void UnserializeModels( CUtlBuffer& buf );
+	void UnserializeModels( CUtlBuffer& buf, bool legacyV6 );
 	void UnserializeStaticProps();
 
 	// Creates a collision model
@@ -1006,6 +1006,44 @@ void CVradStaticPropMgr::CreateCollisionModel( char const* pModelName )
 }
 
 
+// V6 directories use the same dictionary and leaf table, but a different
+// prop stride. Check all three sections before loading collision models.
+// Do not guess which layout a different game's version number represents.
+static bool ValidStaticPropsV6( const void *data, int size )
+{
+	if ( !data || size < 3 * (int)sizeof(int) )
+		return false;
+
+	CUtlBuffer buf( data, size, CUtlBuffer::READ_ONLY );
+	int models = buf.GetInt();
+	if ( models < 0 || models > (buf.GetBytesRemaining() - 8) / (int)sizeof(StaticPropDictLump_t) )
+		return false;
+	for ( int i = 0; i < models; ++i )
+	{
+		StaticPropDictLump_t model;
+		buf.Get( &model, sizeof(model) );
+		if ( !memchr( model.m_Name, 0, sizeof(model.m_Name) ) )
+			return false;
+	}
+
+	int leaves = buf.GetInt();
+	if ( leaves < 0 || leaves > (buf.GetBytesRemaining() - 4) / (int)sizeof(StaticPropLeafLump_t) )
+		return false;
+	buf.SeekGet( CUtlBuffer::SEEK_CURRENT, leaves * sizeof(StaticPropLeafLump_t) );
+	int count = buf.GetInt();
+	int bytes = buf.GetBytesRemaining();
+	if ( count < 0 || bytes % sizeof(StaticPropLumpV6_t) || count != bytes / (int)sizeof(StaticPropLumpV6_t) )
+		return false;
+	for ( int i = 0; i < count; ++i )
+	{
+		StaticPropLumpV6_t prop;
+		buf.Get( &prop, sizeof(prop) );
+		if ( prop.m_PropType >= models || prop.m_FirstLeaf + prop.m_LeafCount > leaves )
+			return false;
+	}
+	return buf.IsValid();
+}
+
 //-----------------------------------------------------------------------------
 // Unserialize static prop model dictionary
 //-----------------------------------------------------------------------------
@@ -1021,7 +1059,7 @@ void CVradStaticPropMgr::UnserializeModelDict( CUtlBuffer& buf )
 	}
 }
 
-void CVradStaticPropMgr::UnserializeModels( CUtlBuffer& buf )
+void CVradStaticPropMgr::UnserializeModels( CUtlBuffer& buf, bool legacyV6 )
 {
 	int count = buf.GetInt();
 
@@ -1030,7 +1068,18 @@ void CVradStaticPropMgr::UnserializeModels( CUtlBuffer& buf )
 	for ( int i = 0; i < count; ++i )				  
 	{
 		StaticPropLump_t lump;
-		buf.Get( &lump, sizeof(StaticPropLump_t) );
+		if ( legacyV6 )
+		{
+			// Expand only the working record. The BSP retains its original
+			// v6 game lump, including flags and per-model DX level limits.
+			StaticPropLumpV6_t old;
+			buf.Get( &old, sizeof(old) );
+			lump = old;
+		}
+		else
+		{
+			buf.Get( &lump, sizeof(lump) );
+		}
 		
 		VectorCopy( lump.m_Origin, m_StaticProps[i].m_Origin );
 		VectorCopy( lump.m_Angles, m_StaticProps[i].m_Angles );
@@ -1060,7 +1109,14 @@ void CVradStaticPropMgr::UnserializeStaticProps()
 	if (!size)
 		return;
 
-	if ( g_GameLumps.GetGameLumpVersion( handle ) != GAMELUMP_STATIC_PROPS_VERSION )
+	int version = g_GameLumps.GetGameLumpVersion( handle );
+	if ( version == 6 )
+	{
+		if ( !ValidStaticPropsV6( g_GameLumps.GetGameLump(handle), size ) )
+			Error( "Invalid v6 static prop layout. Re-vbsp the map.\n" );
+		Msg( "Reading v6 static props (preserving BSP records).\n" );
+	}
+	else if ( version != GAMELUMP_STATIC_PROPS_VERSION )
 	{
 		Error( "Cannot load the static props... encountered a stale map version. Re-vbsp the map." );
 	}
@@ -1074,7 +1130,7 @@ void CVradStaticPropMgr::UnserializeStaticProps()
 		int count = buf.GetInt();
 		buf.SeekGet( CUtlBuffer::SEEK_CURRENT, count * sizeof(StaticPropLeafLump_t) );
 
-		UnserializeModels( buf );
+		UnserializeModels( buf, version == 6 );
 	}
 }
 
