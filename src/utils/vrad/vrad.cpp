@@ -1581,6 +1581,19 @@ void EndFinalSky();
 #include "../hammer_cuda/rt_reuse.inc"
 #endif
 
+#ifdef _WIN64
+// One entry per emitter, refreshed after every CollectLight. Use only
+// for ordinary receivers: bump maps still use the original arithmetic.
+// A range only amortizes GetThreadWork; no pair of patches is reduced
+// together. Each receiver still walks its own ordered transfer list.
+struct Reflected
+{
+	__m128 value;
+};
+enum { GatherRange = 64 };
+
+#endif
+
 void GatherLight (int threadnum, void *pUserData)
 {
 	int			i, j, k;
@@ -1588,14 +1601,49 @@ void GatherLight (int threadnum, void *pUserData)
 	int			num;
 	CPatch		*patch;
 	Vector		sum, v;
+#ifdef _WIN64
+	int first = 0, end = 0;
+#endif
 
 	while (1)
 	{
-		j = GetThreadWork ();
-		if (j == -1)
-			break;
-
+#ifdef _WIN64
+		if (pUserData)
+		{
+			if (first == end)
+			{
+				int range = GetThreadWork();
+				if (range == -1)
+					break;
+				first = range * GatherRange;
+				end = min(first + GatherRange, g_Patches.Count());
+			}
+			j = first++;
+		}
+		else
+#endif
+		{
+			j = GetThreadWork();
+			if (j == -1)
+				break;
+		}
 		patch = &g_Patches[j];
+#ifdef _WIN64
+		if (pUserData && !patch->needsBumpmap)
+		{
+			const Reflected *source = static_cast<const Reflected *>(pUserData);
+			// Vectorize across RGB, never across successive additions.
+			__m128 rgbSum = _mm_setzero_ps();
+			for (k = 0; k < patch->numtransfers; ++k)
+			{
+				const transfer_t &t = patch->transfers[k];
+				__m128 rgb = source[t.patch].value;
+				rgbSum = _mm_add_ps(rgbSum, _mm_mul_ps(rgb, _mm_set1_ps(t.transfer)));
+			}
+			StoreUnaligned3SIMD(addlight[j].light[0].Base(), rgbSum);
+			continue;
+		}
+#endif
 
 		trans = patch->transfers;
 		num = patch->numtransfers;
@@ -1664,6 +1712,32 @@ void GatherLight (int threadnum, void *pUserData)
 	}
 }
 
+#ifdef _WIN64
+static void GatherReflected(Reflected *source, unsigned bounce)
+{
+	const int n = g_Patches.Count();
+	for (int j = 0; j < n; ++j)
+	{
+		const Vector &e = emitlight[j], &r = g_Patches[j].reflectivity;
+		source[j].value = _mm_setr_ps(e.x * r.x, e.y * r.y, e.z * r.z, 0);
+	}
+	printf("%-20s ", "GatherLight:");
+	(RunThreadsOn)((n + GatherRange - 1) / GatherRange, true, GatherLight, source);
+	if (g_checkTransfers || g_checkLeaf)
+	{
+		CUtlVector<bumplights_t> result;
+		result.SetCount(n);
+		const size_t bytes = n * sizeof(bumplights_t);
+		memcpy(result.Base(), addlight.Base(), bytes);
+		memset(addlight.Base(), 0, bytes);
+		RunThreadsOn(n, true, GatherLight);
+		if (memcmp(result.Base(), addlight.Base(), bytes))
+			Error("Reflected light mismatch on bounce %u.\n", bounce);
+		Msg("Reflected light verified: bounce %u, %d patches.\n", bounce, n);
+	}
+}
+#endif
+
 #ifdef _WIN32
 #pragma warning (default:4701)
 #endif
@@ -1725,6 +1799,17 @@ void BounceLight ( BounceGPU &gpu )
 #endif
 
 	gpu.Prepare();
+#ifdef _WIN64
+	Reflected *reflected = NULL;
+	if (g_autoCuda && g_cudaTransfers && !g_useCudaBounces && uiPatchCount)
+	{
+		reflected = static_cast<Reflected *>(_aligned_malloc(uiPatchCount * sizeof(Reflected), 16));
+		if (reflected)
+			Msg("Reflected light: %u emitters.\n", uiPatchCount);
+		else if (g_checkTransfers || g_checkLeaf)
+			Error("Cannot check reflected light: out of memory.\n");
+	}
+#endif
 	i = 0;
 	while ( bouncing )
 	{
@@ -1735,7 +1820,12 @@ void BounceLight ( BounceGPU &gpu )
 		{
 			if ( g_checkCudaBounces )
 				Error( "Cannot verify bounce %u: GPU unavailable.", i+1 );
-			RunThreadsOn (uiPatchCount, true, GatherLight);
+#ifdef _WIN64
+			if (reflected)
+				GatherReflected(reflected, i+1);
+			else
+#endif
+				RunThreadsOn (uiPatchCount, true, GatherLight);
 		}
 		else if ( g_checkCudaBounces )
 		{
@@ -1766,6 +1856,9 @@ void BounceLight ( BounceGPU &gpu )
 			WriteWorld (name, 0);
 		}
 	}
+#ifdef _WIN64
+	_aligned_free(reflected);
+#endif
 }
 
 
