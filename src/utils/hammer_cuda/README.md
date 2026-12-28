@@ -79,6 +79,9 @@ still apply. Unlike VVIS this is not a size threshold. To select fewer
 stages, replace auto with the desired individual switches. Explicit
 checks and `-no_sky_reuse` / `-no_transfer_reuse` still apply in any order.
 
+`-cuda_auto` alone retains eligible local shadow results for HDR but
+does **not** enable the optional LDR `-cuda_direct` queues described below.
+
 For local non-incremental jobs, `-cuda_auto` also schedules detail prop
 lighting on CPU workers when there are at least 128 props and multiple
 threads. Blocks of 64 are merged in prop order, including any lightstyle
@@ -283,6 +286,53 @@ the current materials and colors. The extra snapshot is limited to
 A miss, a missing launcher interface, a strict check, `-no_sky_reuse`
 or `-no_transfer_reuse` means independent tree builds.
 
+## Optional direct shadows (VRAD, Windows x64)
+
+Try `-cuda_direct` **in addition to** the usual `-cuda_auto -both -final`
+on a copy of the map. In CPU-limited runs, compare both modes with the
+same thread count. Do not reduce your worker count just to use this.
+The new queues compete with ambient sky for GPU time. The local queue
+also repeats the CPU cone, normal and falloff tests to avoid tracing
+unlikely candidates. The regular light loop still evaluates those terms
+in SDK order. Either cost can make the extra queues slower.
+They are not enabled by `-cuda_auto` alone.
+
+This switch requests Final sky and uses its LDR scene and in-process
+shadow storage. Use the matching launcher, VRAD DLL and CUDA companion.
+Single exposures, a redirected VRAD DLL, `-no_sky_reuse`, strict sky
+verification, missing ambient sky, unsupported cameras, texture shadows
+and unavailable storage do not use the new queues.
+
+* The local queue sends four origins to one point, spot or surface light.
+  It groups work by emitter and skips small submissions. Rays that would
+  need SDK packet splitting, unsafe lengths and stack overflows defer to
+  the original CPU tracer.
+* The sun queue handles the primary soft sun's 30 directions as a set.
+  Each has its own SSE length table. Recursive rays use the ordinary
+  sky length. Unresolved sets are retraced as a whole.
+* The GPU supplies only binary visibility. VRAD checks the inputs again
+  when computing the contributions in the original light and style order.
+  It traces missing masks on CPU, including after a queue failure. Both
+  queues end before the shared scene is destroyed. Local staging can use
+  another 2.16 MiB of host RAM per worker (32,768 entries at 69 bytes
+  each on x64), separate from the shared 512 MiB sky buffer below.
+
+Look for `CUDA direct local complete` or `CUDA direct sun complete`
+and `CUDA direct used`. Counts are packets, not individual rays.
+Submitted work may include unused candidates. The used count covers
+LDR lookups, not HDR reuse. Static prop lighting uses neither queue.
+`CUDA direct interrupted` names the first failed operation, not a driver
+error code. Rerun without `-cuda_direct` to isolate these queues.
+
+For a separate validation run replace `-cuda_direct` with
+`-cuda_direct_check`. This verifies GPU masks against CPU ray tests
+before use, and checks consumed masks and sun sums in both passes.
+It requires at least one usable GPU result in LDR, a matching HDR
+buffer and successful queues. It allows explicit CPU deferrals, which
+are counted separately. A mismatch or incomplete check fails the run.
+Use only a **copy**: the launcher can write LDR before an HDR failure.
+Do not combine this check with `-no_sky_reuse` or `-cuda_sky_check`.
+
 ## Reusing Final sky samples across -both
 
 Regular and adaptive samples share one scratch buffer per worker.
@@ -311,13 +361,32 @@ Use `-no_sky_reuse` to trace all groups independently. `-cuda_sky_check`
 always checks both passes without sky reuse.
 
 The same budget can hold the visibility sums of the 30 shadow tests
-for the primary soft sun. Look for `Sun visibility matched:` (four
+for the primary soft sun. Look for `Sun visibility saved:` (LDR) and
+`Sun visibility matched:` (HDR; four
 positions per packet). This is not a count of ambient sky directions.
 Reuse requires the same scene, sun direction and spread, camera,
 positions and recursion decision. Regular samples and the four rows of
 each adaptive grid are separate. Brightness, light styles and shading
 are evaluated again. A missing entry is retraced, not treated as shadow.
 This does not persist between runs or depend on the VVIS disk cache.
+
+For point, spot and emitting surface lights, LDR traces shadows against
+opaque geometry (on CPU unless requested above) and saves four
+visibility bits per packet. Look for `Local visibility saved:` in LDR.
+In ordinary runs each
+`Local visibility matched:` packet saves one CPU `TestLine` call in HDR.
+`Local visibility retraced:` counts HDR calls that still required tracing.
+Do not subtract matched from saved: the two passes may select different
+samples. Fully blocked is a valid result, distinct from a missing entry.
+
+The four origins and endpoints (including any surface offset) must
+match in the same verified scene. Adaptive sun and local shadows share
+positions, not results. Emitter indices outside 0..255, changed inputs
+and missing records fall back to tracing. If the shared arena fills,
+look for `Sky reuse: storage limit reached`. HDR still evaluates PVS,
+styles, cone, distance, normals and color. Static prop lighting and
+texture coverage do not use these face masks. The same
+`-no_sky_reuse` and strict sky controls apply.
 
 Sky, transfer and leaf workers use up to two CUDA streams per context.
 Each batch keeps its own upload and download buffers; four-ray groups
@@ -483,6 +552,8 @@ It compares a restored tree to a fresh build, rejects input changes and
 truncated buffers, and tests sky growth and misses under a tight budget.
 It checks sun visibility hits and misses after changes to the direction,
 spread, camera transform, recursion, sample position or adaptive row.
+It also checks all 16 local masks, changed endpoints and origins,
+emitter bounds, mixed-size records and storage exhaustion.
 
 ```bat
 cl /nologo /O2 /EHsc /MT /DWIN32 /DWIN64 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /DNDEBUG /DVRAD /DPROTECTED_THINGS_DISABLE /D_CRT_SECURE_NO_WARNINGS /I. /I..\vrad /I..\common /I..\..\common /I..\..\public /I..\..\public\tier0 /I..\..\public\tier1 check_pair.cpp /Fo"%BIN%\pair.obj" /Fe:"%BIN%\pair.exe" /link /libpath:..\..\lib\public\x64 raytrace.lib mathlib.lib tier1.lib tier0.lib vstdlib.lib user32.lib advapi32.lib /OPT:REF && "%BIN%\pair.exe"
@@ -526,7 +597,8 @@ cl /nologo /std:c++17 /O2 /EHsc check_segments.cpp /Fo"%BIN%\check_segments.obj"
 Use the same prompt and BIN to test mixed-depth packets. This synthetic
 tree combines 24 successful stack pushes, overflow on the next push,
 a hit in a leaf visited only by a neighboring ray, early exits and sky
-recursion. The test includes partial warps and checks the output limit.
+recursion. It checks both direct queues, mixed signs, zero length,
+variable sun offsets, partial warps and the output limit.
 
 ```bat
 cl /nologo /std:c++17 /O2 /EHsc check_packets.cpp /Fo"%BIN%\check_packets.obj" /Fe:"%BIN%\check_packets.exe" && "%BIN%\check_packets.exe"
