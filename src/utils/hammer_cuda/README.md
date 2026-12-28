@@ -14,7 +14,8 @@ use their CPU paths. No engine, BSP format or Hammer changes are required.
    src\utils\hammer_cuda\build.bat game\bin\x64 sm_75
    ```
    The tested target is an RTX 2070 SUPER (SM 7.5), CUDA Toolkit 12.9 and
-   MSVC v143 (14.44). Select the appropriate SM for other hardware. Do not
+   MSVC v143 (14.44). The CUDA build uses CUB radix sort headers
+   included in this toolkit; no extra runtime DLL is required. Select the appropriate SM for other hardware. Do not
    enable fast math or FMA contraction: clipping thresholds and addition
    order affect the output. Only `hammer_cuda.dll` is needed at runtime,
    next to the newly built launchers. Keep the companion and tools from
@@ -100,9 +101,20 @@ Auto mode also assigns direct samples to patches in small blocks. When
 blending indirect light on displacements it bounds tiles of up to 8 by 8
 actual 3D luxel positions. A patch outside the influence distance even
 at the nearest point of the box cannot contribute anywhere in the tile.
-Neither operation changes addition order at the receiver. On a normal
-bounced build, `-cuda_leaf_check` also checks per-patch area and RGB
-sums, plus each tiled weight and lighting channel against the SDK loops.
+On bump-lit receiving faces the indirect blend transforms the normal
+once per luxel instead of once per contributing patch.
+
+For direct illumination, each tile of up to 8 by 8 displacement luxels
+shares voxel lookups. Per-axis bit sets retain the exact search box of
+each luxel, including the extra high cell. VRAD uses the original lookup
+if the tile spans more than 16 cells on any axis, the radius is outside
+0 to 512 units, or a coordinate is non-finite or has magnitude at least
+1,000,000 units. Contributions still arrive in voxel and insertion order.
+
+On a normal bounced build, `-cuda_leaf_check` checks per-patch area
+and RGB sums. It also compares the weights and lighting channels of
+both tiled blends against the per-luxel loops. A mismatch reports
+the face and either the direct light style or the indirect pass.
 
 ### Optional static prop vertex lighting
 
@@ -467,6 +479,9 @@ an interrupted batch is recomputed there as well. Remove just
   back to groups of four before deciding which children to visit.
   A packet that reaches a leaf waits there; retries and completed
   packets leave as whole groups. Triangle order is unchanged.
+  For ambient sky, one warp processes eight nearby directions
+  for the same four sample positions and writes the answers at the original indices. This
+  does not reorder the solar disc or the static prop directions.
   VRAD still chooses adaptive samples, filters lights and accumulates
   in the original order. Sun, point and spot lights, transfer construction,
   leaf ambient lighting and static props are not accelerated by this option.
@@ -481,6 +496,17 @@ an interrupted batch is recomputed there as well. Remove just
   a mixed pass and HDR transfer reuse is disabled. Device errors and
   unknown results still replay complete uncommitted batches on CPU.
   Strict transfer verification rejects any retry.
+
+  On trees that fit the traversal stack, a packet can stop once
+  all four rays have opaque hits strictly before their endpoints.
+
+  Regardless of tree depth, each stream can sort batches of at least
+  32,768 packets. The GPU sorts indices by mean direction. Only the
+  execution order uses this hint. The exact kernel reads the original
+  endpoints and writes the original result slots. Per stream this uses
+  up to 2 MiB of extra arrays plus CUB scratch space. If this optional
+  allocation runs out of memory, or a sort would exceed its workspace,
+  the same kernel runs in input order.
 - **VRAD, `-cuda_leaf`**: walk the BSP, test sky windings, lightmap
   rectangles and displacement intersections for the 162 directions per
   sample. The SDK still generates positions, reads luxels, computes
@@ -599,6 +625,10 @@ tree combines 24 successful stack pushes, overflow on the next push,
 a hit in a leaf visited only by a neighboring ray, early exits and sky
 recursion. It checks both direct queues, mixed signs, zero length,
 variable sun offsets, partial warps and the output limit.
+A second tree checks a packet that needs blockers in different leaves.
+A shallow tree also tests all 16 transfer masks in mixed directions
+at 32,767, 32,768, 32,769 and 65,536 packets. This verifies the returned
+masks in either order, not the availability of sort scratch.
 
 ```bat
 cl /nologo /std:c++17 /O2 /EHsc check_packets.cpp /Fo"%BIN%\check_packets.obj" /Fe:"%BIN%\check_packets.exe" && "%BIN%\check_packets.exe"
