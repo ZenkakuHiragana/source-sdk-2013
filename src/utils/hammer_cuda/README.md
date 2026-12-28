@@ -657,6 +657,29 @@ A cache miss is safe in normal use but does not pass this test.
 python src\utils\hammer_cuda\check_map.py --only vrad --final-sky --transfers --leaf --reuse --bin game\bin\x64 --game PATH_TO_MOD PATH_TO_MAP.bsp NEW_OUTPUT_DIR
 ```
 
+## How VVIS advances the search
+
+VVIS works through a group of tiles before the host reads the queue
+state back from the GPU. Each tile runs three kernels in order on the
+same default stream: expand the frontier, clip the resulting jobs, then
+update the queue offsets and check capacity. The third kernel also
+adds the tile to the work counters. Do not overlap these phases: the
+next expansion can use the previous input only until the next clip.
+
+The signed tile size (`Cursor::take`) is positive while work remains.
+Zero ends a pass. A negative size records the tile that overflowed;
+the host rejects the whole attempt. Neither case can restart work
+within the group. In the current implementation (`steps` in `flow.cu`),
+12 tiles are submitted at a time. This reduces synchronous readbacks
+but increases kernel launches. Small tiles cannot use the whole fixed
+grid, and any launches left after a stop still run as no-ops.
+
+In `geometry.cuh`, `separate` constructs a plane through an edge of one
+polygon and a vertex of another. When checking the other vertices
+against that plane, it skips the two endpoints of the defining edge
+and the defining vertex. It preserves the original order of the
+remaining vertices and applies the clipping planes in the same order.
+
 ## Failure handling
 
 When the queue holds at least 12 states per directed portal, VVIS
@@ -685,17 +708,7 @@ proof or replay described below.
 During a full traversal, expansion can use the outstanding targets
 of the parent for all its exits. An exit with no possible continuation
 is still tested when the exit itself is unseen. Dense masks fall back
-to the full per-exit test. When testing a separating plane, skip
-the source edge's two endpoints and the defining passage vertex.
-The remaining vertices and plane cuts retain their original order.
-
-VVIS queues groups of 12 tiles on one CUDA stream. Each tile expands
-the frontier, clips jobs and then updates the queue limits and offsets
-on the device. Finishing a pass or exceeding a capacity makes the
-remaining tiles in that group no-ops. The host reads back the cursor
-once per group, rejects an overflowed attempt and still proves each
-row before committing it. This trades more kernel launches for fewer
-synchronous reports. No new command-line switch is required.
+to the full per-exit test.
 
 Two alternating tables store only epochs and state indices. The
 previous input is read during expansion, before the next advance can
