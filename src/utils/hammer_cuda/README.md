@@ -285,6 +285,16 @@ can exceed the saving. Time the same input with and without just this
 switch. Remove it if it is slower; the CPU path still caches visible faces
 per source cluster.
 
+## Building the ray tree (VRAD, Windows x64)
+
+Rebuild the x64 raytrace library along with VRAD. For a local,
+non-incremental job with `-cuda_auto` and no verification switches,
+the CPU counts triangles against four candidate planes at a time.
+Look for `Batched ray tree:` and the number of nodes that used this
+path. Tiny lists and non-finite geometry use the scalar classifier.
+The two paths share candidate order, costs, empty-space growth and
+tie breaking. The SDK's existing entry point still uses scalar counting.
+
 ## Reusing the ray tree across -both
 
 With the matching x64 launcher, `-cuda_auto` can also skip building the
@@ -297,6 +307,26 @@ the current materials and colors. The extra snapshot is limited to
 128 MiB and 1/32 of available physical and commit memory at setup.
 A miss, a missing launcher interface, a strict check, `-no_sky_reuse`
 or `-no_transfer_reuse` means independent tree builds.
+
+## Reusing leaf intersections across -both
+
+With the matching x64 VRAD launcher and DLL, local `-both -cuda_auto` jobs can
+save LDR leaf-ray intersections while the CUDA leaf path is active.
+Check `Ambient reuse saved:` and `Ambient reuse matched:` for ray counts.
+The separate `CUDA leaf complete:` count includes restored rays; it is not
+a count of GPU launches. The in-memory snapshot is limited to 1 GiB
+and a fifth of available physical and commit memory at allocation.
+It is additional to sky and transfer storage and never written to disk.
+
+VRAD checks all scene arrays, directions and per-leaf point counts, then
+compares every origin in a leaf before copying hit surfaces and flags.
+HDR still evaluates its own lighting and probe selection. Vertex probes
+are never restored. A changed origin retraces that leaf. Insufficient
+memory, an incomplete LDR pass, a CPU retry in LDR, a different scene, a missing launcher
+interface, verification switches, `-no_sky_reuse` or `-no_transfer_reuse`
+leave the ordinary tracing path in place. Look for `Ambient reuse skipped:`
+when VRAD discards the snapshot. Deliberate opt-outs and a missing
+launcher interface need not produce a message.
 
 ## Optional direct shadows (VRAD, Windows x64)
 
@@ -459,8 +489,8 @@ even without VIS or bounces. A typical high-quality invocation is:
 ```
 
 As above, a separate GMod install needs a private mod profile and
-`-gmod_lights`. For each mode look for `CUDA leaf complete:`, the traced
-ray count and the number of CPU retries. VRAD uploads its actual
+`-gmod_lights`. For each mode look for `CUDA leaf complete:`, the number
+of completed rays (including any restored from LDR), and CPU retries. VRAD uploads its actual
 displacement collision trees, including triangle and leaf order.
 An unusually deep BSP can send an individual ray back to the CPU;
 an interrupted batch is recomputed there as well. Remove just
@@ -580,6 +610,9 @@ It checks sun visibility hits and misses after changes to the direction,
 spread, camera transform, recursion, sample position or adaptive row.
 It also checks all 16 local masks, changed endpoints and origins,
 emitter bounds, mixed-size records and storage exhaustion.
+It compares scalar and batched trees when the candidate spacing changes, checks
+leaf surface and flag order, and rejects changed sample positions, changed scenes,
+partial saves, disabled sharing and short buffers.
 
 ```bat
 cl /nologo /O2 /EHsc /MT /DWIN32 /DWIN64 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /DNDEBUG /DVRAD /DPROTECTED_THINGS_DISABLE /D_CRT_SECURE_NO_WARNINGS /I. /I..\vrad /I..\common /I..\..\common /I..\..\public /I..\..\public\tier0 /I..\..\public\tier1 check_pair.cpp /Fo"%BIN%\pair.obj" /Fe:"%BIN%\pair.exe" /link /libpath:..\..\lib\public\x64 raytrace.lib mathlib.lib tier1.lib tier0.lib vstdlib.lib user32.lib advapi32.lib /OPT:REF && "%BIN%\pair.exe"
@@ -678,10 +711,12 @@ As with other checks, start small: both CPU and GPU work are performed.
 To test the reuse paths, add `--reuse` to a sky and/or transfer check.
 The script keeps a second copy of the same input, runs the requested
 GPU stages without the check switches (via `-cuda_auto` when all three
-are selected), requires actual HDR reuse for
-every selected cache and compares the two completed BSPs byte for byte.
+are selected), requires HDR hits for the selected sky and
+transfer caches, and compares both completed BSPs byte for byte.
+For leaf lighting it checks completed ray counts, not cache hits: inspect
+`Ambient reuse matched:` separately.
 Choose a small, sealed map with a sky light and nonzero indirect transfers.
-A cache miss is safe in normal use but does not pass this test.
+A sky or transfer cache miss is safe in normal use but does not pass this test.
 
 ```bat
 python src\utils\hammer_cuda\check_map.py --only vrad --final-sky --transfers --leaf --reuse --bin game\bin\x64 --game PATH_TO_MOD PATH_TO_MAP.bsp NEW_OUTPUT_DIR

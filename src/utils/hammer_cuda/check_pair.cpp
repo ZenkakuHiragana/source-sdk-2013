@@ -3,6 +3,8 @@
 #include "vrad.h"
 #include "../hammer_cuda/rt_reuse.inc"
 #include "../hammer_cuda/sky_reuse.inc"
+#include "../hammer_cuda/leaf.h"
+#include "../hammer_cuda/leaf_reuse.inc"
 
 bool g_bHDR = false;
 int numfaces = 0;
@@ -35,7 +37,8 @@ static void Identical(const RayTracingEnvironment &a, const RayTracingEnvironmen
 		a.OptimizedKDTree.Count()*sizeof(CacheOptimizedKDNode)));
 	REQUIRE(!memcmp(a.TriangleIndexList.Base(),b.TriangleIndexList.Base(),
 		a.TriangleIndexList.Count()*sizeof(int32)));
-	for (int i=0; i<64; ++i)
+	REQUIRE(a.OptimizedTriangleList.Count()==b.OptimizedTriangleList.Count());
+	for (int i=0; i<a.OptimizedTriangleList.Count(); ++i)
 		REQUIRE(!memcmp(&a.OptimizedTriangleList[i].m_Data.m_IntersectData,
 			&b.OptimizedTriangleList[i].m_Data.m_IntersectData,offsetof(TriIntersectData_t,m_unused0)));
 }
@@ -288,9 +291,133 @@ static void LocalShadows()
 	}
 }
 
+static void SplitCases()
+{
+	for (int n : { 7, 8, 9, 10, 18, 19, 20, 28, 39, 63, 64, 87, 127, 503, 1981 })
+	{
+		RayTracingEnvironment scalar, batched;
+		// Flat triangles, coincident edges and equal-cost axes at the
+		// n/10 stride boundaries. Compare the entire ordered tree.
+		for (int i=0; i<n; ++i)
+		{
+			float x = float(i%17), y = float((i/17)%17), z = float(i/289);
+			Vector a(x,y,z), b(x+1,y,z), c(x,y+1,z+float(i%2));
+			scalar.AddTriangle(i,a,b,c,Vector(1,1,1));
+			batched.AddTriangle(i,a,b,c,Vector(1,1,1));
+		}
+		scalar.SetupAccelerationStructure();
+		int batches = batched.SetupAccelerationStructureBatched();
+		Identical(scalar,batched);
+		REQUIRE(n<8 ? batches==0 : batches>0);
+	}
+	RayTracingEnvironment invalid;
+	Fill(invalid);
+	unsigned nan = 0x7fc00000u;
+	memcpy(&invalid.OptimizedTriangleList[3].Vertex(1).x,&nan,sizeof(nan));
+	REQUIRE(!invalid.SetupAccelerationStructureBatched());
+}
+
+int numleafs = 2;
+static PassBuffer ambientBuffer;
+static bool allowAmbient = true;
+static int pointCount = 2;
+bool AllowLeafPair() { return allowAmbient; }
+static int AmbientPointCount(int leaf) { return leaf ? pointCount : 1; }
+
+extern "C" __declspec(dllexport) PassBuffer *VradAmbientV1(int pass)
+{
+	return sharing && pass==int(g_bHDR) ? &ambientBuffer : NULL;
+}
+
+static void LeafCases()
+{
+	using namespace leafgpu;
+	static Batch in, out, other;
+	other.hits[0].surface.face = 9876;
+	other.hits[0].flags = Visit;
+	Leaf leaves[2] = {};
+	Vec offsets[Directions] = {};
+	Scene scene = {};
+	scene.leafCount = numleafs;
+	scene.leaves = leaves;
+	scene.offsets = offsets;
+	Sample points[2] = {};
+	points[0].point.x = 11;
+	points[1].point.x = 12;
+	for (int i=0; i<2*Directions; ++i)
+	{
+		in.hits[i].surface = {i,0.5f,float(i),-float(i)};
+		in.hits[i].flags = i&7;
+	}
+	for (int test=0; test<11; ++test)
+	{
+		g_bHDR = false;
+		allowAmbient = test!=7;
+		sharing = test!=8;
+		leafCache.Begin(scene);
+		if (test==7 || test==8)
+		{
+			REQUIRE(!leafCache.slot && !ambientBuffer.data);
+			continue;
+		}
+		REQUIRE(leafCache.slot);
+		leafCache.Store(1,points,2,in);
+		if (test!=1)
+			leafCache.Store(0,points,1,other);
+		leafCache.Finish(test!=2);
+		if (test==1 || test==2)
+		{
+			REQUIRE(!ambientBuffer.data);
+			continue;
+		}
+		REQUIRE(ambientBuffer.data);
+		g_bHDR = true;
+		if (test==3) --ambientBuffer.bytes;
+		if (test==4) offsets[Directions-1].y = 1;
+		if (test==5) pointCount = 3;
+		if (test==6) ++leaves[1].boxes;
+		if (test==9)
+			LeafCache::Discard("leaf tracing unavailable");
+		else
+		{
+			allowAmbient = test!=10;
+			leafCache.Begin(scene);
+		}
+		if (test==0)
+		{
+			REQUIRE(leafCache.slot);
+			REQUIRE(!leafCache.Load(1,points,1,&out));
+			points[1].point.x = 13;
+			REQUIRE(!leafCache.Load(1,points,2,&out));
+			points[1].point.x = 12;
+			REQUIRE(leafCache.Load(1,points,2,&out));
+			REQUIRE(leafCache.snapshotRays==2*Directions);
+			for (int i=0; i<2*Directions; ++i)
+			{
+				REQUIRE(!memcmp(&in.hits[i].surface,&out.hits[i].surface,sizeof(Impact)));
+				REQUIRE(in.hits[i].flags==out.hits[i].flags);
+			}
+			REQUIRE(leafCache.Load(0,points,1,&out));
+			REQUIRE(out.hits[0].surface.face==9876 && out.hits[0].flags==Visit);
+			leafCache.Finish(true);
+			REQUIRE(!ambientBuffer.data);
+		}
+		else
+			REQUIRE(!leafCache.slot && !leafCache.Load(1,points,2,&out));
+		REQUIRE(!ambientBuffer.data);
+		pointCount = 2;
+		offsets[Directions-1].y = 0;
+		leaves[1].boxes = 0;
+	}
+	g_bHDR = false;
+	sharing = allowAmbient = true;
+}
+
 int main()
 {
 	MathLib_Init(2.2f,2.2f,0,2);
+	SplitCases();
+	LeafCases();
 	Trees();
 	Growth();
 	Sunlight();
