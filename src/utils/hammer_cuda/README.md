@@ -344,6 +344,22 @@ Different inputs, insufficient memory, an older launcher or a loaded
 `-no_transfer_reuse` to compare independent passes. The strict
 `-cuda_transfers_check` mode always traces and checks both passes.
 
+On x64, each worker can now queue up to 128 whole transfer rows,
+flushing after 65,536 tests or a final overshooting row. Sky and
+transfer streams can combine multiple requests up to twice their
+individual limits. If the first enlarged buffer runs out of memory,
+the original limit is tried before abandoning CUDA.
+
+For local automatic transfers with CPU bounces, VRAD prints
+`Reflected light:` when it can reserve 16 bytes per patch. Each bounce
+precomputes emitted RGB times reflectivity for ordinary receivers;
+directional bump receivers retain the original arithmetic. Groups of 64
+receivers share a work assignment, not a sum. Add `-cuda_leaf_check`
+or `-cuda_transfers_check` to `-cuda_auto` to compare the complete
+unpacked light arrays to the original loop after each such gather
+(`Reflected light verified:`). Explicit CUDA bounces still use
+`-cuda_check` for their own independent comparison.
+
 ## Leaf ambient lighting (VRAD, Windows x64)
 
 **Large maps, including CPU builds:** the BSP stores each leaf's first
@@ -378,6 +394,10 @@ an interrupted batch is recomputed there as well. Remove just
   The CPU supplies the original kd-tree, triangles and 2,592 directions.
   A packet holds four sample positions. Four CUDA lanes traverse the tree
   together, matching the SDK's packet-wide pruning and sky recursion.
+  Warp ballots advance several packets at once. The votes are masked
+  back to groups of four before deciding which children to visit.
+  A packet that reaches a leaf waits there; retries and completed
+  packets leave as whole groups. Triangle order is unchanged.
   VRAD still chooses adaptive samples, filters lights and accumulates
   in the original order. Sun, point and spot lights, transfer construction,
   leaf ambient lighting and static props are not accelerated by this option.
@@ -502,6 +522,16 @@ containing the compiled hammer_cuda.dll.
 cl /nologo /std:c++17 /O2 /EHsc check_segments.cpp /Fo"%BIN%\check_segments.obj" /Fe:"%BIN%\check_segments.exe"
 "%BIN%\check_segments.exe"
 ```
+
+Use the same prompt and BIN to test mixed-depth packets. This synthetic
+tree combines 24 successful stack pushes, overflow on the next push,
+a hit in a leaf visited only by a neighboring ray, early exits and sky
+recursion. The test includes partial warps and checks the output limit.
+
+```bat
+cl /nologo /std:c++17 /O2 /EHsc check_packets.cpp /Fo"%BIN%\check_packets.obj" /Fe:"%BIN%\check_packets.exe" && "%BIN%\check_packets.exe"
+```
+
 The following checks both LDR and HDR in a new directory. Add
 `--final-sky` to check sky visibility too on a map with ambient sky light.
 
@@ -572,12 +602,13 @@ on the stack with their original source and trail. On pressure the
 solver discards the whole attempt and splits a batch; a single root
 can retry without scouting before falling back to the CPU.
 
-VVIS keeps independent path geometry and masks. Within a single
-expansion tile, a path can be skipped if a path for the same source and
-entry portal has bit-identical source and aperture vertices and a
-superset of the candidate mask. A bounded table shared across
-sources suggests a previous example. Missing a match costs time only. Masks are never combined and every proposed bit
-must still pass the ordered proof or replay described below.
+VVIS keeps independent path geometry and masks. Within an expansion
+tile or the preceding tile, a path can stand in for another only if
+both have the same source and entry portal, bit-identical source and
+aperture vertices, and the representative has a superset of the other
+path's candidate mask. A hash only suggests a previous example. Masks
+are never combined. Every proposed bit must still pass the ordered
+proof or replay described below.
 
 During a full traversal, expansion can use the outstanding targets
 of the parent for all its exits. An exit with no possible continuation
@@ -585,13 +616,14 @@ is still tested when the exit itself is unseen. Dense masks fall back
 to the full per-exit test. The GPU consumes the job count directly, but
 the host still checks all capacity limits before accepting any rows.
 
-Across tiles in the same batch, VVIS can also retain up to eight
-earlier examples per source and entry. A slot is written once, then
-read only in later kernel launches. A hash chooses where to look;
-both polygons and the full mask containment test still have to pass.
-The archive uses at most 64 MiB of spare capacity within the existing
-device budget. It does not reduce the frontier size. Zero archive rows
-are valid. Each batch or retry starts with no earlier examples.
+Two alternating tables store only epochs and state indices. The
+previous input is read during expansion, before the next advance can
+overwrite it. The previous view is dropped on every new attempt, on
+the transition from scouting and on epoch wrap. The extra slots use
+only space left after sizing the queues. The log reports the slot
+count per tile and total table size. Neither table survives the run.
+Device masks use a warp-aligned stride. Only the original words cross
+the host boundary; padding starts at zero and cannot introduce bits.
 
 A batch may use an upper bound for unresolved earlier rows. Every new visible bit
 retains a path witness; the host validates the unresolved dependencies in
