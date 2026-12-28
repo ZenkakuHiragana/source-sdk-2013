@@ -174,11 +174,24 @@ DEV bool covered(Map m, Queue q, Wave wave, int i, const U *mask)
 		   (prior >= 0 && represented(m, s, mask, q.prior, prior));
 }
 
-__global__ void expand(Map m, Queue q, Wave wave, int count)
+// The two frontier buffers share one allocation. Offsets count states,
+// not bytes; a pending prefix in either half must never move.
+struct Cursor
 {
-	int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-	if (i >= count)
-		return;
+	Counts counts;
+	int top, dst, prior; // First input, first free output, last input (-1 if absent).
+	int take, waiting, pending; // Tile size and the two untouched prefixes.
+	int peak;
+	long long work, jobs;
+};
+
+DEV Wave slice(Wave base, int offset, int pitch)
+{
+	return {base.nodes + offset, base.might + size_t(offset) * pitch};
+}
+
+DEV void expandOne(Map m, Queue q, Wave wave, int i)
+{
 	const State &s = wave.nodes[i];
 	int leaf = m.portals[s.prev < 0 ? m.sorted[q.begin + s.row] : s.prev].target;
 	const U *mask = wave.might + i * m.words;
@@ -235,7 +248,7 @@ __global__ void expand(Map m, Queue q, Wave wave, int count)
 		if (lane() == 0)
 			base = atomicAdd(&q.count->jobs, __popc(todo));
 		base = pick(base, 0);
-		// Stop this warp on overflow as well as flagging it to the host via
+		// Stop this warp on overflow as well as flagging it to turn() via
 		// count->jobs. At most one further reservation per warp can race this
 		// check; even the largest permitted input cannot wrap the counter.
 		if (base >= q.jobCap)
@@ -245,6 +258,20 @@ __global__ void expand(Map m, Queue q, Wave wave, int count)
 			q.jobs[idx] = {i, more ? ~id : id};
 	}
 }
+__global__ void expand(Map m, Queue q, Wave base, const Cursor *c)
+{
+	int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+	int take = c->take;
+	if (i >= take)
+		return;
+	Wave in = slice(base, c->top, m.words);
+	// Epoch 1 follows a table clear. No index may refer across it.
+	if (q.epoch != 1 && c->prior >= 0)
+		q.prior = slice(base, c->prior, m.words);
+	for (; i < take; i += gridDim.x * WARPS)
+		expandOne(m, q, in, i);
+}
+
 DEV U visible(U &word)
 {
 	// Acquire no payload: this word alone is the monotone pruning bound.
@@ -333,18 +360,65 @@ DEV void traceJob(Map m, Queue q, Wave in, Wave out, Job job, V *tmp)
 	for (int j = lane(); j < m.words; j += 32)
 		out.might[next * m.words + j] = incoming[j] & test[j];
 }
-__global__ void advance(Map m, Queue q, Wave in, Wave out)
+__global__ void advance(Map m, Queue q, Wave base, const Cursor *c)
 {
 	__shared__ V tmp[WARPS][FIXED];
-	// The preceding expand kernel is complete. The host checks all counts
-	// after this launch and retries the whole batch on either overflow.
-	int jobs = q.count->jobs;
-	if (jobs > q.jobCap)
-		return;
+	// expand has finished building this tile's jobs. The previous tile's
+	// input can now be overwritten, but neither waiting prefix can.
 	int idx = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+	int jobs = q.count->jobs;
+	if (idx >= jobs || jobs > q.jobCap || c->take <= 0)
+		return;
+	Wave in = slice(base, c->top, m.words);
+	Wave out = slice(base, c->dst, m.words);
+	q.stateCap -= c->pending + c->waiting;
 	for (; idx < jobs; idx += gridDim.x * WARPS)
 		traceJob(m, q, in, out, q.jobs[idx], tmp[threadIdx.x / 32]);
 }
+
+// One thread, ordered after every writer. take == 0 means this pass is
+// finished; take < 0 invalidates the whole attempt. Both are sticky.
+__global__ void turn(Cursor *c, int cap, int tile, int jobCap, int linkCap)
+{
+	if (c->take <= 0)
+		return;
+	Counts &n = c->counts;
+	c->work += c->take;
+	if (n.jobs <= jobCap)
+		c->jobs += n.jobs;
+	if (n.jobs > jobCap || n.next > cap - c->pending - c->waiting || n.links > linkCap)
+	{
+		c->take = -c->take;
+		return;
+	}
+
+	// Swap roles, not data. Children extend the output prefix; the
+	// untouched input prefix becomes the next output prefix.
+	int src = c->dst - c->pending;
+	int dst = c->top - c->waiting;
+	int active = c->pending + n.next;
+	int pending = c->waiting;
+	if (!active)
+	{
+		// No children or older work in the destination half. Resume
+		// the unconsumed part of this input, without switching halves.
+		src = dst;
+		dst = c->dst;
+		active = pending;
+		pending = 0;
+	}
+	c->prior = c->top;
+	c->peak = max(c->peak, active + pending);
+	c->take = min(active, tile);
+	c->waiting = active - c->take;
+	c->pending = pending;
+	c->top = src + c->waiting;
+	c->dst = dst + pending;
+	// The next tile needs fresh counters, but preserve path links and
+	// the lost-ticket flag even across the end of the scout pass.
+	n.jobs = n.next = 0;
+}
+
 template <class T> struct Buffer
 {
 	Buffer() = default;
@@ -450,7 +524,7 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	Buffer<State> nodes;
 	Buffer<Job> jobs;
 	Buffer<Link> links;
-	Buffer<Counts> counts;
+	Buffer<Cursor> cursor;
 	Buffer<Stamp> examples;
 	const size_t spare = freeBytes / 2 - persistent - perState * cap;
 	const size_t slots = std::min(size_t(16) * n, minimumSlots + spare / (2 * sizeof(Stamp)));
@@ -477,7 +551,7 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	GPU(masks.make(size_t(2) * cap * pitch));
 	GPU(jobs.make(jobCap));
 	GPU(links.make(linkCap));
-	GPU(counts.make(1));
+	GPU(cursor.make(1));
 
 	fprintf(stderr, "PortalFlow: %d hint slots per tile, %.1f MiB.\n", int(slots),
 			exampleCount * sizeof(Stamp) / 1048576.0);
@@ -496,86 +570,64 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 			printAt = begin + std::max(1, n / 50);
 		}
 		batch = std::min(batch, n - begin);
-		Queue q = {begin, cap, jobCap, linkCap, jobs.p, links.p, counts.p, output.p, witness.p,
+		Queue q = {begin, cap, jobCap, linkCap, jobs.p, links.p, &cursor.p->counts, output.p, witness.p,
 				   scout ? scouts.p : nullptr, examples.p, 0, int(slots), {}};
-		Wave in = {nodes.p, masks.p}, out = {nodes.p + cap, masks.p + size_t(cap) * pitch};
+		const Wave base = {nodes.p, masks.p};
 		GPU(cudaMemset(output.p, 0, batch * pitch * sizeof(U)));
 		if (q.scouts)
 			GPU(cudaMemset(q.scouts, 0, size_t(batch) * n * SCOUT_WORDS * sizeof(U)));
 		GPU(cudaMemset(witness.p, 0x7f, batch * n * sizeof(int)));
-		GPU(cudaMemset(counts.p, 0, sizeof(Counts)));
-		init<<<batch, BLOCK>>>(d, in, begin);
-		GPU(cudaGetLastError());
 		++stats.batches;
-		Counts c = {};
+		Cursor state = {};
+		state.peak = batch;
+		const Counts &c = state.counts;
 		bool retry = false;
-		int active = batch, peak = 0, pending = 0;
-		while (active || pending || q.scouts)
+		for (;;)
 		{
-			if (!active && pending)
-			{
-				std::swap(in,out);
-				std::swap(active,pending);
-			}
-			if (!active)
-			{
-				// If no successful child was withheld anywhere in the batch,
-				// this was already an exhaustive traversal. Still prove each row.
-				if (!c.truncated)
-					break;
-				// Otherwise scouting is only a lower bound. Start
-				// the complete traversal from every root, retaining the visible
-				// bits, witnesses and links, NOT coverage of partial subtrees.
-				// No hints survive the scouting pass.
-				q.scouts = nullptr;
-				q.prior = {};
-				init<<<batch, BLOCK>>>(d, in, begin);
-				GPU(cudaGetLastError());
-				active = batch;
-			}
-			// Both waves can have a waiting prefix. Read a tile from the
-			// top of in, then append children ABOVE the prefix in out.
-			// Swap the buffers and the corresponding sizes; neither prefix
-			// moves. Scouts always consume a whole wave, leaving no prefix.
-			const int fullTile = batch == 1 ? tile : 2 * tile;
-			int take = q.scouts ? active : std::min(active, fullTile);
-			int waiting = active - take;
-			Wave top = {in.nodes + waiting, in.might + size_t(waiting) * pitch};
-			peak = std::max(peak, active + pending);
-			stats.largest = std::max(stats.largest, active + pending);
-			stats.work += take;
-			GPU(cudaMemset(counts.p, 0, sizeof(int) * 2));
-			if (!++epoch)
-			{
-				GPU(cudaMemset(examples.p, 0, exampleCount * sizeof(Stamp)));
-				++epoch;
-				q.prior = {};
-			}
-			q.epoch = epoch;
-			expand<<<(take + WARPS - 1) / WARPS, BLOCK>>>(d, q, top, take);
+			// Scouts always consume a whole wave. A withheld child forces
+			// a complete second pass, retaining proofs but no coverage hints.
+			const int limit = q.scouts ? cap : (batch == 1 ? tile : 2 * tile);
+			state.top = state.waiting = state.pending = 0;
+			state.dst = cap;
+			state.prior = -1;
+			state.take = batch;
+			GPU(cudaMemcpy(cursor.p, &state, sizeof(state), cudaMemcpyHostToDevice));
+			init<<<batch, BLOCK>>>(d, base, begin);
 			GPU(cudaGetLastError());
-			// Remember a view, not a copy. The next expand sees these
-			// nodes before its advance can reuse either backing allocation.
-			q.prior = q.scouts ? Wave{} : top;
-			Wave dst = {out.nodes + pending, out.might + size_t(pending) * pitch};
-			// Keep the old *combined* limit, including both untouched
-			// prefixes. Lost jobs or links retry the entire batch.
-			q.stateCap = cap - pending - waiting;
-			const int workers = std::min(take * 4, 16384);
-			advance<<<(workers + WARPS - 1) / WARPS, BLOCK>>>(d, q, top, dst);
-			GPU(cudaGetLastError());
-			DOWNLOAD(&c, counts.p, sizeof(c));
-			if (c.jobs <= jobCap)
-				stats.jobs += c.jobs;
-			if (c.jobs > jobCap || c.next > q.stateCap || c.links > linkCap)
+			do
 			{
-				retry = true;
+				// The next tile size is device-owned. Use grid strides with
+				// the old advance limit, not a guess at the live job count.
+				// Launch order is the barrier between phases. Completed or
+				// rejected passes leave the rest of this group inert.
+				constexpr int steps = 12;
+				constexpr int blocks = 16384 / WARPS;
+				if (epoch > ~U(0) - steps)
+				{
+					GPU(cudaMemset(examples.p, 0, exampleCount * sizeof(Stamp)));
+					epoch = 0;
+				}
+				for (int j = 0; j < steps; ++j)
+				{
+					q.epoch = ++epoch;
+					expand<<<blocks, BLOCK>>>(d, q, base, cursor.p);
+					GPU(cudaGetLastError());
+					advance<<<blocks, BLOCK>>>(d, q, base, cursor.p);
+					GPU(cudaGetLastError());
+					turn<<<1, 1>>>(cursor.p, cap, limit, jobCap, linkCap);
+					GPU(cudaGetLastError());
+				}
+				DOWNLOAD(&state, cursor.p, sizeof(state));
+			} while (state.take > 0);
+			retry = state.take < 0;
+			if (retry || !q.scouts || !c.truncated)
 				break;
-			}
-			active = pending + c.next;
-			pending = waiting;
-			std::swap(in,out);
+			q.scouts = nullptr;
 		}
+		stats.work += state.work;
+		stats.jobs += state.jobs;
+		const int peak = state.peak;
+		stats.largest = std::max(stats.largest, peak);
 		if (retry)
 		{
 			++stats.overflow;
@@ -589,7 +641,7 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 			if (batch == 1)
 			{
 				fprintf(stderr, "Single overflow rank=%d jobs=%d next=%d links=%d active=%d\n", begin, c.jobs,
-						c.next, c.links, active + pending);
+						c.next, c.links, state.waiting + state.pending - state.take);
 				return -3;
 			}
 			batch = (batch + 1) / 2;

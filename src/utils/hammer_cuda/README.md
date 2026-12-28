@@ -685,8 +685,17 @@ proof or replay described below.
 During a full traversal, expansion can use the outstanding targets
 of the parent for all its exits. An exit with no possible continuation
 is still tested when the exit itself is unseen. Dense masks fall back
-to the full per-exit test. The GPU consumes the job count directly, but
-the host still checks all capacity limits before accepting any rows.
+to the full per-exit test. When testing a separating plane, skip
+the source edge's two endpoints and the defining passage vertex.
+The remaining vertices and plane cuts retain their original order.
+
+VVIS queues groups of 12 tiles on one CUDA stream. Each tile expands
+the frontier, clips jobs and then updates the queue limits and offsets
+on the device. Finishing a pass or exceeding a capacity makes the
+remaining tiles in that group no-ops. The host reads back the cursor
+once per group, rejects an overflowed attempt and still proves each
+row before committing it. This trades more kernel launches for fewer
+synchronous reports. No new command-line switch is required.
 
 Two alternating tables store only epochs and state indices. The
 previous input is read during expansion, before the next advance can
