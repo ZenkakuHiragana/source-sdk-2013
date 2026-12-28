@@ -155,11 +155,15 @@ DEV bool separate(Poly a, Poly b, Poly &w, bool flip, V *tmp)
 		// subnormals reach this correctly rounded reciprocal square root.
 		normal = mul(normal, __frsqrt_rn(ok ? len : 1.f));
 		Plane p = {normal, dot(through, normal)};
+		// Only the vertices other than this edge determine orientation.
+		// Keep the first off-plane vertex in the original order, including
+		// the closing edge (n-1, 0), which skips one endpoint at each end.
 		bool found = false;
-		for (int k = 0; k < a.n; ++k)
+		for (int k = 0; k < a.n - 2; ++k)
 		{
-			float d = dist(pick(a.v, k), p);
-			if (!found && k != i && k != next && (negative(d) || positive(d)))
+			int index = next == 0 ? k + 1 : (k < i ? k : k + 2);
+			float d = dist(pick(a.v, index), p);
+			if (!found && (negative(d) || positive(d)))
 			{
 				if (positive(d))
 					p = invert(p);
@@ -168,14 +172,12 @@ DEV bool separate(Poly a, Poly b, Poly &w, bool flip, V *tmp)
 		}
 		ok &= found;
 		bool ahead = false;
-		for (int k = 0; k < b.n; ++k)
+		for (int k = 0; k < b.n - 1; ++k)
 		{
-			float d = dist(pick(b.v, k), p);
-			if (k != j)
-			{
-				ok &= !negative(d);
-				ahead |= positive(d);
-			}
+			int index = k < j ? k : k + 1;
+			float d = dist(pick(b.v, index), p);
+			ok &= !negative(d);
+			ahead |= positive(d);
 		}
 		if (flip)
 			p = invert(p);
