@@ -93,6 +93,14 @@ point-hash configuration. Without auto mode the original lookup is used,
 except that `-cuda_leaf_check` compares both ordered patch lists whenever
 the lookup runs. A leaf-only run does not assemble new face lightmaps.
 
+Auto mode also assigns direct samples to patches in small blocks. When
+blending indirect light on displacements it bounds tiles of up to 8 by 8
+actual 3D luxel positions. A patch outside the influence distance even
+at the nearest point of the box cannot contribute anywhere in the tile.
+Neither operation changes addition order at the receiver. On a normal
+bounced build, `-cuda_leaf_check` also checks per-patch area and RGB
+sums, plus each tiled weight and lighting channel against the SDK loops.
+
 ### Optional static prop vertex lighting
 
 For a local, non-incremental build with `-staticproplighting`, `-cuda_auto`
@@ -302,7 +310,16 @@ transfers, no cache is shared through a file or with an alternate DLL.
 Use `-no_sky_reuse` to trace all groups independently. `-cuda_sky_check`
 always checks both passes without sky reuse.
 
-Sky and transfer workers share up to two CUDA streams per context.
+The same budget can hold the visibility sums of the 30 shadow tests
+for the primary soft sun. Look for `Sun visibility matched:` (four
+positions per packet). This is not a count of ambient sky directions.
+Reuse requires the same scene, sun direction and spread, camera,
+positions and recursion decision. Regular samples and the four rows of
+each adaptive grid are separate. Brightness, light styles and shading
+are evaluated again. A missing entry is retraced, not treated as shadow.
+This does not persist between runs or depend on the VVIS disk cache.
+
+Sky, transfer and leaf workers use up to two CUDA streams per context.
 Each batch keeps its own upload and download buffers; four-ray groups
 and CPU accumulation order do not change. If the second stream runs
 out of memory at setup, the first remains usable. This does not relax
@@ -444,9 +461,21 @@ private writable directory containing the SDK x64 runtime DLLs (including
 `tier0.dll` and `vstdlib.dll`). The test links against the SDK libraries.
 It compares a restored tree to a fresh build, rejects input changes and
 truncated buffers, and tests sky growth and misses under a tight budget.
+It checks sun visibility hits and misses after changes to the direction,
+spread, camera transform, recursion, sample position or adaptive row.
 
 ```bat
 cl /nologo /O2 /EHsc /MT /DWIN32 /DWIN64 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /DNDEBUG /DVRAD /DPROTECTED_THINGS_DISABLE /D_CRT_SECURE_NO_WARNINGS /I. /I..\vrad /I..\common /I..\..\common /I..\..\public /I..\..\public\tier0 /I..\..\public\tier1 check_pair.cpp /Fo"%BIN%\pair.obj" /Fe:"%BIN%\pair.exe" /link /libpath:..\..\lib\public\x64 raytrace.lib mathlib.lib tier1.lib tier0.lib vstdlib.lib user32.lib advapi32.lib /OPT:REF && "%BIN%\pair.exe"
+```
+
+To test concurrent leaf and vertex BSP traces without SDK assets,
+use the same x64 prompt and set BIN to the companion DLL directory.
+Eight workers share one scene. The expected UV, fraction and result
+type distinguish different points, directions and submissions.
+
+```bat
+cl /nologo /std:c++17 /O2 /EHsc check_leaf.cpp /Fo"%BIN%\check_leaf.obj" /Fe:"%BIN%\check_leaf.exe"
+"%BIN%\check_leaf.exe"
 ```
 
 With the same SDK runtime and build prompt, test the CPU patch lookup.
@@ -528,11 +557,11 @@ python src\utils\hammer_cuda\check_map.py --only vrad --final-sky --transfers --
 
 ## Failure handling
 
-On sufficiently large GPU queues, VVIS first explores a limited number
-of paths per source and portal. The quota ranges from 12 to 32
-according to queue capacity divided by the directed portal count;
-below 12, go directly to exhaustive traversal. Only successful clips set visibility
-bits. If this limit withheld any continuation in the batch, restart
+When the queue holds at least 12 states per directed portal, VVIS
+can scout before the full search. It uses 128 tickets per source and
+entry, selected by a fingerprint of the clipped aperture, not by arrival
+order alone. A ticket is not a proof. Only a successful clip can set
+a bit. If even one continuation lost its ticket to a collision, restart
 an exhaustive search from all its roots, retaining witnesses and bits
 but never partial coverage entries. Otherwise the first pass was itself
 exhaustive. The same ordered proof is required in both cases.
@@ -546,10 +575,15 @@ can retry without scouting before falling back to the CPU.
 VVIS keeps independent path geometry and masks. Within a single
 expansion tile, a path can be skipped if a path for the same source and
 entry portal has bit-identical source and aperture vertices and a
-superset of the candidate mask. A bounded table of four examples per
-source and portal avoids an exhaustive search for duplicates. Missing a
-match costs time only. Masks are never combined and every proposed bit
+superset of the candidate mask. A bounded table shared across
+sources suggests a previous example. Missing a match costs time only. Masks are never combined and every proposed bit
 must still pass the ordered proof or replay described below.
+
+During a full traversal, expansion can use the outstanding targets
+of the parent for all its exits. An exit with no possible continuation
+is still tested when the exit itself is unseen. Dense masks fall back
+to the full per-exit test. The GPU consumes the job count directly, but
+the host still checks all capacity limits before accepting any rows.
 
 Across tiles in the same batch, VVIS can also retain up to eight
 earlier examples per source and entry. A slot is written once, then

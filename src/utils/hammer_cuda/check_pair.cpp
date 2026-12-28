@@ -127,11 +127,78 @@ static void Growth()
 	}
 }
 
+static void Sunlight()
+{
+	sky::Vec directions[sky::Directions]={};
+	sky::Scene scene={};
+	scene.directions=directions;
+	dface_t face={};
+	g_pFaces=&face;
+	numfaces=1;
+	FourVectors pos;
+	pos.DuplicateVector(Vector(1,2,3));
+	FourVectors shifted=pos;
+	shifted.y.m128_f32[3]=2.0000002384185791015625f;
+	fltx4 light=ReplicateX4(13.0f);
+	light.m128_f32[1]=30.0f;
+	light.m128_f32[2]=0.0f;
+	fltx4 result=Four_Zeros;
+	for (int change=0; change<6; ++change)
+	{
+		SkyReuse cache={};
+		g_bHDR=false;
+		SunKey sun={{1,0,0},{3,2,1},0.1f,0.125f};
+		cache.Begin(scene,sun);
+		SkyTerm *term=cache.ForFace(0,1);
+		REQUIRE(term);
+		for (auto &v:term->probe.position)
+			v={1,2,3};
+		SunSample *regular=cache.Sun(0,0,-1,pos);
+		REQUIRE(regular && !regular->Read(true,result));
+		regular->Save(true,light);
+		if (change==5)
+			cache.reserved=buffers.sky.bytes;
+		SunSample *row=cache.Sun(0,2,3,pos);
+		REQUIRE((row==NULL)==(change==5));
+		if (row)
+			row->Save(false,light);
+		cache.End(true);
+		switch (change)
+		{
+		case 1: sun.direction.x=-1; break;
+		case 2: sun.spread=0.0f; break;
+		case 3: sun.camera.z+=1; break;
+		case 4: sun.scale*=2; break;
+		}
+		g_bHDR=true;
+		cache.Begin(scene,sun);
+		if (change>=1 && change<=4)
+		{
+			REQUIRE(!cache.ForFace(0,1) && !cache.Sun(0,0,-1,pos) && !buffers.sky.data);
+			cache.End(true);
+			continue;
+		}
+		REQUIRE(!cache.Sun(0,0,-1,shifted));
+		REQUIRE(cache.Sun(0,0,-1,pos)==regular && regular->Read(true,result));
+		REQUIRE(!memcmp(&result,&light,sizeof(result)) && !regular->Read(false,result));
+		REQUIRE(cache.Sun(0,2,3,pos)==row && !cache.Sun(0,2,3,shifted));
+		REQUIRE(!cache.Sun(0,1,3,pos) && !cache.Sun(0,2,4,pos) && !cache.Sun(0,4,0,pos));
+		if (row)
+		{
+			REQUIRE(row->Read(false,result) && !memcmp(&result,&light,sizeof(result)));
+			REQUIRE(!row->Read(true,result) && !cache.Sun(0,2,0,pos));
+		}
+		cache.End(true);
+		REQUIRE(!buffers.sky.data);
+	}
+}
+
 int main()
 {
 	MathLib_Init(2.2f,2.2f,0,2);
 	Trees();
 	Growth();
+	Sunlight();
 	puts("PAIR CONTROLS PASSED");
 	return 0;
 }
