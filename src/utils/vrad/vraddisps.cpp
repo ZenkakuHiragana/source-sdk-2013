@@ -25,6 +25,7 @@
 #if defined(_WIN64) && defined(SAMPLEHASH_QUERY_ONCE) && !defined(SAMPLEHASH_USE_AREA_PATCHES)
 #define VRAD_POINT_PATCH_INDEX
 #include "lit_patches.h"
+#include <intrin.h>
 extern bool UseSparsePatchLookup();
 extern bool g_checkLeaf;
 #endif
@@ -194,7 +195,11 @@ private:
 	//
 	//  Sampling Helpers
 	//
+#ifdef VRAD_POINT_PATCH_INDEX
+	void AddSampleTiles( int face, const facelight_t &fl, radial_t *rad, float radius, bool bump, int style );
+#endif
 	void RadialLuxelBuild( CVRADDispColl *pDispTree, radial_t *pRadial, int ndxStyle, bool bBump );
+	int SampleChannel( int face, int other, int style, bool &bump );
 	void RadialLuxelAddSamples( int ndxFace, Vector const &luxelPt, Vector const &luxelNormal, float radius,
                                 radial_t *pRadial, int ndxRadial, bool bBump, int lightStyle );
 
@@ -955,6 +960,13 @@ inline void GetSampleLight( facelight_t *pFaceLight, int ndxStyle, bool bBumped,
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
+static float RadialInfluence( const Vector &origin, const Vector &point, float radiusSquared )
+{
+	// Preserve the SDK's rounding through Length(), even at the cutoff.
+	float dist = ( origin - point ).Length();
+	return 1.0f - ( dist * dist ) / radiusSquared;
+}
+
 static void AddSampleLightToRadial( facelight_t *face, int style, int sampleIndex, float sampleRadius2,
 									const Vector &luxelPos, const Vector &luxelNormal,
 									radial_t *pRadial, int ndxRadial, bool bBumped, bool bNeighborBumped )
@@ -967,15 +979,7 @@ static void AddSampleLightToRadial( facelight_t *face, int style, int sampleInde
 	if ( angle < 0.15f )
 		return;
 
-	// calculate the light vector
-	Vector vSegment = samplePos - luxelPos;
-
-	// get the distance to the light
-	float dist = vSegment.Length();
-	float dist2 = dist * dist;
-
-	// Check to see if the light is within the influence.
-	float influence = 1.0f - ( dist2 / ( sampleRadius2 ) );
+	float influence = RadialInfluence( samplePos, luxelPos, sampleRadius2 );
 	if( influence <= 0.0f )
 		return;
 
@@ -1034,21 +1038,36 @@ bool CVRadDispMgr::IsNeighbor( int iFace, int iNeighborFace )
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
+// Lookup bounds are inclusive. Truncate toward zero (also for negative
+// coordinates), then include the extra high cell used by the SDK.
+static void SampleRange( float p, float radius, int &lo, int &hi )
+{
+	const float scale = 1.0f / SAMPLEHASH_VOXEL_SIZE;
+	lo = int( ( p - radius ) * scale );
+	hi = int( ( p + radius ) * scale ) + 1;
+}
+
+int CVRadDispMgr::SampleChannel( int face, int other, int style, bool &bump )
+{
+	if ( IsNeighbor( face, other ) )
+	{
+		const dface_t &f = g_pFaces[other];
+		for ( int i = 0; i < MAXLIGHTMAPS; ++i )
+			if ( f.styles[i] == style )
+			{
+				bump = ( texinfo[f.texinfo].flags & SURF_BUMPLIGHT ) != 0;
+				return i;
+			}
+	}
+	return -1;
+}
+
 void CVRadDispMgr::RadialLuxelAddSamples( int ndxFace, Vector const &luxelPt, Vector const &luxelNormal, float radius,
 									      radial_t *pRadial, int ndxRadial, bool bBump, int lightStyle )
 {
-	// calculate one over the voxel size
-	float ooVoxelSize = 1.0f / SAMPLEHASH_VOXEL_SIZE;
-
-	//
-	// find voxel info
-	//
 	int voxelMin[3], voxelMax[3];
-	for( int axis = 0; axis < 3; axis++ )
-	{
-		voxelMin[axis] = ( int )( ( luxelPt[axis] - radius ) * ooVoxelSize );
-		voxelMax[axis] = ( int )( ( luxelPt[axis] + radius ) * ooVoxelSize ) + 1;
-	}
+	for ( int k = 0; k < 3; ++k )
+		SampleRange( luxelPt[k], radius, voxelMin[k], voxelMax[k] );
 
 	SampleData_t sampleData;	
 	for( int ndxZ = voxelMin[2]; ndxZ < voxelMax[2] + 1; ndxZ++ )
@@ -1072,34 +1091,11 @@ void CVRadDispMgr::RadialLuxelAddSamples( int ndxFace, Vector const &luxelPt, Ve
 						int ndxSample = ( sampleHandle & 0x0000ffff );
 						int ndxFaceLight = ( ( sampleHandle >> 16 ) & 0x0000ffff );
 
-						facelight_t *pFaceLight = &facelight[ndxFaceLight];
-						if( pFaceLight && IsNeighbor( ndxFace, ndxFaceLight ) )
-						{
-							//
-							// check for similar lightstyles
-							//
-							dface_t	*pFace = &g_pFaces[ndxFaceLight];
-							if( pFace )
-							{
-								int ndxNeighborStyle = -1;
-								for( int ndxLightStyle = 0; ndxLightStyle < MAXLIGHTMAPS; ndxLightStyle++ )
-								{
-									if( pFace->styles[ndxLightStyle] == lightStyle )
-									{
-										ndxNeighborStyle = ndxLightStyle;
-										break;
-									}
-								}
-								if( ndxNeighborStyle == -1 )
-									continue;
-								
-								// is this surface bumped???
-								bool bNeighborBump = texinfo[pFace->texinfo].flags & SURF_BUMPLIGHT ? true : false;
-								
-								AddSampleLightToRadial( pFaceLight, ndxNeighborStyle, ndxSample, radius*radius,
-														luxelPt, luxelNormal, pRadial, ndxRadial, bBump, bNeighborBump );
-							}
-						}
+						bool otherBump;
+						int channel = SampleChannel( ndxFace, ndxFaceLight, lightStyle, otherBump );
+						if ( channel >= 0 )
+							AddSampleLightToRadial( &facelight[ndxFaceLight], channel, ndxSample, radius*radius,
+								luxelPt, luxelNormal, pRadial, ndxRadial, bBump, otherBump );
 					}
 				}
 			}
@@ -1110,6 +1106,154 @@ void CVRadDispMgr::RadialLuxelAddSamples( int ndxFace, Vector const &luxelPt, Ve
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
+#ifdef VRAD_POINT_PATCH_INDEX
+static void CheckRadialTiles( int face, const radial_t &a, const radial_t &b, bool bump, int style )
+{
+	const char *pass = style < 0 ? "indirect" : "direct";
+	int n = a.w * a.h;
+	if ( memcmp( a.weight.Base(), b.weight.Base(), sizeof(float) * n ) )
+		Error( "Radial tile weight mismatch: %s, face %d, style %d.\n", pass, face, style );
+	for ( int i = 0; i < ( bump ? NUM_BUMP_VECTS + 1 : 1 ); ++i )
+		if ( memcmp( a.light[i].Base(), b.light[i].Base(), sizeof(LightingValue_t) * n ) )
+			Error( "Radial tile light mismatch: %s, face %d, style %d, channel %d.\n", pass, face, style, i );
+}
+
+// One bit per destination luxel, never per source. The SDK searches Z/Y/X
+// then insertion order; intersecting the three masks reproduces that
+// exact subsequence for each destination, including the extra high cell.
+struct SampleTile
+{
+	enum { Side = 8, Span = 16 };
+	typedef unsigned __int64 Mask;
+	struct Axis
+	{
+		int first, last;
+		int lo[Side * Side], hi[Side * Side];
+		Mask cells[Span];
+	};
+	Axis axis[3];
+	int indices[Side * Side];
+	Vector mins, maxs;
+
+	bool Prepare( const facelight_t &face, const radial_t &rad, int x, int y, float radius )
+	{
+		// Keep conversions and scaled integer keys far inside int range.
+		// Larger radii already span about the entire 16-cell mask.
+		if ( !(radius >= 0.0f && radius <= 512.0f) )
+			return false;
+		const int right = min( x + Side, rad.w );
+		const int bottom = min( y + Side, rad.h );
+		int n = 0;
+		for ( int row = y; row < bottom; ++row )
+		{
+			for ( int col = x; col < right; ++col, ++n )
+			{
+				int i = row * rad.w + col;
+				indices[n] = i;
+				for ( int k = 0; k < 3; ++k )
+				{
+					float p = face.luxel[i][k];
+					if ( !(fabsf( p ) < 1.e6f) )
+						return false;
+					mins[k] = n ? min( mins[k], p ) : p;
+					maxs[k] = n ? max( maxs[k], p ) : p;
+					Axis &a = axis[k];
+					SampleRange( p, radius, a.lo[n], a.hi[n] );
+					a.first = n ? min( a.first, a.lo[n] ) : a.lo[n];
+					a.last = n ? max( a.last, a.hi[n] ) : a.hi[n];
+				}
+			}
+		}
+		for ( int k = 0; k < 3; ++k )
+		{
+			Axis &a = axis[k];
+			if ( a.last - a.first >= Span )
+				return false;
+			memset( a.cells, 0, sizeof(a.cells) );
+			for ( int j = 0; j < n; ++j )
+				for ( int cell = a.lo[j]; cell <= a.hi[j]; ++cell )
+					a.cells[cell - a.first] |= Mask(1) << j;
+		}
+		return true;
+	}
+};
+
+void CVRadDispMgr::AddSampleTiles( int face, const facelight_t &fl, radial_t *rad, float radius, bool bump, int style )
+{
+	SampleTile tile;
+	typedef SampleTile::Mask Mask;
+	for ( int y = 0; y < rad->h; y += SampleTile::Side )
+	{
+		for ( int x = 0; x < rad->w; x += SampleTile::Side )
+		{
+			if ( !tile.Prepare( fl, *rad, x, y, radius ) )
+			{
+				for ( int r = y; r < min( y + SampleTile::Side, rad->h ); ++r )
+					for ( int c = x; c < min( x + SampleTile::Side, rad->w ); ++c )
+					{
+						int j = r * rad->w + c;
+						RadialLuxelAddSamples( face, fl.luxel[j], fl.luxelNormals[j], radius, rad, j, bump, style );
+					}
+				continue;
+			}
+			const SampleTile::Axis *a = tile.axis;
+			SampleData_t key;
+			for ( int iz = a[2].first; iz <= a[2].last; ++iz )
+			{
+				Mask zBits = a[2].cells[iz - a[2].first];
+				key.z = iz;
+				for ( int iy = a[1].first; iy <= a[1].last; ++iy )
+				{
+					Mask yz = zBits & a[1].cells[iy - a[1].first];
+					if ( !yz )
+						continue;
+					key.y = iy * 10;
+					for ( int ix = a[0].first; ix <= a[0].last; ++ix )
+					{
+						Mask bits = yz & a[0].cells[ix - a[0].first];
+						if ( !bits )
+							continue;
+						key.x = ix * 100;
+						UtlHashHandle_t slot = g_SampleHashTable.Find( key );
+						if ( slot == g_SampleHashTable.InvalidHandle() )
+							continue;
+						const CUtlVector<SampleHandle_t> &samples = g_SampleHashTable.Element( slot ).m_Samples;
+						for ( int j = 0; j < samples.Count(); ++j )
+						{
+							int other = (samples[j] >> 16) & 65535;
+							bool otherBump;
+							int channel = SampleChannel( face, other, style, otherBump );
+							if ( channel < 0 )
+								continue;
+							int index = samples[j] & 65535;
+							const Vector &pos = facelight[other].sample[index].pos;
+							// Distance to the tile box is a lower bound, even after
+							// the same rounded Length() and square used by the SDK.
+							if ( pos.IsValid() )
+							{
+								Vector nearest;
+								for ( int k = 0; k < 3; ++k )
+									nearest[k] = min( tile.maxs[k], max( tile.mins[k], pos[k] ) );
+								if ( RadialInfluence( pos, nearest, radius*radius ) <= 0.0f )
+									continue;
+							}
+							for ( Mask todo = bits; todo; todo &= todo - 1 )
+							{
+								unsigned long bit;
+								_BitScanForward64( &bit, todo );
+								int i = tile.indices[bit];
+								AddSampleLightToRadial( &facelight[other], channel, index, radius*radius,
+									fl.luxel[i], fl.luxelNormals[i], rad, i, bump, otherBump );
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+#endif
+
 void CVRadDispMgr::RadialLuxelBuild( CVRADDispColl *pDispTree, radial_t *pRadial,
 								     int ndxStyle, bool bBump )
 {
@@ -1125,12 +1269,29 @@ void CVRadDispMgr::RadialLuxelBuild( CVRADDispColl *pDispTree, radial_t *pRadial
 	float radius2 = pDispTree->GetSampleRadius2();
 	float radius = ( float )sqrt( radius2 );
 
+#ifdef VRAD_POINT_PATCH_INDEX
+	radial_t *tiled = NULL;
+	if ( UseSparsePatchLookup() || g_checkLeaf )
+	{
+		tiled = g_checkLeaf ? AllocateRadial( ndxFace ) : pRadial;
+		AddSampleTiles( ndxFace, *pFaceLight, tiled, radius, bBump, pFace->styles[ndxStyle] );
+		if ( !g_checkLeaf )
+			return;
+	}
+#endif
 	int radialSize = pRadial->w * pRadial->h;
 	for( int ndxRadial = 0; ndxRadial < radialSize; ndxRadial++ )
 	{
 		RadialLuxelAddSamples( ndxFace, pFaceLight->luxel[ndxRadial], pFaceLight->luxelNormals[ndxRadial],
 						       radius, pRadial, ndxRadial, bBump, pFace->styles[ndxStyle] );
 	}
+#ifdef VRAD_POINT_PATCH_INDEX
+	if ( tiled )
+	{
+		CheckRadialTiles( ndxFace, *tiled, *pRadial, bBump, pFace->styles[ndxStyle] );
+		FreeRadial( tiled );
+	}
+#endif
 }
 
 
@@ -1202,18 +1363,12 @@ extern void PreGetBumpNormalsForDisp( texinfo_t *pTexinfo, Vector &vecU, Vector 
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
-static float PatchInfluence( const Vector &origin, const Vector &point, float radiusSquared )
-{
-	// Preserve the SDK's rounding through Length(), even at the cutoff.
-	float dist = ( origin - point ).Length();
-	return 1.0f - ( dist * dist ) / radiusSquared;
-}
-
 static void AddPatchLightToRadial( CPatch *patch, float patchRadius2,
 								   const Vector &luxelPos, const Vector &luxelNormal,
-								   radial_t *pRadial, int ndxRadial, bool bBump )
+								   radial_t *pRadial, int ndxRadial, bool bBump,
+								   const Vector *convertedNormal = NULL )
 {
-	float influence = PatchInfluence( patch->origin, luxelPos, patchRadius2 );
+	float influence = RadialInfluence( patch->origin, luxelPos, patchRadius2 );
 	if ( influence <= 0.0f )
 		return;
 
@@ -1225,11 +1380,16 @@ static void AddPatchLightToRadial( CPatch *patch, float patchRadius2,
 	if( bBump )
 	{
 		Vector normals[NUM_BUMP_VECTS+1];
-		normals[0] = luxelNormal;
-		texinfo_t *pTexinfo = &texinfo[g_pFaces[pRadial->facenum].texinfo];
-		Vector vecTexU, vecTexV;
-		PreGetBumpNormalsForDisp( pTexinfo, vecTexU, vecTexV, normals[0] );
-		GetBumpNormals( vecTexU, vecTexV, normals[0], normals[0], &normals[1] ); 
+		if ( convertedNormal )
+			normals[0] = *convertedNormal;
+		else
+		{
+			normals[0] = luxelNormal;
+			texinfo_t *pTexinfo = &texinfo[g_pFaces[pRadial->facenum].texinfo];
+			Vector vecTexU, vecTexV;
+			PreGetBumpNormalsForDisp( pTexinfo, vecTexU, vecTexV, normals[0] );
+			GetBumpNormals( vecTexU, vecTexV, normals[0], normals[0], &normals[1] );
+		}
 
 		if( bNeighborBump )
 		{
@@ -1476,11 +1636,21 @@ static void AddPatchTiles( const CUtlVector<CPatch*> &list, float radius, const 
 			int right = min( x + tile, rad->w );
 			Vector lo = fl.luxel[y * rad->w + x], hi = lo;
 			bool finite = true;
+			// Only normals[0] is read when accumulating patches. This
+			// conversion can change it; GetBumpNormals writes only 1..3.
+			Vector normals[tile * tile];
 			for ( int r = y; r < bottom; ++r )
 				for ( int c = x; c < right; ++c )
 				{
 					const Vector &v = fl.luxel[r * rad->w + c];
 					finite &= v.IsValid();
+					Vector &normal = normals[(r-y)*tile+c-x];
+					normal = fl.luxelNormals[r*rad->w+c];
+					if ( bump )
+					{
+						Vector u, vTex;
+						PreGetBumpNormalsForDisp( &texinfo[g_pFaces[rad->facenum].texinfo], u, vTex, normal );
+					}
 					for ( int k = 0; k < 3; ++k )
 					{
 						lo[k] = min( lo[k], v[k] );
@@ -1498,28 +1668,19 @@ static void AddPatchTiles( const CUtlVector<CPatch*> &list, float radius, const 
 					Vector nearest;
 					for ( int k = 0; k < 3; ++k )
 						nearest[k] = min( hi[k], max( lo[k], patch->origin[k] ) );
-					if ( PatchInfluence( patch->origin, nearest, radiusSquared ) <= 0.0f )
+					if ( RadialInfluence( patch->origin, nearest, radiusSquared ) <= 0.0f )
 						continue;
 				}
 				for ( int r = y; r < bottom; ++r )
 					for ( int c = x; c < right; ++c )
 					{
 						int j = r * rad->w + c;
-						AddPatchLightToRadial( patch, radiusSquared, fl.luxel[j], fl.luxelNormals[j], rad, j, bump );
+						AddPatchLightToRadial( patch, radiusSquared, fl.luxel[j], fl.luxelNormals[j], rad, j, bump,
+							bump ? &normals[(r-y)*tile+c-x] : NULL );
 					}
 			}
 		}
 	}
-}
-
-static void CheckPatchTiles( int face, const radial_t &a, const radial_t &b, bool bump )
-{
-	int n = a.w * a.h;
-	if ( memcmp( a.weight.Base(), b.weight.Base(), sizeof(float) * n ) )
-		Error( "Patch tile weight mismatch on face %d.\n", face );
-	for ( int i = 0; i < ( bump ? NUM_BUMP_VECTS + 1 : 1 ); ++i )
-		if ( memcmp( a.light[i].Base(), b.light[i].Base(), sizeof(LightingValue_t) * n ) )
-			Error( "Patch tile light mismatch on face %d channel %d.\n", face, i );
 }
 #endif
 
@@ -1586,7 +1747,7 @@ void CVRadDispMgr::RadialPatchBuild( CVRADDispColl *pDispTree, radial_t *pRadial
 #ifdef VRAD_POINT_PATCH_INDEX
 	if ( tiled )
 	{
-		CheckPatchTiles( ndxFace, *tiled, *pRadial, bBump );
+		CheckRadialTiles( ndxFace, *tiled, *pRadial, bBump, -1 );
 		FreeRadial( tiled );
 	}
 #endif
