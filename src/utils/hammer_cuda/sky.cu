@@ -1,6 +1,8 @@
 #include "sky.h"
 #include "sse_rcp.cuh"
 #include <cuda_runtime.h>
+#include <cub/device/device_radix_sort.cuh>
+#include <algorithm>
 #include <cfloat>
 #include <cstddef>
 #include <cmath>
@@ -28,11 +30,7 @@ struct Solar
 	Lengths samples;
 	Vec delta;
 };
-struct Tables
-{
-	Lengths sky;
-	unsigned rcp[sse_rcp::Seeds];
-};
+struct Tables;
 // Device allocations are aligned. Keep the SDK's byte layout (including
 // the packed axis bytes), but request whole read-only records rather than
 // a series of unrelated scalar loads. No change to the host ABI.
@@ -52,6 +50,7 @@ struct Data
 	Vec mins, maxs;
 	float length, epsilon;
 	int skyFlag;
+	bool bounded;
 	const Tables *math;
 	const Vec *directions;
 	const int2 *nodes;
@@ -66,6 +65,33 @@ __device__ inline Vec add(Vec a, Vec b) { return {a.x+b.x, a.y+b.y, a.z+b.z}; }
 __device__ inline Vec sub(Vec a, Vec b) { return {a.x-b.x, a.y-b.y, a.z-b.z}; }
 __device__ inline Vec mul(Vec v, float f) { return {v.x*f, v.y*f, v.z*f}; }
 __device__ inline float dot(Vec a, Vec b) { return (a.x*b.x + a.y*b.y) + a.z*b.z; }
+
+} // namespace sky
+#include "schedule.cuh"
+namespace sky
+{
+// A short-circuit must not hide a possible stack overflow. Only opt in
+// when the entire tree fits. Bound the check even for a non-tree input.
+static bool fitsStack(const Scene &s, int node, int depth, int &budget)
+{
+	if (node < 0 || node >= s.nNodes || --budget < 0)
+		return false;
+	int children = s.nodes[node].children;
+	if ((children & 3) == 3)
+		return true;
+	int first = children >> 2;
+	return depth < Depth && fitsStack(s, first, depth+1, budget)
+		&& fitsStack(s, first+1, depth+1, budget);
+}
+
+// Ship the immutable order with the other per-scene tables. This
+// needs no additional allocation, stream synchronization or cleanup.
+struct Tables
+{
+	Lengths sky;
+	SkyOrder order;
+	unsigned rcp[sse_rcp::Seeds];
+};
 
 __device__ inline float reciprocal(float a, const Tables *t)
 {
@@ -135,7 +161,7 @@ __device__ inline bool voted(unsigned wave, unsigned mask, bool value)
 	return (__ballot_sync(wave, value) & mask) != 0;
 }
 
-template<bool Vertex=false>
+template<bool Vertex=false, bool Segment=false>
 __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec start, Vec dir,
                            float length, int signs, int allowFlags, int skip=-1)
 {
@@ -197,6 +223,15 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 			hitTriangle(s.triangles[s.indices[left+i]],start,dir,closest,hit,skip);
 		bool need = voted<Vertex>(wave, mask, hi <= closest);
 		bool more = !retry && top && (!count || need);
+		if (Segment && s.bounded)
+		{
+			// All four opaque segments must already have a blocker strictly
+			// before their endpoint. Later hits can only decrease closest.
+			// Keep this vote separate: a blocked lane still affects the
+			// original hi test while any of its peers might see through.
+			bool open = voted<Vertex>(wave, mask, hit == -1 || !(closest < length));
+			more = more && open;
+		}
 		if (!keepPacket<Vertex>(wave, more))
 		{
 			if (retry)
@@ -272,13 +307,15 @@ __global__ void vertexVisibility(Data s, const VertexRay *rays, int count, unsig
 // before normalization (negative zero is in the positive half). In
 // particular, hitting a sky triangle does *not* pass a transfer ray.
 __global__ void segments(Data s, const Vec *points, const SegmentPacket *packets,
-                         int count, unsigned char *output)
+                         int count, unsigned char *output, const int *order)
 {
 	int i = blockIdx.x*blockDim.x + threadIdx.x;
 	int j = i >> 2;
 	unsigned wave = __ballot_sync(~0u, j < count);
 	if (j >= count)
 		return;
+	if (order)
+		j = order[j];
 	const SegmentPacket &p = packets[j];
 	Vec start = points[p.from];
 	Vec delta = sub(points[p.to[i&3]],start);
@@ -297,7 +334,7 @@ __global__ void segments(Data s, const Vec *points, const SegmentPacket *packets
 		Vec dir = mul(delta,reciprocal(length,s.math));
 		bool invalidDir = invalid(dir.x) || invalid(dir.y) || invalid(dir.z);
 		if (keepPacket<false>(wave, !__any_sync(mask, invalidDir)))
-			result = walk(s,wave,mask,start,dir,length,signs,0);
+			result = walk<false,true>(s,wave,mask,start,dir,length,signs,0);
 	}
 	unsigned bits = __ballot_sync(mask,result != 0);
 	if ((i & 3)==0)
@@ -345,11 +382,16 @@ __global__ void visibility(Data s, const Probe *input, int count, int stride, un
 {
 	const int directions = Sun ? Disc : Directions;
 	int i = blockIdx.x*blockDim.x+threadIdx.x;
-	int j = (i>>2)/stride;
-	int k = (i>>2)%stride;
+	// Ambient: a warp takes eight nearby directions at one probe.
+	// The solar disc keeps its original direction-major layout.
+	constexpr int group = SkyOrder::Group;
+	int j = Sun ? (i>>2)/stride : ((i>>5)/stride)*group + ((i>>2)%group);
+	int k = Sun ? (i>>2)%stride : (i>>5)%stride;
 	unsigned wave = __ballot_sync(~0u, k < count && j < directions);
 	if (k >= count || j >= directions)
 		return;
+	if (!Sun)
+		j = s.math->order.indices[j]; // Scatter back to the original direction.
 	int lane = i & 3;
 	unsigned mask = 15u << (i & 28);
 	const Probe &p = input[k];
@@ -416,6 +458,7 @@ struct Request
 
 struct Lane
 {
+	SegmentOrder order;
 	unsigned char *in = nullptr, *hostIn = nullptr;
 	unsigned char *out = nullptr, *hostOut = nullptr;
 	cudaStream_t stream = nullptr;
@@ -438,6 +481,7 @@ struct Lane
 			cudaStreamSynchronize(stream);
 			cudaStreamDestroy(stream);
 		}
+		order.release();
 		if (in) cudaFree(in);
 		if (out) cudaFree(out);
 		if (hostIn) cudaFreeHost(hostIn);
@@ -490,9 +534,12 @@ struct Context
 			inSize = sizeof(SegmentPacket);
 			outSize = 1;
 		}
-		Tables tables;
+		Tables tables = {};
 		if (!makeTables(tables,origins ? 1.f : s.length))
 			return false;
+		tables.order.init(!origins && !vertices ? s.directions : nullptr);
+		int budget = s.nNodes;
+		data.bounded = origins && fitsStack(s, 0, 0, budget);
 		data.mins=s.mins;
 		data.maxs=s.maxs;
 		data.length=s.length;
@@ -569,6 +616,8 @@ struct Context
 				lane.release();
 				break;
 			}
+			if (points && lane.order.init(capacity, lane.stream) != cudaSuccess)
+				return false;
 			++slots;
 		}
 		return true;
@@ -603,8 +652,13 @@ struct Context
 			vertexVisibility<<<(count+127)/128,128,0,lane.stream>>>(data,
 				reinterpret_cast<const VertexRay *>(lane.in),count,lane.out);
 		else if (points)
-			segments<<<(count*4+127)/128,128,0,lane.stream>>>(data,points,
-				reinterpret_cast<const SegmentPacket *>(lane.in),count,lane.out);
+		{
+			auto packets = reinterpret_cast<const SegmentPacket *>(lane.in);
+			const int *order;
+			if (!lane.order.prepare(points, packets, count, lane.stream, order))
+				return false;
+			segments<<<(count*4+127)/128,128,0,lane.stream>>>(data,points,packets,count,lane.out,order);
+		}
 		else
 		{
 			int stride = (count+7)&~7;

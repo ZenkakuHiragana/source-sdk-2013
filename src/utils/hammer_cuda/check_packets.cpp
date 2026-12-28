@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <vector>
 
 namespace
 {
@@ -48,6 +49,97 @@ bool Segments(HMODULE dll, const Scene &scene, Destroy destroy)
 	}
 	Stats stats = {};
 	return destroy(ctx, &stats) && ok && stats.packets == 65 * 66 / 2;
+}
+
+// Exercise both sides of the optional scheduling threshold, a partial
+// warp, and the largest public request. The plane at x=24.5 cuts all
+// long segments but no short ones. Vary the direction bins independently
+// of the expected bit mask, without changing signs inside a quartet.
+bool LargeSegments(HMODULE dll, Scene scene, Destroy destroy)
+{
+	auto create = reinterpret_cast<CreateSegments>(GetProcAddress(dll, "CreateSegmentsV1"));
+	auto trace = reinterpret_cast<TraceSegments>(GetProcAddress(dll, "TraceSegmentsV1"));
+	if (!create || !trace)
+		return false;
+	Node nodes[3] = {};
+	nodes[0].children = 1 << 2;
+	nodes[0].split = 24.f;
+	nodes[1].children = nodes[2].children = 3;
+	nodes[1].count = nodes[2].count = 1;
+	scene.nodes = nodes;
+	scene.nNodes = 3;
+	Vec points[] = {{21,0,0},{22,0.6f,0},{27,0.6f,0},{22,0,0.6f},{27,0,0.6f},
+		{28,0,0},{27,-0.6f,0},{22,-0.6f,0},{27,0,-0.6f},{22,0,-0.6f}};
+	void *ctx = create(&scene, points, 10);
+	if (!ctx)
+		return false;
+	bool ok = true;
+	Stats stats = {};
+	std::vector<SegmentPacket> packets(MaxSegments);
+	std::vector<unsigned char> out(MaxSegments + 1), expected(MaxSegments);
+	unsigned total = 0;
+	for (int n : {32767, 32768, 32769, int(MaxSegments)})
+	{
+		for (int i = 0; i < n; ++i)
+		{
+			int from = (i & 1) ? 5 : 0;
+			int offset = from + 1 + (i & 2);
+			expected[i] = static_cast<unsigned char>(((i / 4) * 11 + i % 4 + n) & 15);
+			packets[i].from = from;
+			for (int lane = 0; lane < 4; ++lane)
+				packets[i].to[lane] = offset + ((expected[i] >> lane & 1) == 0);
+		}
+		std::memset(out.data(), 0xff, out.size());
+		total += n;
+		if (!trace(ctx, packets.data(), n, out.data()) || out[n] != 0xff ||
+			std::memcmp(out.data(), expected.data(), n))
+		{
+			std::fprintf(stderr, "Large segment masks failed at size %d.\n", n);
+			ok = false;
+			break;
+		}
+	}
+	return destroy(ctx, &stats) && ok && stats.packets == total;
+}
+
+// Lane 0 stops at the near plane. Lane 1 misses that small triangle
+// and reaches the far blocker. Lane 2 ends before it. A hit exactly
+// at lane 3's endpoint is not a blocker. Stopping on ANY hit would
+// leave lane 1 incorrectly visible (14 instead of 12).
+bool SplitBlockers(HMODULE dll, Scene scene, Destroy destroy)
+{
+	auto create = reinterpret_cast<CreateSegments>(GetProcAddress(dll, "CreateSegmentsV1"));
+	auto trace = reinterpret_cast<TraceSegments>(GetProcAddress(dll, "TraceSegmentsV1"));
+	if (!create || !trace)
+		return false;
+	Node nodes[3] = {};
+	nodes[0].children = 1 << 2;
+	nodes[0].split = 23.5f;
+	nodes[1].children = 3;
+	nodes[2].children = (1 << 2) | 3;
+	nodes[1].count = nodes[2].count = 1;
+	const Triangle planes[] = {
+		{{1,0,0},22.f,6,{0.5f,0,0.75f,0,0.125f,0.125f},1,2,0,0},
+		{{1,0,0},24.5f,7,{0.25f,0,0.25f,0,0.25f,0.25f},1,2,0,0}
+	};
+	int indices[] = {0,1};
+	scene.nNodes = 3;
+	scene.nodes = nodes;
+	scene.nTriangles = scene.nIndices = 2;
+	scene.indices = indices;
+	scene.triangles = planes;
+	const Vec points[] = {{21,0,0},{26,0,0},{26,2,0},{23,1,0},{22,0,0}};
+	void *ctx = create(&scene, points, 5);
+	if (!ctx)
+		return false;
+	const SegmentPacket cases[] = {{0,{1,2,3,4}}, {0,{1,1,1,1}}, {0,{3,3,4,4}}, {0,{2,2,1,2}}};
+	unsigned char masks[5] = {};
+	const unsigned char want[] = {12,0,15,0,0};
+	Stats stats = {};
+	bool ok = trace(ctx,cases,4,masks) && std::memcmp(masks,want,sizeof(want)) == 0;
+	if (!ok)
+		std::fprintf(stderr, "Split blocker mismatch: %u %u %u %u.\n",masks[0],masks[1],masks[2],masks[3]);
+	return destroy(ctx,&stats) && ok && stats.packets == 4;
 }
 
 bool Direct(HMODULE dll, void *parent, Destroy destroy)
@@ -183,13 +275,16 @@ int main()
 	for (int j = 0; j < sky::Directions; ++j)
 		dirs[j].x = (j & 1) ? 1.f : -1.f;
 	sky::Scene scene = {{-2, -2, -2}, {36, 2, 2}, 32, 0.001f, 8, dirs, 51, 1, 1, nodes, &index, &triangle};
-	bool ok = destroy && Segments(dll, scene, destroy) && Ambient(dll, scene, destroy);
+	bool ok = destroy && Segments(dll, scene, destroy) && SplitBlockers(dll, scene, destroy)
+		&& LargeSegments(dll, scene, destroy) && Ambient(dll, scene, destroy);
 	FreeLibrary(dll);
 	if (!ok)
 	{
 		std::fprintf(stderr, "Mixed-depth packet test failed.\n");
 		return 1;
 	}
+	std::puts("Split blockers passed: 4 packets.");
+	std::puts("Large segment masks passed: 163840 packets.");
 	std::puts("Mixed-depth packets passed: 2145 segments, 375 sky, 561 local and 561 sun packets.");
 	return 0;
 }
