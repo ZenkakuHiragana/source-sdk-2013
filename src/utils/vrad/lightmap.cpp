@@ -1682,6 +1682,15 @@ void ExportDirectLightsToWorldLights()
 
 #define CONSTANT_DOT (.7/2)
 
+static float SunSpread(const directlight_t *dl)
+{
+	return dl->m_bDirectional ? dl->m_flSunAngularExtent : g_SunAngularExtent;
+}
+
+#ifdef _WIN64
+#include "../hammer_cuda/sky.inc"
+#endif
+
 #define NSAMPLES_SUN_AREA_LIGHT 30							// number of samples to take for an
                                                             // non-point sun light
 
@@ -1689,7 +1698,7 @@ void ExportDirectLightsToWorldLights()
 void GatherSampleSkyLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
 							 FourVectors const& pos, FourVectors *pNormals, int normalCount, int iThread,
 							 int nLFlags, int static_prop_index_to_ignore,
-							 float flEpsilon )
+							 float flEpsilon, int sunSample, int sunRow )
 {
 	bool bIgnoreNormals = ( nLFlags & GATHERLFLAGS_IGNORE_NORMALS ) != 0;
 	bool force_fast = ( nLFlags & GATHERLFLAGS_FORCE_FAST ) != 0;
@@ -1707,7 +1716,7 @@ void GatherSampleSkyLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, i
 		return;
 
 	int nsamples = 1;
-	const float spread = dl->m_bDirectional ? dl->m_flSunAngularExtent : g_SunAngularExtent;
+	const float spread = SunSpread(dl);
 	if ( spread > 0.0f )
 	{
 		nsamples = NSAMPLES_SUN_AREA_LIGHT;
@@ -1716,30 +1725,52 @@ void GatherSampleSkyLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, i
 	}
 
 	fltx4 totalFractionVisible = Four_Zeros;
-	fltx4 fractionVisible = Four_Zeros;
-
-	DirectionalSampler_t sampler;
-
-	for ( int d = 0; d < nsamples; d++ )
+#ifdef _WIN64
+	// Only the regular and 4x4 face loops supply an index. The cache is
+	// bound to this exact opaque scene, camera, sun direction and spread.
+	SunSample *slot = NULL;
+	bool recurse = false;
+	if (dl == gSkyLight && nsamples == NSAMPLES_SUN_AREA_LIGHT &&
+		static_prop_index_to_ignore == -1 && sunSample >= 0)
+		slot = skyReuse.Sun(facenum, sunSample, sunRow, pos);
+	if (slot)
+		recurse = SkyRecursion(pos);
+	if (slot && g_bHDR && slot->Read(recurse, totalFractionVisible))
+		InterlockedIncrement(&skyReuse.sunHits);
+	else
+#endif
 	{
-		// determine visibility of skylight
-		// serach back to see if we can hit a sky brush
-		Vector delta;
-		VectorScale( dl->light.normal, -MAX_TRACE_LENGTH, delta );
-		if ( d )
+		fltx4 fractionVisible = Four_Zeros;
+
+		DirectionalSampler_t sampler;
+
+		for ( int d = 0; d < nsamples; d++ )
 		{
-			// jitter light source location
-			Vector ofs = sampler.NextValue();
-			ofs *= MAX_TRACE_LENGTH * spread;
-			delta += ofs;
+			// Trace toward the sun, jittering all but the center ray.
+			Vector delta;
+			VectorScale( dl->light.normal, -MAX_TRACE_LENGTH, delta );
+			if ( d )
+			{
+				// jitter light source location
+				Vector ofs = sampler.NextValue();
+				ofs *= MAX_TRACE_LENGTH * spread;
+				delta += ofs;
+			}
+			FourVectors delta4;
+			delta4.DuplicateVector ( delta );
+			delta4 += pos;
+
+			TestLine_DoesHitSky ( pos, delta4, &fractionVisible, true, static_prop_index_to_ignore );
+
+			totalFractionVisible = AddSIMD ( totalFractionVisible, fractionVisible );
 		}
-		FourVectors delta4;
-		delta4.DuplicateVector ( delta );
-		delta4 += pos;
-
-		TestLine_DoesHitSky ( pos, delta4, &fractionVisible, true, static_prop_index_to_ignore );
-
-		totalFractionVisible = AddSIMD ( totalFractionVisible, fractionVisible );
+#ifdef _WIN64
+		if (slot && !g_bHDR)
+		{
+			slot->Save(recurse, totalFractionVisible);
+			InterlockedIncrement(&skyReuse.sunHits);
+		}
+#endif
 	}
 
 	fltx4 seeAmount = MulSIMD ( totalFractionVisible, ReplicateX4 ( 1.0f / nsamples ) );
@@ -1766,9 +1797,6 @@ void GatherSampleSkyLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, i
 	}
 }
 
-#ifdef _WIN64
-#include "../hammer_cuda/sky.inc"
-#endif
 
 // Helper function - gathers light from ambient sky light
 void GatherSampleAmbientSkySSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
@@ -2093,11 +2121,11 @@ void GatherSampleStandardLightSSE( SSE_sampleLightOutput_t &out, directlight_t *
 // normal - surface normal of sample
 // out.m_flDot[] - returned dot products with light vector and each normal
 // out.m_flFalloff - amount of light falloff
-void GatherSampleLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
+static void GatherLightGroup( SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum,
 					   FourVectors const& pos, FourVectors *pNormals, int normalCount, int iThread,
 					   int nLFlags,
 					   int static_prop_index_to_ignore,
-					   float flEpsilon, const byte *skyVisibility )
+					   float flEpsilon, const byte *skyVisibility, int sunSample, int sunRow )
 {
 	for ( int b = 0; b < normalCount; b++ )
 		out.m_flDot[b] = Four_Zeros;
@@ -2110,7 +2138,7 @@ void GatherSampleLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int 
 	{
 	case emit_skylight:
 		GatherSampleSkyLightSSE( out, dl, facenum, pos, pNormals, normalCount,
-		                         iThread, nLFlags, static_prop_index_to_ignore, flEpsilon );
+		                         iThread, nLFlags, static_prop_index_to_ignore, flEpsilon, sunSample, sunRow );
 		break;
 	case emit_skyambient:
 		GatherSampleAmbientSkySSE( out, dl, facenum, pos, pNormals, normalCount,
@@ -2139,6 +2167,16 @@ void GatherSampleLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int 
 		out.m_flDot[n] = AndSIMD( out.m_flDot[n], notZero );
 	}
 
+}
+
+void GatherSampleLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum,
+					   FourVectors const& pos, FourVectors *pNormals, int normalCount, int iThread,
+					   int nLFlags,
+					   int static_prop_index_to_ignore,
+					   float flEpsilon, const byte *skyVisibility )
+{
+	GatherLightGroup( out, dl, facenum, pos, pNormals, normalCount, iThread, nLFlags,
+					  static_prop_index_to_ignore, flEpsilon, skyVisibility, -1, -1 );
 }
 
 /*
@@ -2616,7 +2654,7 @@ static void GatherSampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIdx, i
 		else
 #endif
 		{
-			GatherSampleLightSSE( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread, 0, -1, 0.0f, skyVisibility );
+			GatherLightGroup( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread, 0, -1, 0.0f, skyVisibility, sampleIdx, -1 );
 #ifdef _WIN64
 			if (ambient && !g_bHDR && skyVisibility)
 			{
@@ -2684,7 +2722,7 @@ static void GatherSampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIdx, i
 //-----------------------------------------------------------------------------
 // Iterates over all lights and computes lighting at a sample point
 //-----------------------------------------------------------------------------
-static void ResampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIndex, int lightStyleIndex, int flags, LightingValue_t pLightmap[4][NUM_BUMP_VECTS+1], const byte *skyVisibility = NULL )
+static void ResampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIndex, int lightStyleIndex, int flags, LightingValue_t pLightmap[4][NUM_BUMP_VECTS+1], const byte *skyVisibility = NULL, int sunRow = -1 )
 {
 	SSE_sampleLightOutput_t out;
 
@@ -2745,8 +2783,8 @@ static void ResampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIndex, int
 		else
 #endif
 		{
-			GatherSampleLightSSE( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount,
-				info.m_iThread, 0, -1, 0.0f, dl == gAmbient ? skyVisibility : NULL );
+			GatherLightGroup( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount,
+				info.m_iThread, 0, -1, 0.0f, dl == gAmbient ? skyVisibility : NULL, sampleIndex, sunRow );
 #ifdef _WIN64
 			if ( term && !g_bHDR )
 			{
@@ -2951,7 +2989,7 @@ static int SupersampleLightAtPoint( lightinfo_t& l, SSE_SampleInfo_t& info,
 
 			// Resample the non-ambient light at this point...
 			LightingValue_t result[4][NUM_BUMP_VECTS+1];
-			ResampleLightAt4Points( info, sampleIndex, lightStyleIndex, NON_AMBIENT_ONLY, result );
+			ResampleLightAt4Points( info, sampleIndex, lightStyleIndex, NON_AMBIENT_ONLY, result, NULL, s );
 
 			// Got more subsamples
 			for ( int i = 0; i < 4; i++ )
@@ -3424,6 +3462,10 @@ void BuildFacelights (int iThread, int facenum)
 
 }
 
+#ifdef _WIN64
+#include "../hammer_cuda/patch_samples.inc"
+#endif
+
 void BuildPatchLights( int facenum )
 {
 	int i, k;
@@ -3442,14 +3484,21 @@ void BuildPatchLights( int facenum )
 	if (k >= MAXLIGHTMAPS)
 		return;
 
-	for (i = 0; i < fl->numsamples; i++)
-	{
-		AddSampleToPatch( &fl->sample[i], fl->light[k][0][i], facenum);
-	}
-
-	// check for a valid face
-	if( g_FacePatches.Element( facenum ) == g_FacePatches.InvalidIndex() )
+	int head = g_FacePatches.Element( facenum );
+	if ( head == g_FacePatches.InvalidIndex() )
 		return;
+
+#ifdef _WIN64
+	if ( numbounce > 0 && fl->numsamples > 0 && g_checkLeaf )
+		CheckPatchSamples( facenum, head, *fl, fl->light[k][0] );
+	else if ( numbounce > 0 && fl->numsamples > 0 && UseSparsePatchLookup() )
+		AssignPatchSamples( head, fl->sample, fl->light[k][0], fl->numsamples );
+	else
+#endif
+	{
+		for (i = 0; i < fl->numsamples; i++)
+			AddSampleToPatch( &fl->sample[i], fl->light[k][0][i], facenum);
+	}
 
 	// push up sampled light to parents (children always exist first in the list)
 	CPatch *pNextPatch;

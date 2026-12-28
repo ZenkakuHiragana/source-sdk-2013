@@ -1202,20 +1202,18 @@ extern void PreGetBumpNormalsForDisp( texinfo_t *pTexinfo, Vector &vecU, Vector 
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
+static float PatchInfluence( const Vector &origin, const Vector &point, float radiusSquared )
+{
+	// Preserve the SDK's rounding through Length(), even at the cutoff.
+	float dist = ( origin - point ).Length();
+	return 1.0f - ( dist * dist ) / radiusSquared;
+}
+
 static void AddPatchLightToRadial( CPatch *patch, float patchRadius2,
 								   const Vector &luxelPos, const Vector &luxelNormal,
 								   radial_t *pRadial, int ndxRadial, bool bBump )
 {
-	const Vector &patchOrigin = patch->origin;
-	// calculate the light vector
-	Vector vSegment = patchOrigin - luxelPos;
-
-	// get the distance to the light
-	float dist = vSegment.Length();
-	float dist2 = dist * dist;
-
-	// Check to see if the light is within the sample influence.
-	float influence = 1.0f - ( dist2 / ( patchRadius2 ) );
+	float influence = PatchInfluence( patch->origin, luxelPos, patchRadius2 );
 	if ( influence <= 0.0f )
 		return;
 
@@ -1461,6 +1459,70 @@ void CVRadDispMgr::GetInterestingPatchesForLuxels(
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
+#ifdef VRAD_POINT_PATCH_INDEX
+// A face's list can contain thousands of patches. Bound small groups of
+// the actual 3D luxels, not their projection or just their four corners.
+// Each luxel still receives its contributions in original list order.
+static void AddPatchTiles( const CUtlVector<CPatch*> &list, float radius, const facelight_t &fl,
+						   radial_t *rad, bool bump )
+{
+	const int tile = 8;
+	const float radiusSquared = radius * radius;
+	for ( int y = 0; y < rad->h; y += tile )
+	{
+		int bottom = min( y + tile, rad->h );
+		for ( int x = 0; x < rad->w; x += tile )
+		{
+			int right = min( x + tile, rad->w );
+			Vector lo = fl.luxel[y * rad->w + x], hi = lo;
+			bool finite = true;
+			for ( int r = y; r < bottom; ++r )
+				for ( int c = x; c < right; ++c )
+				{
+					const Vector &v = fl.luxel[r * rad->w + c];
+					finite &= v.IsValid();
+					for ( int k = 0; k < 3; ++k )
+					{
+						lo[k] = min( lo[k], v[k] );
+						hi[k] = max( hi[k], v[k] );
+					}
+				}
+
+			for ( int i = 0; i < list.Count(); ++i )
+			{
+				CPatch *patch = list[i];
+				// Clamping minimizes each absolute component. The rounded
+				// distance and square are monotone for finite coordinates.
+				if ( finite && patch->origin.IsValid() )
+				{
+					Vector nearest;
+					for ( int k = 0; k < 3; ++k )
+						nearest[k] = min( hi[k], max( lo[k], patch->origin[k] ) );
+					if ( PatchInfluence( patch->origin, nearest, radiusSquared ) <= 0.0f )
+						continue;
+				}
+				for ( int r = y; r < bottom; ++r )
+					for ( int c = x; c < right; ++c )
+					{
+						int j = r * rad->w + c;
+						AddPatchLightToRadial( patch, radiusSquared, fl.luxel[j], fl.luxelNormals[j], rad, j, bump );
+					}
+			}
+		}
+	}
+}
+
+static void CheckPatchTiles( int face, const radial_t &a, const radial_t &b, bool bump )
+{
+	int n = a.w * a.h;
+	if ( memcmp( a.weight.Base(), b.weight.Base(), sizeof(float) * n ) )
+		Error( "Patch tile weight mismatch on face %d.\n", face );
+	for ( int i = 0; i < ( bump ? NUM_BUMP_VECTS + 1 : 1 ); ++i )
+		if ( memcmp( a.light[i].Base(), b.light[i].Base(), sizeof(LightingValue_t) * n ) )
+			Error( "Patch tile light mismatch on face %d channel %d.\n", face, i );
+}
+#endif
+
 void CVRadDispMgr::RadialPatchBuild( CVRADDispColl *pDispTree, radial_t *pRadial,
 									 bool bBump )
 {
@@ -1498,6 +1560,16 @@ void CVRadDispMgr::RadialPatchBuild( CVRADDispColl *pDispTree, radial_t *pRadial
 	}
 #endif
 
+#ifdef VRAD_POINT_PATCH_INDEX
+	radial_t *tiled = NULL;
+	if ( m_litPatches.Active() )
+	{
+		tiled = g_checkLeaf ? AllocateRadial( ndxFace ) : pRadial;
+		AddPatchTiles( interestingPatches, radius, *pFaceLight, tiled, bBump );
+		if ( !g_checkLeaf )
+			return;
+	}
+#endif
 	int radialSize = pRadial->w * pRadial->h;
 	for( int ndxRadial = 0; ndxRadial < radialSize; ndxRadial++ )
 	{
@@ -1511,6 +1583,13 @@ void CVRadDispMgr::RadialPatchBuild( CVRADDispColl *pDispTree, radial_t *pRadial
 			bBump,
 			interestingPatches );
 	}
+#ifdef VRAD_POINT_PATCH_INDEX
+	if ( tiled )
+	{
+		CheckPatchTiles( ndxFace, *tiled, *pRadial, bBump );
+		FreeRadial( tiled );
+	}
+#endif
 }
 
 //-----------------------------------------------------------------------------

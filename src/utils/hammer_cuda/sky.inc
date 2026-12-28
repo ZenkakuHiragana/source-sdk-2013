@@ -38,7 +38,20 @@ void *UploadRayScene(sky::Create create, bool reuse)
 		scene.directions = directions;
 		context = create(&scene);
 		if (context && reuse)
-			skyReuse.Begin(scene);
+		{
+			SunKey sun = {};
+			if (gSkyLight)
+			{
+				sun.direction = SkyVec(gSkyLight->light.normal);
+				sun.spread = SunSpread(gSkyLight);
+				if (num_sky_cameras && !g_bNoSkyRecurse)
+				{
+					sun.camera = SkyVec(sky_cameras[0].origin);
+					sun.scale = sky_cameras[0].world_to_sky;
+				}
+			}
+			skyReuse.Begin(scene,sun);
+		}
 	}
 	return context;
 }
@@ -59,9 +72,8 @@ bool UploadSky(bool reuse)
 	return skyGPU.context!=NULL;
 }
 
-void MakeSkyProbe(const FourVectors &pos, const FourVectors &normal, sky::Probe &probe)
+bool SkyRecursion(const FourVectors &pos)
 {
-	probe = {};
 	// For this path flEpsilon is zero. As in TestLine_DoesHitSky, lane
 	// zero's area determines recursion for the entire group of four.
 	if (num_sky_cameras && !g_bNoSkyRecurse)
@@ -70,9 +82,16 @@ void MakeSkyProbe(const FourVectors &pos, const FourVectors &normal, sky::Probe 
 		if (leaf >= 0)
 		{
 			int area = dleafs[leaf].area;
-			probe.recurse = area >= 0 && area < numareas && area_sky_cameras[area] < 0;
+			return area >= 0 && area < numareas && area_sky_cameras[area] < 0;
 		}
 	}
+	return false;
+}
+
+void MakeSkyProbe(const FourVectors &pos, const FourVectors &normal, sky::Probe &probe)
+{
+	probe = {};
+	probe.recurse = SkyRecursion(pos);
 	for (int i=0; i<4; ++i)
 	{
 		Vector p = pos.Vec(i);
