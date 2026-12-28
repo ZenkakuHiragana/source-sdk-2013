@@ -50,6 +50,58 @@ bool Segments(HMODULE dll, const Scene &scene, Destroy destroy)
 	return destroy(ctx, &stats) && ok && stats.packets == 65 * 66 / 2;
 }
 
+bool Direct(HMODULE dll, void *parent, Destroy destroy)
+{
+	auto create = reinterpret_cast<CreateDirect>(GetProcAddress(dll,"CreateDirectV1"));
+	auto local = reinterpret_cast<TraceFace>(GetProcAddress(dll,"TraceFaceRaysV1"));
+	auto sun = reinterpret_cast<TraceSun>(GetProcAddress(dll,"TraceSunV1"));
+	if (!create || !local || !sun)
+		return false;
+	Vec offsets[Disc] = {};
+	for (int i=0; i<Disc; ++i)
+		offsets[i].x = float(32+i);
+	FaceRay packets[33] = {};
+	Probe probes[33] = {};
+	for (int i=0; i<33; ++i)
+	{
+		packets[i].target.x = 38;
+		for (int lane=0; lane<4; ++lane)
+		{
+			float x = i%5==0 ? 0.5f : i%5==1 ? 21.f : i%5==2 && !(lane&1) ? 21.f : 25.5f;
+			probes[i].position[lane].x = x;
+			probes[i].recurse = i%5==3;
+			probes[i].skyOrigin[lane].x = 21;
+			packets[i].x[lane] = i%5==3 && !lane ? 39.f : i%5==4 ? 38.f : x;
+		}
+	}
+	// Cases 3 and 4: mixed direction signs and zero-length local
+	// segments retry. Sun rays instead recurse or see the open sky.
+	const int faceBits[] = {Retry,0,10,Retry,Retry};
+	const int sunBits[] = {Retry,0,10,0,15};
+	void *a = create(parent,nullptr);
+	void *b = create(parent,offsets);
+	unsigned char out[33*Disc+1];
+	bool ok = a && b && !local(b,packets,1,out) && !sun(a,probes,1,out)
+		&& !local(a,packets,MaxFaceRays+1,out) && !sun(b,probes,MaxSun+1,out);
+	for (int n=1; n<=33 && ok; ++n)
+	{
+		std::memset(out,0xff,sizeof(out));
+		ok = local(a,packets,n,out) && out[n]==0xff;
+		for (int j=0; j<n && ok; ++j)
+			ok = out[j]==faceBits[j%5];
+		std::memset(out,0xff,sizeof(out));
+		ok = ok && sun(b,probes,n,out) && out[n*Disc]==0xff;
+		for (int j=0; j<n*Disc && ok; ++j)
+			ok = out[j]==sunBits[(j/Disc)%5];
+		if (!ok)
+			std::fprintf(stderr,"Direct packets failed at size %d.\n",n);
+	}
+	Stats stats = {};
+	if (a) ok = destroy(a,&stats) && stats.packets==561 && ok;
+	if (b) ok = destroy(b,&stats) && stats.packets==561 && ok;
+	return ok;
+}
+
 bool Ambient(HMODULE dll, const Scene &scene, Destroy destroy)
 {
 	auto create = reinterpret_cast<Create>(GetProcAddress(dll, "CreateSkyV1"));
@@ -61,7 +113,13 @@ bool Ambient(HMODULE dll, const Scene &scene, Destroy destroy)
 	void *ctx = create(&scene);
 	if (!ctx)
 		return false;
-	bool ok = true;
+	bool ok = Direct(dll,ctx,destroy);
+	if (!ok)
+	{
+		Stats stats = {};
+		destroy(ctx,&stats);
+		return false;
+	}
 	for (int n : {7, 8, 9, 31, 32, 33, 127, 128})
 	{
 		Probe probes[128] = {};
@@ -132,6 +190,6 @@ int main()
 		std::fprintf(stderr, "Mixed-depth packet test failed.\n");
 		return 1;
 	}
-	std::puts("Mixed-depth packets passed: 2145 segments, 375 sky packets.");
+	std::puts("Mixed-depth packets passed: 2145 segments, 375 sky, 561 local and 561 sun packets.");
 	return 0;
 }

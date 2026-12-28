@@ -18,11 +18,20 @@ namespace sky
 // visited on behalf of another lane. Keep each SSE packet in four CUDA lanes.
 enum { MaxBatch = 128, Depth = 24, Radius = 128 };
 struct Scale { float length, inverse, rsqrt; };
-struct Tables
+struct Lengths
 {
 	Scale lengths[2 * Radius + 1];
-	unsigned rcp[sse_rcp::Seeds];
 	unsigned middle;
+};
+struct Solar
+{
+	Lengths samples;
+	Vec delta;
+};
+struct Tables
+{
+	Lengths sky;
+	unsigned rcp[sse_rcp::Seeds];
 };
 // Device allocations are aligned. Keep the SDK's byte layout (including
 // the packed axis bytes), but request whole read-only records rather than
@@ -203,12 +212,14 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 }
 
 template<bool Vertex=false>
-__device__ int trace(unsigned wave, const Data &s, unsigned mask, Vec start, Vec delta, float &invNorm, int skip=-1)
+__device__ int trace(unsigned wave, const Data &s, unsigned mask, Vec start, Vec delta, float &invNorm,
+						int skip=-1, const Lengths *disc=nullptr)
 {
-	unsigned idx = __float_as_uint(dot(delta,delta)) - s.math->middle + Radius;
+	const Lengths &lookup=disc ? *disc : s.math->sky;
+	unsigned idx = __float_as_uint(dot(delta,delta)) - lookup.middle + Radius;
 	if (!keepPacket<Vertex>(wave, !anyLane<Vertex>(mask, idx > 2*Radius)))
 		return Retry;
-	Scale scale = s.math->lengths[idx];
+	Scale scale = lookup.lengths[idx];
 	invNorm = scale.rsqrt;
 	Vec dir = mul(delta, scale.inverse);
 	int signs = (__float_as_uint(dir.x) >> 31) | ((__float_as_uint(dir.y) >> 31) << 1)
@@ -293,25 +304,63 @@ __global__ void segments(Data s, const Vec *points, const SegmentPacket *packets
 		output[j] = result == Retry ? Retry : ((bits & mask) >> (i & 28));
 }
 
-__global__ void visibility(Data s, const Probe *input, int count, int stride, unsigned char *output)
+// Match TestLine, not the transfer stream: the sign mask comes
+// from the normalized directions including negative zero. If the
+// SDK would split a quartet, replay it there, not as four lone rays.
+__global__ void faceVisibility(Data s, const FaceRay *input, int count, unsigned char *output)
 {
+	int i = blockIdx.x*blockDim.x + threadIdx.x;
+	int j = i>>2, lane = i&3;
+	unsigned wave = __ballot_sync(~0u, j<count);
+	if (j>=count)
+		return;
+	const FaceRay &p = input[j];
+	Vec start = {p.x[lane],p.y[lane],p.z[lane]};
+	Vec delta = sub(p.target,start);
+	float length = __fsqrt_rn(dot(delta,delta));
+	unsigned mask = 15u<<(i&28);
+	int result = Retry;
+	bool valid = length>=1.e-12f && length<1.e12f;
+	if (keepPacket<false>(wave,!__any_sync(mask,!valid)))
+	{
+		Vec dir = mul(delta,reciprocal(length,s.math));
+		int signs = (__float_as_uint(dir.x)>>31) | ((__float_as_uint(dir.y)>>31)<<1)
+			| ((__float_as_uint(dir.z)>>31)<<2);
+		int first = __shfl_sync(mask,signs,0,4);
+		bool bad = signs!=first || invalid(dir.x) || invalid(dir.y) || invalid(dir.z);
+		if (keepPacket<false>(wave,!__any_sync(mask,bad)))
+			result = walk(s,wave,mask,start,dir,length,signs,0);
+	}
+	unsigned bits = __ballot_sync(mask,result!=0);
+	if (lane==0)
+		output[j] = result==Retry ? Retry : ((bits & mask)>>(i&28));
+}
+
+// A disc direction has its own length, and the CPU has already
+// accepted the quartet for the entire sun. Only ambient sky tests
+// per-direction normals. Both use the ordinary length for recursion.
+template<bool Sun>
+__global__ void visibility(Data s, const Probe *input, int count, int stride, unsigned char *output,
+						   const Solar *disc)
+{
+	const int directions = Sun ? Disc : Directions;
 	int i = blockIdx.x*blockDim.x+threadIdx.x;
 	int j = (i>>2)/stride;
 	int k = (i>>2)%stride;
-	unsigned wave = __ballot_sync(~0u, k < count && j < Directions);
-	if (k >= count || j >= Directions)
+	unsigned wave = __ballot_sync(~0u, k < count && j < directions);
+	if (k >= count || j >= directions)
 		return;
 	int lane = i & 3;
 	unsigned mask = 15u << (i & 28);
 	const Probe &p = input[k];
-	Vec n = s.directions[j];
 	int result = Skipped;
-	if (keepPacket<false>(wave, __any_sync(mask, -dot(n,p.normal[lane]) > s.epsilon)))
+	if (Sun || keepPacket<false>(wave, __any_sync(mask, -dot(s.directions[j],p.normal[lane]) > s.epsilon)))
 	{
 		Vec origin = p.position[lane];
-		Vec delta = sub(add(mul(n,-s.length),origin),origin);
+		Vec offset = Sun ? disc[j].delta : mul(s.directions[j],-s.length);
+		Vec delta = sub(add(offset,origin),origin);
 		float invNorm;
-		int sees = trace(wave, s, mask, origin, delta, invNorm);
+		int sees = trace(wave, s, mask, origin, delta, invNorm, -1, Sun ? &disc[j].samples : nullptr);
 		bool follow = sees != Retry && p.recurse && __any_sync(mask, sees);
 		if (keepPacket<false>(wave, follow))
 		{
@@ -324,15 +373,14 @@ __global__ void visibility(Data s, const Probe *input, int count, int stride, un
 		result = sees == Retry ? Retry : ((bits & mask) >> (i & 28));
 	}
 	if (lane == 0)
-		output[k*Directions+j] = static_cast<unsigned char>(result);
+		output[k*directions+j] = static_cast<unsigned char>(result);
 }
 
 // The probe length is fixed; float roundoff changes its squared length by
 // only a few ULPs. Store the exact SSE answers over a bounded window and
 // re-run outliers on the CPU instead of extrapolating.
-static bool makeTables(Tables &t, float length)
+static void lengths(Lengths &t, float center)
 {
-	float center = length*length;
 	memcpy(&t.middle, &center, sizeof(center));
 	for (int j=0; j<=2*Radius; ++j)
 	{
@@ -348,6 +396,11 @@ static bool makeTables(Tables &t, float length)
 		__m128 invNorm = _mm_mul_ps(_mm_set1_ps(.5f), _mm_mul_ps(q,factor));
 		t.lengths[j] = {_mm_cvtss_f32(len),_mm_cvtss_f32(inverse),_mm_cvtss_f32(invNorm)};
 	}
+}
+
+static bool makeTables(Tables &t, float length)
+{
+	lengths(t.sky,length*length);
 	return sse_rcp::build(t.rcp);
 }
 
@@ -402,6 +455,8 @@ struct Context
 	Request *head = nullptr, *tail = nullptr;
 	bool failed = false;
 	bool vertices = false;
+	bool direct = false; // borrows Data, owns lanes and optional disc table
+	const Solar *disc = nullptr;
 	const Vec *points = nullptr;
 	// A lane can combine several calls. The public per-request limits
 	// are unchanged and a submission never splits an SSE packet.
@@ -453,6 +508,45 @@ struct Context
 		// whole scene before any nonblocking stream can read it.
 		if (cudaStreamSynchronize(nullptr) != cudaSuccess)
 			return false;
+		return initLanes();
+	}
+	bool borrow(const Data &scene, const Vec *delta)
+	{
+		direct = true;
+		data = scene;
+		if (!delta)
+		{
+			capacity = MaxFaceRays;
+			inSize = sizeof(FaceRay);
+			outSize = 1;
+			return initLanes();
+		}
+
+		capacity = 2 * MaxSun;
+		outSize = Disc;
+		auto *lut = new(std::nothrow) Solar[Disc];
+		if (!lut)
+			return false;
+		bool good = true;
+		for (int i=0; i<Disc; ++i)
+		{
+			Vec d = delta[i];
+			float sq = (d.x*d.x + d.y*d.y) + d.z*d.z;
+			if (!(sq > 1.e-6f && sq < 1.e14f))
+			{
+				good = false;
+				break;
+			}
+			lut[i].delta = d;
+			lengths(lut[i].samples,sq);
+		}
+		good = good && upload(disc,lut,Disc) && cudaStreamSynchronize(nullptr)==cudaSuccess;
+		delete [] lut;
+		return good && initLanes();
+	}
+
+	bool initLanes()
+	{
 		// A second in-flight batch can overlap a copy or CPU packing
 		// with a launch. The tree and sample directions remain read-only.
 		for (Lane &lane : lanes)
@@ -460,11 +554,11 @@ struct Context
 			cudaError_t rc = lane.init(capacity*inSize,capacity*outSize);
 			// The larger coalescing buffer is optional. All legal calls
 			// still fit in one lane at the original per-request limit.
-			if (!slots && !vertices && rc == cudaErrorMemoryAllocation)
+			if (!slots && !vertices && !direct && rc == cudaErrorMemoryAllocation)
 			{
 				cudaGetLastError();
 				lane.release();
-				capacity = origins ? int(MaxSegments) : int(MaxBatch);
+				capacity = points ? int(MaxSegments) : int(MaxBatch);
 				rc = lane.init(capacity*inSize,capacity*outSize);
 			}
 			if (rc != cudaSuccess)
@@ -483,6 +577,8 @@ struct Context
 	{
 		for (Lane &lane : lanes)
 			lane.release();
+		if (disc) cudaFree((void *)disc);
+		if (direct) return;
 		if (points) cudaFree((void *)points);
 		if (data.nodes) cudaFree((void *)data.nodes);
 		if (data.triangles) cudaFree((void *)data.triangles);
@@ -494,7 +590,16 @@ struct Context
 	{
 		if (cudaMemcpyAsync(lane.in,lane.hostIn,count*inSize,cudaMemcpyHostToDevice,lane.stream)!=cudaSuccess)
 			return false;
-		if (vertices)
+		if (disc)
+		{
+			int stride = (count+7)&~7;
+			visibility<true><<<(Disc*stride*4+127)/128,128,0,lane.stream>>>(data,
+				reinterpret_cast<const Probe *>(lane.in),count,stride,lane.out,disc);
+		}
+		else if (direct)
+			faceVisibility<<<(count*4+127)/128,128,0,lane.stream>>>(data,
+				reinterpret_cast<const FaceRay *>(lane.in),count,lane.out);
+		else if (vertices)
 			vertexVisibility<<<(count+127)/128,128,0,lane.stream>>>(data,
 				reinterpret_cast<const VertexRay *>(lane.in),count,lane.out);
 		else if (points)
@@ -503,8 +608,8 @@ struct Context
 		else
 		{
 			int stride = (count+7)&~7;
-			visibility<<<(Directions*stride*4+127)/128,128,0,lane.stream>>>(data,
-				reinterpret_cast<const Probe *>(lane.in),count,stride,lane.out);
+			visibility<false><<<(Directions*stride*4+127)/128,128,0,lane.stream>>>(data,
+				reinterpret_cast<const Probe *>(lane.in),count,stride,lane.out,nullptr);
 		}
 		return cudaGetLastError()==cudaSuccess
 		    && cudaMemcpyAsync(lane.hostOut,lane.out,count*outSize,cudaMemcpyDeviceToHost,lane.stream)==cudaSuccess
@@ -664,4 +769,44 @@ extern "C" __declspec(dllexport) int TraceVertexRaysV1(void *handle, const sky::
 	r.input=rays;
 	r.out=out;
 	return static_cast<sky::Context *>(handle)->submit(r);
+}
+
+extern "C" __declspec(dllexport) void *CreateDirectV1(void *handle, const sky::Vec *delta)
+{
+	auto *parent = static_cast<sky::Context *>(handle);
+	if (!parent || parent->vertices || parent->points || parent->direct)
+		return nullptr;
+	auto *c = new(std::nothrow) sky::Context;
+	if (c && c->borrow(parent->data,delta))
+		return c;
+	delete c;
+	// Optional queue allocation must not poison the parent sky launch.
+	cudaGetLastError();
+	return nullptr;
+}
+
+extern "C" __declspec(dllexport) int TraceFaceRaysV1(void *handle, const sky::FaceRay *rays,
+	int count, unsigned char *out)
+{
+	auto *c = static_cast<sky::Context *>(handle);
+	if (!c || !c->direct || c->disc || !rays || !out || count<=0 || count>sky::MaxFaceRays)
+		return 0;
+	sky::Request r;
+	r.count=count;
+	r.input=rays;
+	r.out=out;
+	return c->submit(r);
+}
+
+extern "C" __declspec(dllexport) int TraceSunV1(void *handle, const sky::Probe *rays,
+	int count, unsigned char *out)
+{
+	auto *c = static_cast<sky::Context *>(handle);
+	if (!c || !c->disc || !rays || !out || count<=0 || count>sky::MaxSun)
+		return 0;
+	sky::Request r;
+	r.count=count;
+	r.input=rays;
+	r.out=out;
+	return c->submit(r);
 }

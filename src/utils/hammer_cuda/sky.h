@@ -57,6 +57,21 @@ struct VertexRay
 };
 typedef int (*TraceVertices)(void *, const VertexRay *, int, unsigned char *);
 
+// Four distinct sample positions to the same opaque local light.
+// x/y/z vectors are transposed as in the SDK's FourVectors. A direct
+// context borrows its parent's immutable scene until DestroySkyV1.
+struct FaceRay
+{
+	float x[4], y[4], z[4];
+	Vec target;
+};
+enum { MaxFaceRays = 32768, Disc = 30, MaxSun = 128 };
+// A null delta pointer creates a local-light queue. Otherwise pass
+// exactly Disc unnormalized sun offsets (including the central ray).
+typedef void *(*CreateDirect)(void *skyContext, const Vec *delta);
+typedef int (*TraceSun)(void *, const Probe *, int, unsigned char *);
+typedef int (*TraceFace)(void *, const FaceRay *, int, unsigned char *);
+
 struct Stats
 {
 	unsigned long long batches, packets;
