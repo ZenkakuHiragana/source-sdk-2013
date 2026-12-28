@@ -39,7 +39,14 @@ Use the PVS to accelerate if available
 // Accumulate complete rows per worker to amortize CUDA submission. A last
 // row can have up to MAX_PATCHES candidates even when the batch is nearly
 // full; never split a row at an arbitrary ray and change its SIMD packets.
-enum { MaxRows = 128, TargetTests = 16384, TransferCapacity = MAX_PATCHES + TargetTests };
+// Queue more complete rows per worker on x64. The final row can
+// still grow past the target, so the extra MAX_PATCHES is required.
+#ifdef _WIN64
+enum { TargetTests = 65536 };
+#else
+enum { TargetTests = 16384 };
+#endif
+enum { MaxRows = 128, TransferCapacity = MAX_PATCHES + TargetTests };
 struct TransferRange
 {
 	int patch, end;

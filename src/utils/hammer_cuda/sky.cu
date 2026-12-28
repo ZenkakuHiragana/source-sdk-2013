@@ -106,8 +106,28 @@ __device__ inline bool anyLane(unsigned mask, bool test)
 	return __any_sync(mask,test);
 }
 
+// 'wave' is the union of the four-lane masks still traversing this
+// level. Every member executes each ballot with exactly the same wave.
+// Only a packet-uniform decision can remove a packet. Vertex rays run
+// independently, so they never need a collective or an active mask.
+template<bool Vertex>
+__device__ inline bool keepPacket(unsigned &wave, bool keep)
+{
+	if (!Vertex)
+		wave = __ballot_sync(wave, keep);
+	return keep;
+}
+
+template<bool Vertex>
+__device__ inline bool voted(unsigned wave, unsigned mask, bool value)
+{
+	if (Vertex)
+		return value;
+	return (__ballot_sync(wave, value) & mask) != 0;
+}
+
 template<bool Vertex=false>
-__device__ inline int walk(const Data &s, unsigned mask, Vec start, Vec dir,
+__device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec start, Vec dir,
                            float length, int signs, int allowFlags, int skip=-1)
 {
 	Vec inv = {reciprocal(dir.x,s.math), reciprocal(dir.y,s.math), reciprocal(dir.z,s.math)};
@@ -120,51 +140,60 @@ __device__ inline int walk(const Data &s, unsigned mask, Vec start, Vec dir,
 		lo = fmaxf(lo, fminf(a,b));
 		hi = fminf(hi, fmaxf(a,b));
 	}
-	if (!anyLane<Vertex>(mask,lo<=hi))
+	if (!keepPacket<Vertex>(wave, anyLane<Vertex>(mask, lo <= hi)))
 		return 1;
 	Pending stack[Depth];
 	int top = 0, current = 0, hit = -1;
 	float closest = 1.e23f;
 	for (;;)
 	{
-		// Descend to a leaf before entering the triangle loop. Decide
-		// both votes on the original interval for each four-lane packet.
-		int left, count;
-		for (;;)
+		int2 node = __ldg(s.nodes + current);
+		int dim = node.x & 3;
+		bool retry = false;
+		// Reach a leaf in every packet before entering the triangle loop.
+		// A packet that arrives early parks on that leaf.
+		while (Vertex ? dim != 3 : __any_sync(wave, dim != 3))
 		{
-			int2 node = __ldg(s.nodes+current);
-			int dim = node.x & 3;
-			left = node.x >> 2;
-			if (dim == 3)
-			{
-				count = node.y;
-				break;
-			}
+			int left = node.x >> 2;
 			float t = (__int_as_float(node.y) - axis(start,dim)) * axis(inv,dim);
 			int side = (signs >> dim) & 1;
-			bool nearSide = anyLane<Vertex>(mask,lo<=hi && t>=lo);
-			bool farSide = anyLane<Vertex>(mask,lo<=hi && t<=hi);
-			if (nearSide && farSide)
+			// Use the original interval for both votes. Only votes in
+			// this group of four affect traversal. A parked leaf votes
+			// too, but never changes its interval, stack or node.
+			bool nearSide = voted<Vertex>(wave, mask, lo <= hi && t >= lo);
+			bool farSide = voted<Vertex>(wave, mask, lo <= hi && t <= hi);
+			if (dim != 3 && nearSide && farSide)
 			{
 				if (top == Depth)
-					return Retry;
-				stack[top++] = {left+(side^1), fmaxf(lo,t), hi};
+					retry = true;
+				else
+					stack[top++] = {left + (side ^ 1), fmaxf(lo,t), hi};
 			}
+			bool parked = dim == 3 || retry;
 			// As in the SDK, if neither side voted, take the far side.
-			current = left + (nearSide ? side : (side^1));
-			if (nearSide)
+			if (!parked)
+				current = left + (side ^ int(!nearSide));
+			if (!parked && nearSide)
 				hi = fminf(hi,t);
-			else
+			if (!parked && !nearSide)
 				lo = fmaxf(lo,t);
+			node = __ldg(s.nodes + current);
+			dim = retry ? 3 : node.x & 3;
 		}
 		// Opaque triangles are idempotent: a repeated hit cannot beat
 		// itself (strict less-than). The CPU's mailbox isn't needed.
+		int left = node.x >> 2;
+		int count = retry ? 0 : node.y;
 		for (int i=0; i<count; ++i)
 			hitTriangle(s.triangles[s.indices[left+i]],start,dir,closest,hit,skip);
-		if (count && !anyLane<Vertex>(mask,hi <= closest))
+		bool need = voted<Vertex>(wave, mask, hi <= closest);
+		bool more = !retry && top && (!count || need);
+		if (!keepPacket<Vertex>(wave, more))
+		{
+			if (retry)
+				return Retry;
 			break;
-		if (!top)
-			break;
+		}
 		Pending p = stack[--top];
 		current = p.index;
 		lo = p.lo;
@@ -174,10 +203,10 @@ __device__ inline int walk(const Data &s, unsigned mask, Vec start, Vec dir,
 }
 
 template<bool Vertex=false>
-__device__ int trace(const Data &s, unsigned mask, Vec start, Vec delta, float &invNorm, int skip=-1)
+__device__ int trace(unsigned wave, const Data &s, unsigned mask, Vec start, Vec delta, float &invNorm, int skip=-1)
 {
 	unsigned idx = __float_as_uint(dot(delta,delta)) - s.math->middle + Radius;
-	if (anyLane<Vertex>(mask, idx > 2*Radius))
+	if (!keepPacket<Vertex>(wave, !anyLane<Vertex>(mask, idx > 2*Radius)))
 		return Retry;
 	Scale scale = s.math->lengths[idx];
 	invNorm = scale.rsqrt;
@@ -185,9 +214,10 @@ __device__ int trace(const Data &s, unsigned mask, Vec start, Vec delta, float &
 	int signs = (__float_as_uint(dir.x) >> 31) | ((__float_as_uint(dir.y) >> 31) << 1)
 	          | ((__float_as_uint(dir.z) >> 31) << 2);
 	int first = Vertex ? signs : __shfl_sync(mask, signs, 0, 4);
-	if (anyLane<Vertex>(mask, signs != first || invalid(dir.x) || invalid(dir.y) || invalid(dir.z)))
+	bool bad = signs != first || invalid(dir.x) || invalid(dir.y) || invalid(dir.z);
+	if (!keepPacket<Vertex>(wave, !anyLane<Vertex>(mask, bad)))
 		return Retry;
-	return walk<Vertex>(s,mask,start,dir,scale.length,signs,s.skyFlag,skip);
+	return walk<Vertex>(s,wave,mask,start,dir,scale.length,signs,s.skyFlag,skip);
 }
 
 // The static-prop caller duplicates one position/normal into all four
@@ -209,7 +239,7 @@ __global__ void vertexVisibility(Data s, const VertexRay *rays, int count, unsig
 			int signs=(__float_as_uint(dir.x)>>31) | ((__float_as_uint(dir.y)>>31)<<1)
 				| ((__float_as_uint(dir.z)>>31)<<2);
 			if (!(invalid(dir.x) || invalid(dir.y) || invalid(dir.z)))
-				result=walk<true>(s,0,r.origin,dir,length,signs,0,r.skip);
+				result=walk<true>(s,0,0,r.origin,dir,length,signs,0,r.skip);
 		}
 	}
 	else if (r.direction>=0 && r.direction<2*VertexSky)
@@ -217,11 +247,11 @@ __global__ void vertexVisibility(Data s, const VertexRay *rays, int count, unsig
 		Vec n=s.directions[r.direction%VertexSky];
 		Vec delta=sub(add(mul(n,-s.length),r.origin),r.origin);
 		float invNorm;
-		result=trace<true>(s,0,r.origin,delta,invNorm,r.skip);
+		result=trace<true>(0,s,0,r.origin,delta,invNorm,r.skip);
 		if (result==1 && r.direction>=VertexSky)
 		{
 			Vec end=add(mul(mul(delta,invNorm),s.length),r.target);
-			result=trace<true>(s,0,r.target,sub(end,r.target),invNorm,r.skip);
+			result=trace<true>(0,s,0,r.target,sub(end,r.target),invNorm,r.skip);
 		}
 	}
 	out[i]=static_cast<unsigned char>(result);
@@ -235,6 +265,7 @@ __global__ void segments(Data s, const Vec *points, const SegmentPacket *packets
 {
 	int i = blockIdx.x*blockDim.x + threadIdx.x;
 	int j = i >> 2;
+	unsigned wave = __ballot_sync(~0u, j < count);
 	if (j >= count)
 		return;
 	const SegmentPacket &p = packets[j];
@@ -249,11 +280,13 @@ __global__ void segments(Data s, const Vec *points, const SegmentPacket *packets
 	// keeps that lane in all tree decisions. Do not accept a nonzero delta
 	// merely because its squared length underflowed to zero.
 	bool coincident = delta.x == 0 && delta.y == 0 && delta.z == 0;
-	if (!__any_sync(mask, !coincident && !(length>=1.e-12f && length<1.e12f)))
+	bool valid = coincident || (length>=1.e-12f && length<1.e12f);
+	if (keepPacket<false>(wave, !__any_sync(mask, !valid)))
 	{
 		Vec dir = mul(delta,reciprocal(length,s.math));
-		if (!__any_sync(mask, invalid(dir.x) || invalid(dir.y) || invalid(dir.z)))
-			result = walk(s,mask,start,dir,length,signs,0);
+		bool invalidDir = invalid(dir.x) || invalid(dir.y) || invalid(dir.z);
+		if (keepPacket<false>(wave, !__any_sync(mask, invalidDir)))
+			result = walk(s,wave,mask,start,dir,length,signs,0);
 	}
 	unsigned bits = __ballot_sync(mask,result != 0);
 	if ((i & 3)==0)
@@ -265,6 +298,7 @@ __global__ void visibility(Data s, const Probe *input, int count, int stride, un
 	int i = blockIdx.x*blockDim.x+threadIdx.x;
 	int j = (i>>2)/stride;
 	int k = (i>>2)%stride;
+	unsigned wave = __ballot_sync(~0u, k < count && j < Directions);
 	if (k >= count || j >= Directions)
 		return;
 	int lane = i & 3;
@@ -272,17 +306,18 @@ __global__ void visibility(Data s, const Probe *input, int count, int stride, un
 	const Probe &p = input[k];
 	Vec n = s.directions[j];
 	int result = Skipped;
-	if (__any_sync(mask, -dot(n,p.normal[lane]) > s.epsilon))
+	if (keepPacket<false>(wave, __any_sync(mask, -dot(n,p.normal[lane]) > s.epsilon)))
 	{
 		Vec origin = p.position[lane];
 		Vec delta = sub(add(mul(n,-s.length),origin),origin);
 		float invNorm;
-		int sees = trace(s, mask, origin, delta, invNorm);
-		if (sees != Retry && p.recurse && __any_sync(mask, sees))
+		int sees = trace(wave, s, mask, origin, delta, invNorm);
+		bool follow = sees != Retry && p.recurse && __any_sync(mask, sees);
+		if (keepPacket<false>(wave, follow))
 		{
 			Vec sky = p.skyOrigin[lane];
 			Vec end = add(mul(mul(delta,invNorm),s.length),sky);
-			int skySees = trace(s, mask, sky, sub(end,sky), invNorm);
+			int skySees = trace(wave, s, mask, sky, sub(end,sky), invNorm);
 			sees = skySees == Retry ? Retry : (sees & skySees);
 		}
 		unsigned bits = __ballot_sync(mask, sees != 0);
@@ -368,7 +403,9 @@ struct Context
 	bool failed = false;
 	bool vertices = false;
 	const Vec *points = nullptr;
-	int capacity = MaxBatch, inSize = sizeof(Probe), outSize = Directions;
+	// A lane can combine several calls. The public per-request limits
+	// are unchanged and a submission never splits an SSE packet.
+	int capacity = 2 * MaxBatch, inSize = sizeof(Probe), outSize = Directions;
 	Lane lanes[2];
 	int slots = 0;
 
@@ -394,7 +431,7 @@ struct Context
 		{
 			if (!upload(points,origins,count))
 				return false;
-			capacity = MaxSegments;
+			capacity = 2 * MaxSegments;
 			inSize = sizeof(SegmentPacket);
 			outSize = 1;
 		}
@@ -421,6 +458,15 @@ struct Context
 		for (Lane &lane : lanes)
 		{
 			cudaError_t rc = lane.init(capacity*inSize,capacity*outSize);
+			// The larger coalescing buffer is optional. All legal calls
+			// still fit in one lane at the original per-request limit.
+			if (!slots && !vertices && rc == cudaErrorMemoryAllocation)
+			{
+				cudaGetLastError();
+				lane.release();
+				capacity = origins ? int(MaxSegments) : int(MaxBatch);
+				rc = lane.init(capacity*inSize,capacity*outSize);
+			}
 			if (rc != cudaSuccess)
 			{
 				if (!slots || rc != cudaErrorMemoryAllocation)
