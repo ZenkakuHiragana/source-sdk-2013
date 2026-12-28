@@ -2,6 +2,7 @@
 #include "sse_rcp.cuh"
 #include <cuda_runtime.h>
 #include <cfloat>
+#include <cstddef>
 #include <cmath>
 #include <cstring>
 #include <new>
@@ -23,6 +24,20 @@ struct Tables
 	unsigned rcp[sse_rcp::Seeds];
 	unsigned middle;
 };
+// Device allocations are aligned. Keep the SDK's byte layout (including
+// the packed axis bytes), but request whole read-only records rather than
+// a series of unrelated scalar loads. No change to the host ABI.
+struct DeviceTriangle
+{
+	float4 plane;
+	int4 first, second;
+};
+static_assert(sizeof(DeviceTriangle)==sizeof(Triangle) && offsetof(Triangle, dist)==12 &&
+              offsetof(Triangle, id)==16 && offsetof(Triangle, edge)==20 &&
+              offsetof(Triangle, c0)==44 && offsetof(Triangle, c1)==45, "triangle layout");
+static_assert(sizeof(int2)==sizeof(Node) && offsetof(Node, children)==0 &&
+              offsetof(Node, count)==4 && offsetof(Node, split)==4, "node layout");
+
 struct Data
 {
 	Vec mins, maxs;
@@ -30,9 +45,9 @@ struct Data
 	int skyFlag;
 	const Tables *math;
 	const Vec *directions;
-	const Node *nodes;
+	const int2 *nodes;
 	const int *indices;
-	const Triangle *triangles;
+	const DeviceTriangle *triangles;
 };
 __device__ inline float axis(Vec v, int i)
 {
@@ -54,25 +69,30 @@ __device__ inline bool invalid(float v)
 
 struct Pending { int index; float lo, hi; };
 
-__device__ inline void hitTriangle(const Triangle &tri, Vec start, Vec dir,
+__device__ inline void hitTriangle(const DeviceTriangle &tri, Vec start, Vec dir,
 								 float &distance, int &id, int skip)
 {
 	// raytrace.cpp's FourZeros (also used for both edge tests) is 1e-10.
 	const float eps = 1.0e-10f;
-	float d = dot(dir, tri.normal);
-	if (!(fabsf(d) > eps) || tri.id == skip)
+	float4 plane = __ldg(&tri.plane);
+	Vec normal = {plane.x,plane.y,plane.z};
+	float d = dot(dir,normal);
+	if (!(fabsf(d) > eps))
 		return;
-	float t = (tri.dist - dot(start, tri.normal)) / d;
+	float t = (plane.w - dot(start,normal)) / d;
 	if (!(t > eps && t < distance))
 		return;
-	float x = axis(start, tri.c0) + t * axis(dir, tri.c0);
-	float y = axis(start, tri.c1) + t * axis(dir, tri.c1);
-	float a = (tri.edge[0]*x + tri.edge[1]*y) + tri.edge[2];
-	float b = (tri.edge[3]*x + tri.edge[4]*y) + tri.edge[5];
-	if (a >= eps && b >= eps && b+a <= 1.f)
+	int4 a0 = __ldg(&tri.first);
+	int4 b0 = __ldg(&tri.second);
+	int c0 = b0.w & 255, c1 = (unsigned(b0.w) >> 8) & 255;
+	float x = axis(start,c0) + t * axis(dir,c0);
+	float y = axis(start,c1) + t * axis(dir,c1);
+	float a = (__int_as_float(a0.y)*x + __int_as_float(a0.z)*y) + __int_as_float(a0.w);
+	float b = (__int_as_float(b0.x)*x + __int_as_float(b0.y)*y) + __int_as_float(b0.z);
+	if (a0.x != skip && a >= eps && b >= eps && b+a <= 1.f)
 	{
 		distance = t;
-		id = tri.id;
+		id = a0.x;
 	}
 }
 
@@ -107,34 +127,41 @@ __device__ inline int walk(const Data &s, unsigned mask, Vec start, Vec dir,
 	float closest = 1.e23f;
 	for (;;)
 	{
-		Node node = s.nodes[current];
-		int dim = node.children & 3;
-		int left = node.children >> 2;
-		if (dim != 3)
+		// Descend to a leaf before entering the triangle loop. Decide
+		// both votes on the original interval for each four-lane packet.
+		int left, count;
+		for (;;)
 		{
-			float t = (node.split - axis(start,dim)) * axis(inv,dim);
-			int side = (signs >> dim) & 1;
-			if (!anyLane<Vertex>(mask, lo<=hi && t>=lo))
+			int2 node = __ldg(s.nodes+current);
+			int dim = node.x & 3;
+			left = node.x >> 2;
+			if (dim == 3)
 			{
-				current = left + (side^1);
-				lo = fmaxf(lo,t);
-				continue;
+				count = node.y;
+				break;
 			}
-			if (anyLane<Vertex>(mask, lo<=hi && t<=hi))
+			float t = (__int_as_float(node.y) - axis(start,dim)) * axis(inv,dim);
+			int side = (signs >> dim) & 1;
+			bool nearSide = anyLane<Vertex>(mask,lo<=hi && t>=lo);
+			bool farSide = anyLane<Vertex>(mask,lo<=hi && t<=hi);
+			if (nearSide && farSide)
 			{
 				if (top == Depth)
 					return Retry;
 				stack[top++] = {left+(side^1), fmaxf(lo,t), hi};
 			}
-			current = left + side;
-			hi = fminf(hi,t);
-			continue;
+			// As in the SDK, if neither side voted, take the far side.
+			current = left + (nearSide ? side : (side^1));
+			if (nearSide)
+				hi = fminf(hi,t);
+			else
+				lo = fmaxf(lo,t);
 		}
 		// Opaque triangles are idempotent: a repeated hit cannot beat
 		// itself (strict less-than). The CPU's mailbox isn't needed.
-		for (int i=0; i<node.count; ++i)
+		for (int i=0; i<count; ++i)
 			hitTriangle(s.triangles[s.indices[left+i]],start,dir,closest,hit,skip);
-		if (node.count && !anyLane<Vertex>(mask,hi <= closest))
+		if (count && !anyLane<Vertex>(mask,hi <= closest))
 			break;
 		if (!top)
 			break;
@@ -345,9 +372,10 @@ struct Context
 	Lane lanes[2];
 	int slots = 0;
 
-	template<typename T>
-	bool upload(const T *&dst, const T *src, int count)
+	template<typename T, typename Src>
+	bool upload(const T *&dst, const Src *src, int count)
 	{
+		static_assert(sizeof(T)==sizeof(Src), "device record size");
 		T *p = nullptr;
 		if (count <= 0 || cudaMalloc(&p, size_t(count)*sizeof(T)) != cudaSuccess)
 			return false;

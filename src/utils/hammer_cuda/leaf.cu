@@ -294,7 +294,7 @@ __global__ void ambient(Scene scene, const Sample *origins, int count, Batch *ou
 	const Sample &sample=origins[i-j*count];
 	Vec start=sample.point;
 	Vec delta=sub(add(start,scene.offsets[j]),start);
-	Hit &hit=out->hits[i];
+	Hit hit;
 	hit.surface={Miss,1.f,0.f,0.f};
 	hit.first={Miss,1.f,0.f,0.f};
 	hit.flags=0;
@@ -304,22 +304,59 @@ __global__ void ambient(Scene scene, const Sample *origins, int count, Batch *ou
 	if (Rays==VertexDirections && dot(sample.normal,scene.offsets[j]) < -1.f)
 	{
 		hit.surface.face=BackFacing;
+		out->hits[i]=hit;
 		return;
 	}
 	Vec inv={sse_rcp::reciprocal(delta.x,rcp),sse_rcp::reciprocal(delta.y,rcp),sse_rcp::reciprocal(delta.z,rcp)};
 	walk<Rays==VertexDirections>(scene,start,delta,inv,hit);
+	out->hits[i]=hit;
 }
 
-// One stream and a fixed staging area per pass. CPU workers shade
-// resolved hits concurrently outside the submission lock.
+// An in-flight call owns its stream and both staging buffers until the
+// copy is complete. Only the uploaded scene and reciprocal table are shared.
+struct Lane
+{
+	cudaStream_t stream = nullptr;
+	Sample *origins = nullptr;
+	Batch *result = nullptr, *staging = nullptr;
+	bool busy = false;
+
+	cudaError_t init()
+	{
+		cudaError_t rc = cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking);
+		if (rc == cudaSuccess) rc = cudaMalloc(&origins,sizeof(Sample)*MaxVertices);
+		if (rc == cudaSuccess) rc = cudaMalloc(&result,sizeof(Batch));
+		if (rc == cudaSuccess) rc = cudaMallocHost(&staging,sizeof(Batch));
+		return rc;
+	}
+	void release()
+	{
+		if (stream) cudaStreamDestroy(stream);
+		if (staging) cudaFreeHost(staging);
+		if (result) cudaFree(result);
+		if (origins) cudaFree(origins);
+		stream = nullptr;
+		staging = result = nullptr;
+		origins = nullptr;
+	}
+};
+
 struct Context
 {
 	Scene scene = {};
 	SRWLOCK lock = SRWLOCK_INIT;
-	cudaStream_t stream = nullptr;
-	Sample *origins = nullptr;
+	CONDITION_VARIABLE ready = CONDITION_VARIABLE_INIT;
+	Lane lanes[2];
+	int slots = 0;
+
+	Lane *available()
+	{
+		for (int i=0; i<slots; ++i)
+			if (!lanes[i].busy)
+				return &lanes[i];
+		return nullptr;
+	}
 	const unsigned *rcp = nullptr;
-	Batch *result = nullptr, *staging = nullptr;
 	bool failed = false;
 
 	template<class T> bool upload(const T *&to, const T *from, int count)
@@ -335,9 +372,8 @@ struct Context
 
 	bool init(const Scene &s)
 	{
-		const int bytes=sizeof(Batch);
 		unsigned seeds[sse_rcp::Seeds];
-		return sse_rcp::build(seeds) && cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking)==cudaSuccess
+		if (!(sse_rcp::build(seeds)
 			&& upload(rcp,seeds,sse_rcp::Seeds)
 			&& upload(scene.terrain,s.terrain,s.terrainCount)
 			&& upload(scene.bounds,s.bounds,s.boundCount)
@@ -349,19 +385,29 @@ struct Context
 			&& upload(scene.indices,s.indices,s.indexCount)
 			&& upload(scene.edges,s.edges,s.edgeCount)
 			&& upload(scene.offsets,s.offsets,Directions)
-			// The nonblocking stream does not wait on default-stream uploads.
-			&& cudaStreamSynchronize(nullptr)==cudaSuccess
-			&& cudaMalloc(&origins,sizeof(Sample)*MaxVertices)==cudaSuccess
-			&& cudaMalloc(&result,bytes)==cudaSuccess
-			&& cudaMallocHost(&staging,bytes)==cudaSuccess;
+			// Nonblocking streams do not wait on default-stream uploads.
+			&& cudaStreamSynchronize(nullptr)==cudaSuccess))
+			return false;
+		for (Lane &lane : lanes)
+		{
+			cudaError_t rc = lane.init();
+			if (rc != cudaSuccess)
+			{
+				if (!slots || rc != cudaErrorMemoryAllocation)
+					return false;
+				cudaGetLastError();
+				lane.release();
+				break;
+			}
+			++slots;
+		}
+		return true;
 	}
 
 	~Context()
 	{
-		if (stream) cudaStreamDestroy(stream);
-		if (staging) cudaFreeHost(staging);
-		if (result) cudaFree(result);
-		if (origins) cudaFree(origins);
+		for (Lane &lane : lanes)
+			lane.release();
 		if (rcp) cudaFree((void *)rcp);
 		if (scene.terrain) cudaFree((void *)scene.terrain);
 		if (scene.bounds) cudaFree((void *)scene.bounds);
@@ -376,8 +422,11 @@ struct Context
 	}
 
 	template<int Rays>
-	bool execute(const Sample *in, int count, Batch *out)
+	bool execute(Lane &lane, const Sample *in, int count, Batch *out)
 	{
+		cudaStream_t stream = lane.stream;
+		Sample *origins = lane.origins;
+		Batch *result = lane.result, *staging = lane.staging;
 		if (cudaMemcpyAsync(origins,in,sizeof(Sample)*count,cudaMemcpyHostToDevice,stream)!=cudaSuccess)
 			return false;
 		ambient<Rays><<<(Rays*count+127)/128,128,0,stream>>>(scene,origins,count,result,rcp);
@@ -408,12 +457,30 @@ static int traceBatch(void *handle, const leafgpu::Sample *in, int count, leafgp
 		return 0;
 	auto *c=static_cast<leafgpu::Context *>(handle);
 	AcquireSRWLockExclusive(&c->lock);
-	bool ok=!c->failed && c->execute<Rays>(in,count,out);
-	// A launch or download can fail after an asynchronous copy from
-	// the caller's input. Drain it before that storage can be reused.
-	if (!ok && !c->failed)
-		cudaStreamSynchronize(c->stream);
-	c->failed=!ok;
+	leafgpu::Lane *lane = nullptr;
+	while (!c->failed && !(lane=c->available()))
+		SleepConditionVariableSRW(&c->ready,&c->lock,INFINITE,0);
+	if (c->failed)
+	{
+		ReleaseSRWLockExclusive(&c->lock);
+		return 0;
+	}
+	lane->busy=true;
+	ReleaseSRWLockExclusive(&c->lock);
+
+	// Always drain our own stream on failure: the caller's sample array
+	// may be on its stack. Do not release or cancel another driver's lane.
+	bool ok=c->execute<Rays>(*lane,in,count,out);
+	if (!ok)
+		cudaStreamSynchronize(lane->stream);
+	AcquireSRWLockExclusive(&c->lock);
+	lane->busy=false;
+	c->failed |= !ok;
+	ok = !c->failed;
+	if (ok)
+		WakeConditionVariable(&c->ready);
+	else
+		WakeAllConditionVariable(&c->ready);
 	ReleaseSRWLockExclusive(&c->lock);
 	return ok;
 }
