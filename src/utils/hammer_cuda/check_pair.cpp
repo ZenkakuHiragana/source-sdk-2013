@@ -97,7 +97,7 @@ static void Growth()
 		SkyReuse cache={};
 		g_bHDR=false;
 		cache.Begin(scene);
-		REQUIRE(cache.capacity==1);
+		REQUIRE(cache.initial==sizeof(SkyTerm));
 		size_t initial=buffers.sky.bytes;
 		SkyTerm *regular=cache.ForFace(0,1);
 		REQUIRE(regular);
@@ -193,12 +193,108 @@ static void Sunlight()
 	}
 }
 
+// A local shadow is keyed by its real four origins and endpoints,
+// not just an index, style or sun row. Mix arena widths deliberately.
+static void LocalShadows()
+{
+	sky::Vec directions[sky::Directions]={};
+	sky::Scene scene={};
+	scene.directions=directions;
+	dface_t faces[2]={};
+	g_pFaces=faces;
+	numfaces=2;
+	FourVectors pos,end;
+	pos.DuplicateVector(Vector(1,2,3));
+	end.DuplicateVector(Vector(4,5,6));
+	FourVectors moved=pos, other=end;
+	moved.z.m128_f32[2]=3.0000002384185791015625f;
+	other.x.m128_f32[3]=4.000000476837158203125f;
+	for (int attempt=0; attempt<4; ++attempt)
+	{
+		SkyReuse cache={};
+		g_bHDR=false;
+		LocalTargets targets={};
+		numfaces=attempt==2 ? 1 : 2;
+		const int light=attempt==1 ? 255 : 4;
+		targets.Set(-1,pos);
+		targets.Set(256,pos);
+		targets.Set(light,end);
+		cache.Begin(scene,{},&targets);
+		targets.Set(light,other); // the arena must own its snapshot
+		REQUIRE(cache.lights && cache.lights->Match(light,end));
+		REQUIRE(cache.lights->count==light+1);
+		REQUIRE(cache.lights->Stride()==(light==4 ? 8 : 256));
+		REQUIRE(!cache.lights->Match(256,pos) && !cache.lights->Match(-1,pos));
+		SkyTerm *first=cache.ForFace(0,1);
+		REQUIRE(first && !cache.Local(-1,0,-1,pos));
+		for (auto &v:first->probe.position)
+			v={1,2,3};
+		if (attempt==2)
+		{
+			cache.reserved=buffers.sky.bytes;
+			REQUIRE(cache.initial==sizeof(SkyTerm));
+			REQUIRE(!cache.Local(0,0,-1,pos) && !first->local);
+			REQUIRE(!cache.Local(0,2,3,pos) && !first->shadowRows[2]);
+			cache.End(false);
+			REQUIRE(!buffers.sky.data);
+			continue;
+		}
+		byte *regular=cache.Local(0,0,-1,pos);
+		REQUIRE(regular && !regular[light]);
+		for (int m=0; m<16; ++m)
+		{
+			fltx4 lit=Four_Zeros;
+			for (int i=0; i<4; ++i)
+				if (m & (1<<i))
+					lit.m128_f32[i]=1.0f;
+			regular[light]=EncodeShadow(lit);
+			REQUIRE(regular[light]==1+m);
+			fltx4 restored=DecodeShadow(regular[light]);
+			REQUIRE(!memcmp(&lit,&restored,sizeof(lit)));
+		}
+		regular[light]=EncodeShadow(Four_Zeros);
+		byte *last=cache.Local(0,2,3,moved);
+		REQUIRE(last && !last[light]);
+		last[light]=EncodeShadow(Four_Ones);
+		REQUIRE(!cache.Sun(0,2,3,pos));
+		SunSample *sun=cache.Sun(0,2,3,moved);
+		REQUIRE(sun);
+		sun->Save(false,Four_Ones);
+		REQUIRE(cache.Local(0,2,1,pos) && cache.Local(0,2,1,pos)[light]==0);
+		REQUIRE(cache.Adaptive(0,2) && cache.ForFace(1,1));
+		cache.End(true);
+		g_bHDR=true;
+		if (attempt==3)
+			scene.mins.z=1;
+		cache.Begin(scene);
+		if (attempt==3)
+		{
+			REQUIRE(!cache.Local(0,0,-1,pos) && !cache.lights);
+			cache.End(true);
+			continue;
+		}
+		REQUIRE(cache.lights->Match(light,end) && !cache.lights->Match(light,other));
+		REQUIRE(cache.ForFace(0,1)==first && !cache.ForFace(0,2));
+		REQUIRE(cache.Local(0,0,-1,pos)==regular && regular[light]==1);
+		REQUIRE(!cache.Local(0,0,-1,moved) && !cache.Local(1,0,-1,pos));
+		REQUIRE(cache.Local(0,2,3,moved)==last && last[light]==16);
+		REQUIRE(cache.Local(0,2,1,pos)[light]==0);
+		REQUIRE(!cache.Local(0,2,3,pos) && !cache.Local(0,2,0,pos));
+		REQUIRE(!cache.Local(0,3,3,moved) && !cache.Local(0,2,4,moved));
+		REQUIRE(!cache.Local(0,-1,3,moved) && !cache.Local(0,4,3,moved));
+		REQUIRE(cache.Sun(0,2,3,moved)==sun && !cache.Sun(0,2,3,pos));
+		cache.End(true);
+		REQUIRE(!buffers.sky.data);
+	}
+}
+
 int main()
 {
 	MathLib_Init(2.2f,2.2f,0,2);
 	Trees();
 	Growth();
 	Sunlight();
+	LocalShadows();
 	puts("PAIR CONTROLS PASSED");
 	return 0;
 }

@@ -1560,6 +1560,7 @@ static void ReceiverNormals( CPatch *patch, Vector *normals )
 #ifdef _WIN64
 bool g_cudaProps, g_checkProps;
 static bool g_autoCuda, g_cudaSky, g_checkSky, g_noSkyReuse;
+static bool g_cudaDirect, g_checkDirect;
 
 bool UseSparsePatchLookup()
 {
@@ -1576,7 +1577,7 @@ void ReleaseTransferRows(bool restored);
 extern bool g_cudaLeaf, g_checkLeaf;
 void BeginTransferRays(bool check);
 void EndTransferRays();
-void BeginFinalSky(bool check, bool reuse);
+void BeginFinalSky(bool check, bool reuse, bool direct, bool verifyDirect);
 void EndFinalSky();
 #include "../hammer_cuda/rt_reuse.inc"
 #endif
@@ -2159,7 +2160,7 @@ bool RadWorld_Go()
 		if (g_cudaSky)
 		{
 			gpu.Wait();
-			BeginFinalSky(g_checkSky, !g_noSkyReuse);
+			BeginFinalSky(g_checkSky, !g_noSkyReuse, g_cudaDirect, g_checkDirect);
 		}
 #endif
 		RunThreadsOnIndividual (numfaces, true, BuildFacelights);
@@ -2580,7 +2581,7 @@ static void CheckFaceMaterials()
 			++incomplete;
 		}
 	}
-	if (incomplete && (g_checkProps || g_checkSky || g_checkTransfers || g_checkLeaf || g_checkCudaBounces))
+	if (incomplete && (g_checkProps || g_checkDirect || g_checkSky || g_checkTransfers || g_checkLeaf || g_checkCudaBounces))
 		Error("Cannot verify lighting: %d referenced BSP materials lack valid dimensions.\n", incomplete);
 }
 #endif
@@ -2592,6 +2593,7 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 	g_bDispExtra = false;
 #ifdef _WIN64
 	g_cudaSky = g_checkSky = g_noSkyReuse = false;
+	g_cudaDirect = g_checkDirect = false;
 	g_cudaTransfers = g_checkTransfers = g_noTransferReuse = false;
 	g_cudaLeaf = g_checkLeaf = false;
 	g_autoCuda = false;
@@ -2638,6 +2640,13 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 			g_cudaTransfers = true;
 			if ( !Q_stricmp(argv[i],"-cuda_transfers_check") )
 				g_checkTransfers = true;
+			continue;
+		}
+		if ( !Q_stricmp(argv[i],"-cuda_direct") || !Q_stricmp(argv[i],"-cuda_direct_check") )
+		{
+			g_cudaSky = g_cudaDirect = true;
+			if ( !Q_stricmp(argv[i],"-cuda_direct_check") )
+				g_checkDirect = true;
 			continue;
 		}
 		if ( !Q_stricmp(argv[i],"-cuda_sky") || !Q_stricmp(argv[i],"-cuda_sky_check") )
@@ -3124,6 +3133,8 @@ void PrintUsage( int argc, char **argv )
 		"  -no_transfer_reuse : Build independent transfer tables for -both.\n"
 		"  -cuda_transfers : Trace patch-to-patch visibility on CUDA.\n"
 		"  -cuda_transfers_check : Compare every transfer ray with the CPU.\n"
+		"  -cuda_direct    : Try CUDA for local and soft sun shadows (-both -final).\n"
+		"  -cuda_direct_check : Also verify direct masks on CPU; requires shared sky.\n"
 		"  -cuda_sky       : Accelerate -final ambient sky visibility on CUDA.\n"
 		"  -cuda_sky_check : Verify sky visibility against CPU; requires -final.\n"
 		"  -cuda           : Experimental CUDA indirect light gathering.\n"
@@ -3244,12 +3255,15 @@ int RunVRAD( int argc, char **argv )
 	}
 
 #ifdef _WIN64
-	if (g_checkSky && (onlydetail || g_bOnlyStaticProps
+	if (g_checkDirect && (g_noSkyReuse || g_checkSky))
+		Error("CUDA direct check needs sky reuse; run the independent sky check separately.\n");
+	if ((g_checkSky || g_checkDirect) && (onlydetail || g_bOnlyStaticProps
 #ifdef MPI
 		|| g_bUseMPI
 #endif
 		))
-		Error("CUDA sky check requires local face lighting.\n");
+		Error(g_checkDirect ? "CUDA direct check requires local face lighting.\n" :
+			"CUDA sky check requires local face lighting.\n");
 #endif
 
 	// Initialize the filesystem, so additional commandline options can be loaded

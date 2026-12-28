@@ -48,6 +48,40 @@ struct FaceSkyBatch
 		}
 	}
 
+	// Only warm the per-face slots. All light/style iteration, color
+	// and accumulation below still run in the original SDK order.
+	void Prefetch(SSE_SampleInfo_t &info, lightinfo_t *l)
+	{
+		if ((!directGPU.local && !directGPU.sun) || InterlockedCompareExchange(&directGPU.failed,0,0))
+			return;
+		DirectBatch batch;
+		batch.n=0;
+		if (l)
+		{
+			SSE_SampleInfo_t preview;
+			InitSampleInfo(*l,info.m_iThread,preview);
+			for (int j=0; j<count; ++j)
+			{
+				int sample=groups[j].start;
+				VisitDirectRows(*l,preview,sample,[&](int row, int)
+				{
+					batch.Add(info.m_FaceNum,sample,row,preview.m_Points,preview.m_PointNormals[0],
+						preview.m_Clusters,4);
+				});
+			}
+		}
+		else
+		{
+			for (int j=0; j<count; ++j)
+			{
+				const Group &g=groups[j];
+				batch.Add(info.m_FaceNum,g.start,-1,g.points,g.normals[0],g.clusters,
+					min(4,info.m_NumSamples-g.start));
+			}
+		}
+		batch.Submit(info.m_iThread);
+	}
+
 	void Trace()
 	{
 		bool ready = numProbes && SkyMasks(probes, numProbes, masks);
@@ -73,6 +107,7 @@ struct FaceSkyBatch
 		Prepare(group, info, numSamples, entries ? entries + start / 4 : NULL);
 		if (count < sky::Chunk && !last)
 			return;
+		Prefetch(info,NULL);
 		Trace();
 		for (int j = 0; j < count; ++j)
 		{
@@ -108,6 +143,7 @@ struct FaceSkyBatch
 				if (g.input.invalidBits != 15)
 					Prepare(g, info, 4, NULL);
 			}
+			Prefetch(info,&l);
 			Trace();
 		}
 		Group &g = groups[next++];

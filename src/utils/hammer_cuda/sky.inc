@@ -17,6 +17,7 @@ struct FinalSky
 	Vector normals[sky::Directions];
 };
 FinalSky skyGPU = {};
+#include "direct_pass.inc"
 
 void *UploadRayScene(sky::Create create, bool reuse)
 {
@@ -50,7 +51,22 @@ void *UploadRayScene(sky::Create create, bool reuse)
 					sun.scale = sky_cameras[0].world_to_sky;
 				}
 			}
-			skyReuse.Begin(scene,sun);
+			LocalTargets targets={};
+			if (!g_bHDR)
+			{
+				for (directlight_t *dl=activelights; dl; dl=dl->next)
+				{
+					if (dl->light.type!=emit_point && dl->light.type!=emit_spotlight &&
+						dl->light.type!=emit_surface)
+						continue;
+					FourVectors end;
+					LightOrigin(dl,end);
+					if (dl->light.type==emit_surface)
+						OffsetSurfaceLight(dl,end);
+					targets.Set(dl->index,end);
+				}
+			}
+			skyReuse.Begin(scene,sun,&targets);
 		}
 	}
 	return context;
@@ -111,14 +127,9 @@ bool SkyMasks(const sky::Probe *probes, int count, byte *mask)
 	InterlockedExchange(&skyGPU.failed,1);
 	return false;
 }
-
-fltx4 SkyFraction(int bits)
-{
-	return _mm_setr_ps(float(bits&1),float((bits>>1)&1),float((bits>>2)&1),float((bits>>3)&1));
-}
 } // namespace
 
-void BeginFinalSky(bool check, bool reuse)
+void BeginFinalSky(bool check, bool reuse, bool direct, bool verifyDirect)
 {
 	const char *why = NULL;
 	skyGPU.check = check;
@@ -135,11 +146,15 @@ void BeginFinalSky(bool check, bool reuse)
 		why = "companion, memory or device unavailable";
 	if (why)
 	{
+		if (verifyDirect)
+			Error("CUDA direct check unavailable: sky prerequisite: %s.\n",why);
 		if (check)
 			Error("CUDA sky check unavailable: %s.\n",why);
 		Warning("CUDA sky: %s; using CPU.\n",why);
 		return;
 	}
+	if (direct)
+		directGPU.Begin(verifyDirect);
 	Msg("CUDA sky: %d directions, %d triangles, %d sky cameras%s.\n",
 		sky::Directions, g_RtEnv.OptimizedTriangleList.Count(), num_sky_cameras, check ? ", checking each packet" : "");
 }
@@ -149,7 +164,11 @@ void EndFinalSky()
 	if (skyGPU.context)
 	{
 		sky::Stats stats = {};
+		bool verifyDirect=directGPU.check;
+		directGPU.End();
 		bool ok = skyGPU.destroy(skyGPU.context,&stats) && !skyGPU.failed;
+		if (verifyDirect && (!ok || skyGPU.retried))
+			Error("CUDA direct check incomplete: sky queue interrupted.\n");
 		skyGPU.context = NULL;
 		skyReuse.End(ok && !skyGPU.retried);
 		if (skyGPU.check && (!ok || !stats.packets || skyGPU.retried ||

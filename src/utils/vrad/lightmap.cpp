@@ -1687,6 +1687,34 @@ static float SunSpread(const directlight_t *dl)
 	return dl->m_bDirectional ? dl->m_flSunAngularExtent : g_SunAngularExtent;
 }
 
+// Generate CPU and optional GPU shadow offsets with exactly the same
+// sampler state, conversion to float and multiply/add order.
+static Vector SunOffset(const directlight_t *dl, float spread, DirectionalSampler_t &sampler, int d)
+{
+	Vector delta;
+	VectorScale(dl->light.normal,-MAX_TRACE_LENGTH,delta);
+	if (d)
+	{
+		Vector ofs=sampler.NextValue();
+		ofs*=MAX_TRACE_LENGTH*spread;
+		delta+=ofs;
+	}
+	return delta;
+}
+
+static void LightOrigin(const directlight_t *dl, FourVectors &src)
+{
+	src.DuplicateVector(dl->facenum==-1 ? dl->light.origin : vec3_origin);
+}
+
+static void OffsetSurfaceLight(const directlight_t *dl, FourVectors &src)
+{
+	FourVectors offset;
+	offset.DuplicateVector(dl->light.normal);
+	offset*=DIST_EPSILON;
+	src+=offset;
+}
+
 #ifdef _WIN64
 #include "../hammer_cuda/sky.inc"
 #endif
@@ -1735,27 +1763,26 @@ void GatherSampleSkyLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, i
 		slot = skyReuse.Sun(facenum, sunSample, sunRow, pos);
 	if (slot)
 		recurse = SkyRecursion(pos);
-	if (slot && g_bHDR && slot->Read(recurse, totalFractionVisible))
+	static_assert(NSAMPLES_SUN_AREA_LIGHT==sky::Disc,"sun packet size");
+	bool cached=slot && (g_bHDR || directGPU.sun) && slot->Read(recurse,totalFractionVisible);
+	fltx4 reference=totalFractionVisible;
+	if (cached && !directGPU.check)
+	{
 		InterlockedIncrement(&skyReuse.sunHits);
+		if (!g_bHDR)
+			InterlockedIncrement64(&directGPU.consumed);
+	}
 	else
 #endif
 	{
+		totalFractionVisible=Four_Zeros;
 		fltx4 fractionVisible = Four_Zeros;
 
 		DirectionalSampler_t sampler;
 
 		for ( int d = 0; d < nsamples; d++ )
 		{
-			// Trace toward the sun, jittering all but the center ray.
-			Vector delta;
-			VectorScale( dl->light.normal, -MAX_TRACE_LENGTH, delta );
-			if ( d )
-			{
-				// jitter light source location
-				Vector ofs = sampler.NextValue();
-				ofs *= MAX_TRACE_LENGTH * spread;
-				delta += ofs;
-			}
+			Vector delta=SunOffset(dl,spread,sampler,d);
 			FourVectors delta4;
 			delta4.DuplicateVector ( delta );
 			delta4 += pos;
@@ -1765,7 +1792,15 @@ void GatherSampleSkyLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, i
 			totalFractionVisible = AddSIMD ( totalFractionVisible, fractionVisible );
 		}
 #ifdef _WIN64
-		if (slot && !g_bHDR)
+		if (cached)
+		{
+			if (memcmp(&reference,&totalFractionVisible,sizeof(reference)))
+				Error("Sun check mismatch at face %d sample %d row %d.\n",facenum,sunSample,sunRow);
+			InterlockedIncrement(&skyReuse.sunHits);
+			if (!g_bHDR)
+				InterlockedIncrement64(&directGPU.consumed);
+		}
+		else if (slot && !g_bHDR)
 		{
 			slot->Save(recurse, totalFractionVisible);
 			InterlockedIncrement(&skyReuse.sunHits);
@@ -1938,21 +1973,84 @@ void GatherSampleAmbientSkySSE( SSE_sampleLightOutput_t &out, directlight_t *dl,
 
 }
 
+// One instance per quartet, owned by the face worker. Only the
+// binary visibility test survives a pass; PVS, styles, falloff and
+// normal terms are evaluated at their original call sites every time.
+struct FaceShadows
+{
+#ifdef _WIN64
+	int face, sample, row, used, missed, supplied;
+	bool tried;
+	byte *masks;
+
+	FaceShadows(int f, int i, int r) :
+		face(f), sample(i), row(r), used(0), missed(0), supplied(0), tried(false), masks(NULL) {}
+
+	~FaceShadows()
+	{
+		if (used)
+			InterlockedAdd64(&skyReuse.localHits,used);
+		if (missed)
+			InterlockedAdd64(&skyReuse.localMisses,missed);
+		if (supplied)
+			InterlockedAdd64(&directGPU.consumed,supplied);
+	}
+
+	void Trace(int index, const FourVectors &pos, const FourVectors &src, fltx4 *fraction)
+	{
+		byte *slot=NULL;
+		const LocalTargets *lights=skyReuse.lights;
+		if (lights && index>=0 && index<lights->count)
+		{
+			if (!tried)
+			{
+				masks=skyReuse.Local(face,sample,row,pos);
+				tried=true;
+			}
+			if (masks && lights->Match(index,src))
+				slot=masks+index;
+		}
+		// Zero is a miss; 1..16 encode all sixteen masks, even all dark.
+		if (slot && *slot && (g_bHDR || directGPU.local))
+		{
+			*fraction=DecodeShadow(*slot);
+			if (!g_bHDR)
+				++supplied;
+			if (directGPU.check)
+			{
+				fltx4 cpu=Four_Zeros;
+				TestLine(pos,src,&cpu,-1);
+				if (memcmp(&cpu,fraction,sizeof(cpu)))
+					Error("Local shadow mismatch at face %d sample %d row %d light %d.\n",
+						face,sample,row,index);
+			}
+			++used;
+			return;
+		}
+		if (g_bHDR && lights)
+			++missed;
+		TestLine(pos,src,fraction,-1);
+		if (slot && !g_bHDR)
+		{
+			*slot=EncodeShadow(*fraction);
+			++used;
+		}
+	}
+#else
+	FaceShadows(int, int, int) {}
+#endif
+};
+
 // Helper function - gathers light from area lights, spot lights, and point lights
 void GatherSampleStandardLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
 								  FourVectors const& pos, FourVectors *pNormals, int normalCount, int iThread,
 								  int nLFlags, int static_prop_index_to_ignore,
-								  float flEpsilon, Vector *deferredTarget = NULL )
+								  float flEpsilon, Vector *deferredTarget = NULL, FaceShadows *local = NULL )
 {
 	bool bIgnoreNormals = ( nLFlags & GATHERLFLAGS_IGNORE_NORMALS ) != 0;
 
 	FourVectors src;
-	src.DuplicateVector( vec3_origin );
-
-	if (dl->facenum == -1)
-	{
-		src.DuplicateVector( dl->light.origin );
-	}
+	LightOrigin(dl,src);
 
 	// Find light vector
 	FourVectors delta;
@@ -1984,7 +2082,6 @@ void GatherSampleStandardLightSSE( SSE_sampleLightOutput_t &out, directlight_t *
 
 	fltx4 constant, linear, quadratic;
 	fltx4 dot2, inCone, inFringe, mult;
-	FourVectors offset;
 
 	switch (dl->light.type)
 	{
@@ -2013,9 +2110,7 @@ void GatherSampleStandardLightSSE( SSE_sampleLightOutput_t &out, directlight_t *
 		out.m_flFalloff = MulSIMD( out.m_flFalloff, dot2 );
 
 		// move the endpoint away from the surface by epsilon to prevent hitting the surface with the trace
-		offset.DuplicateVector ( dl->light.normal );
-		offset *= DIST_EPSILON;
-		src += offset;
+		OffsetSurfaceLight(dl,src);
 		break;
 
 	case emit_spotlight:
@@ -2092,8 +2187,13 @@ void GatherSampleStandardLightSSE( SSE_sampleLightOutput_t &out, directlight_t *
 	fltx4 fractionVisible = Four_Ones;
 	// Only the static vertex batch supplies a target. Its four lanes
 	// are identical; defer the binary visibility test, not attenuation.
+	Assert(!deferredTarget || !local);
 	if (deferredTarget)
 		*deferredTarget=src.Vec(0);
+#ifdef _WIN64
+	else if (local && static_prop_index_to_ignore==-1 && !g_bTextureShadows)
+		local->Trace(dl->index,pos,src,&fractionVisible);
+#endif
 	else
 		TestLine( pos, src, &fractionVisible, static_prop_index_to_ignore );
 	dot = MulSIMD( fractionVisible, dot );
@@ -2125,7 +2225,7 @@ static void GatherLightGroup( SSE_sampleLightOutput_t &out, directlight_t *dl, i
 					   FourVectors const& pos, FourVectors *pNormals, int normalCount, int iThread,
 					   int nLFlags,
 					   int static_prop_index_to_ignore,
-					   float flEpsilon, const byte *skyVisibility, int sunSample, int sunRow )
+					   float flEpsilon, const byte *skyVisibility, int sunSample, int sunRow, FaceShadows *local = NULL )
 {
 	for ( int b = 0; b < normalCount; b++ )
 		out.m_flDot[b] = Four_Zeros;
@@ -2148,7 +2248,7 @@ static void GatherLightGroup( SSE_sampleLightOutput_t &out, directlight_t *dl, i
 	case emit_surface:
 	case emit_spotlight:
 		GatherSampleStandardLightSSE( out, dl, facenum, pos, pNormals, normalCount,
-		                              iThread, nLFlags, static_prop_index_to_ignore, flEpsilon );
+		                              iThread, nLFlags, static_prop_index_to_ignore, flEpsilon, NULL, local );
 		break;
 	default:
 		Error ("Bad dl->light.type");
@@ -2627,6 +2727,7 @@ static void GatherSampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIdx, i
 {
 	SSE_sampleLightOutput_t out;
 
+	FaceShadows local(info.m_FaceNum,sampleIdx,-1);
 	// Iterate over all direct lights and add them to the particular sample
 	for (directlight_t *dl = activelights; dl != NULL; dl = dl->next)
 	{	    
@@ -2654,7 +2755,7 @@ static void GatherSampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIdx, i
 		else
 #endif
 		{
-			GatherLightGroup( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread, 0, -1, 0.0f, skyVisibility, sampleIdx, -1 );
+			GatherLightGroup( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount, info.m_iThread, 0, -1, 0.0f, skyVisibility, sampleIdx, -1, &local );
 #ifdef _WIN64
 			if (ambient && !g_bHDR && skyVisibility)
 			{
@@ -2735,6 +2836,7 @@ static void ResampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIndex, int
 		}
 	}
 
+	FaceShadows local(info.m_FaceNum,sampleIndex,sunRow);
 	// Iterate over all direct lights and add them to the particular sample
 	for (directlight_t *dl = activelights; dl != NULL; dl = dl->next)
 	{
@@ -2784,7 +2886,7 @@ static void ResampleLightAt4Points( SSE_SampleInfo_t& info, int sampleIndex, int
 #endif
 		{
 			GatherLightGroup( out, dl, info.m_FaceNum, info.m_Points, info.m_PointNormals, info.m_NormalCount,
-				info.m_iThread, 0, -1, 0.0f, dl == gAmbient ? skyVisibility : NULL, sampleIndex, sunRow );
+				info.m_iThread, 0, -1, 0.0f, dl == gAmbient ? skyVisibility : NULL, sampleIndex, sunRow, &local );
 #ifdef _WIN64
 			if ( term && !g_bHDR )
 			{
@@ -2923,7 +3025,65 @@ static bool NeedsSupersample( const bool *processed, const float *gradient, int 
 	return !processed[i] && !(gradient[i] < 0.0625);
 }
 
+// Keep the CPU light loop and speculative direct-shadow requests on
+// the exact same 4x4 grid, including winding and displacement tests.
+template<typename Visitor>
+static void VisitDirectRows(lightinfo_t &l, SSE_SampleInfo_t &info, int sampleIndex, Visitor visit)
+{
+	sample_t& sample = info.m_pFaceLight->sample[sampleIndex];
+
+	// Get the position of the original sample in lightmapspace
+	Vector2D temp( 0.0f, 0.0f );
+	if ( !info.m_IsDispFace )
+		WorldToLuxelSpace( &l, sample.pos, temp );
+	Vector sampleLightOrigin( temp.x, temp.y, 0.0f );
+
+	// Some parameters related to supersampling
+	float sampleWidth = 4;
+	float cscale = 1.0f / sampleWidth;
+	float csshift = -((sampleWidth - 1) * cscale) / 2.0;
+
+	FourVectors superSampleNormal;
+	superSampleNormal.DuplicateVector( sample.normal );
+
+	FourVectors superSampleLightCoord;
+	FourVectors superSamplePosition;
+
+	float aRow[4];
+	for ( int coord = 0; coord < 4; ++coord )
+		aRow[coord] = csshift + coord * cscale;
+	fltx4 sseRow = LoadUnalignedSIMD( aRow );
+
+	for (int s = 0; s < 4; ++s)
+	{
+		// make sure the coordinate is inside of the sample's winding and when normalizing
+		// below use the number of samples used, not just numsamples and some of them
+		// will be skipped if they are not inside of the winding
+		superSampleLightCoord.DuplicateVector( sampleLightOrigin );
+		superSampleLightCoord.x = AddSIMD( superSampleLightCoord.x, ReplicateX4( aRow[s] ) );
+		superSampleLightCoord.y = AddSIMD( superSampleLightCoord.y, sseRow );
+
+		int invalidBits = 0;
+		if ( info.m_IsDispFace )
+		{
+			// For a displacement the origin above is zero: these are cell offsets.
+			DisplacementSubsamples( info, sample, superSampleLightCoord, superSamplePosition, superSampleNormal );
+		}
+		else
+		{
+			LuxelSpaceToWorld( &l, superSampleLightCoord[0], superSampleLightCoord[1], superSamplePosition );
+			if ( sample.w && !PointsInWinding( superSamplePosition, sample.w, invalidBits ) )
+				continue;
+		}
+
+		ComputeIlluminationPointAndNormalsSSE( l, superSamplePosition, superSampleNormal, &info, 4 );
+		visit(s,invalidBits);
+	}
+}
+
 #ifdef _WIN64
+static void InitSampleInfo( lightinfo_t const& l, int iThread, SSE_SampleInfo_t& info );
+#include "../hammer_cuda/direct_batch.inc"
 #include "../hammer_cuda/face_sky.inc"
 #endif
 
@@ -2939,54 +3099,8 @@ static int SupersampleLightAtPoint( lightinfo_t& l, SSE_SampleInfo_t& info,
 
 	if ( flags & NON_AMBIENT_ONLY )
 	{
-		sample_t& sample = info.m_pFaceLight->sample[sampleIndex];
-
-		// Get the position of the original sample in lightmapspace
-		Vector2D temp( 0.0f, 0.0f );
-		if ( !info.m_IsDispFace )
-			WorldToLuxelSpace( &l, sample.pos, temp );
-		Vector sampleLightOrigin( temp.x, temp.y, 0.0f );
-
-		// Some parameters related to supersampling
-		float sampleWidth = 4;
-		float cscale = 1.0f / sampleWidth;
-		float csshift = -((sampleWidth - 1) * cscale) / 2.0;
-
-		FourVectors superSampleNormal;
-		superSampleNormal.DuplicateVector( sample.normal );
-
-		FourVectors superSampleLightCoord;
-		FourVectors superSamplePosition;
-
-		float aRow[4];
-		for ( int coord = 0; coord < 4; ++coord )
-			aRow[coord] = csshift + coord * cscale;
-		fltx4 sseRow = LoadUnalignedSIMD( aRow );
-
-		for (int s = 0; s < 4; ++s)
+		VisitDirectRows(l,info,sampleIndex,[&](int s, int invalidBits)
 		{
-			// make sure the coordinate is inside of the sample's winding and when normalizing
-			// below use the number of samples used, not just numsamples and some of them
-			// will be skipped if they are not inside of the winding
-			superSampleLightCoord.DuplicateVector( sampleLightOrigin );
-			superSampleLightCoord.x = AddSIMD( superSampleLightCoord.x, ReplicateX4( aRow[s] ) );
-			superSampleLightCoord.y = AddSIMD( superSampleLightCoord.y, sseRow );
-
-			int invalidBits = 0;
-			if ( info.m_IsDispFace )
-			{
-				// For a displacement the origin above is zero: these are cell offsets.
-				DisplacementSubsamples( info, sample, superSampleLightCoord, superSamplePosition, superSampleNormal );
-			}
-			else
-			{
-				LuxelSpaceToWorld( &l, superSampleLightCoord[0], superSampleLightCoord[1], superSamplePosition );
-				if ( sample.w && !PointsInWinding( superSamplePosition, sample.w, invalidBits ) )
-					continue;
-			}
-
-			ComputeIlluminationPointAndNormalsSSE( l, superSamplePosition, superSampleNormal, &info, 4 );
-
 			// Resample the non-ambient light at this point...
 			LightingValue_t result[4][NUM_BUMP_VECTS+1];
 			ResampleLightAt4Points( info, sampleIndex, lightStyleIndex, NON_AMBIENT_ONLY, result, NULL, s );
@@ -3003,7 +3117,7 @@ static int SupersampleLightAtPoint( lightinfo_t& l, SSE_SampleInfo_t& info,
 					++subsampleCount;
 				}
 			}
-		}
+		});
 	}
 	else
 	{

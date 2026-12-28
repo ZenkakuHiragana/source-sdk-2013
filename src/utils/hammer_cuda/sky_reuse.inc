@@ -38,10 +38,11 @@ struct SkyTerm
 	byte bumps[NUM_BUMP_VECTS*sizeof(FourVectors)];
 	byte dots[(NUM_BUMP_VECTS+1)*sizeof(fltx4)];
 	// A regular group owns at most one adaptive quartet per luxel.
-	// One-based indices, never DLL pointers; VirtualAlloc initializes misses.
+	// One-based byte offsets, never DLL pointers; VirtualAlloc initializes misses.
 	int adaptive[4];
 	SunSample sun;
-	int sunRows[4];
+	int shadowRows[4];
+	int local; // regular quartet only
 	int count; // zero until the LDR light loop has actually consumed the masks
 
 	bool Matches(const sky::Probe &p, const FourVectors *normals, int n) const
@@ -68,23 +69,75 @@ struct SkyTerm
 	}
 };
 
-// Regular and ambient groups use a SkyTerm. Four non-ambient
-// supersample rows for a single luxel share one separate arena slot.
-struct SunRows
+// Both kinds of direct shadow use the same four positions at each
+// adaptive row. The ambient quartet above uses different positions.
+// Latch an origin only once, even if multiple light styles visit it.
+struct ShadowRows
 {
 	byte points[4][sizeof(FourVectors)];
-	SunSample row[4];
+	unsigned present;
+	SunSample sun[4];
+	// Followed by four rows of local masks in emitter-index order.
 
-	SunSample *Lookup(int i, const FourVectors &p)
+	bool Match(int row, const FourVectors &pos)
 	{
-		if (!g_bHDR)
-			memcpy(points[i], &p, sizeof(p));
-		else if (memcmp(points[i], &p, sizeof(p)))
-			return NULL;
-		return &row[i];
+		if (!(present & (1u << row)))
+		{
+			if (g_bHDR)
+				return false;
+			memcpy(points[row],&pos,sizeof(pos));
+			present |= 1u << row;
+			return true;
+		}
+		return !memcmp(points[row],&pos,sizeof(pos));
 	}
 };
-static_assert(sizeof(SunRows) <= sizeof(SkyTerm), "sun rows must fit in one sky slot");
+
+// An emitter index is a hint, never proof. Match the exact endpoint
+// used by TestLine (including a surface emitter's epsilon offset).
+// Store bytes, not aligned SIMD objects in the four-byte arena.
+struct LocalTargets
+{
+	enum { MaxLights = 256 };
+	byte endpoint[MaxLights][sizeof(FourVectors)];
+	int count;
+
+	int Stride() const { return (count+3)&~3; }
+
+	void Set(int i, const FourVectors &end)
+	{
+		if (i>=0 && i<MaxLights)
+		{
+			memcpy(endpoint[i],&end,sizeof(end));
+			count=max(count,i+1);
+		}
+	}
+
+	bool Match(int i, const FourVectors &end) const
+	{
+		return i>=0 && i<count && !memcmp(endpoint[i],&end,sizeof(end));
+	}
+};
+
+static_assert(alignof(ShadowRows)==4 && alignof(SkyTerm)==4 && alignof(LocalTargets)==4,
+	"All records must fit the four-byte alignment of the sky arena");
+
+fltx4 SkyFraction(int bits)
+{
+	return _mm_setr_ps(float(bits&1),float((bits>>1)&1),float((bits>>2)&1),float((bits>>3)&1));
+}
+// Zero in storage means absent. Fully blocked is a present mask
+// with no visible lanes (encoded as 1).
+byte EncodeShadow(fltx4 visible)
+{
+	return byte(1+TestSignSIMD(CmpEqSIMD(visible,Four_Ones)));
+}
+
+fltx4 DecodeShadow(byte stored)
+{
+	Assert(stored>=1 && stored<=16);
+	return SkyFraction(stored-1);
+}
 
 struct SkyKey : SceneKey
 {
@@ -107,10 +160,13 @@ struct SkyReuse
 	struct FaceRange { int first, count; };
 	PassBuffer *buffer;
 	FaceRange *faces;
-	SkyTerm *terms;
-	volatile LONG64 next;
+	// The LDR width determines every allocation and HDR lookup.
+	// Publish the snapshotted table as read-only before any face runs.
+	const LocalTargets *lights;
+	byte *arena; // mixed record types; offsets and allocation sizes are bytes
+	volatile LONG64 next, localHits, localMisses;
 	volatile LONG hits, adaptiveHits, sunHits;
-	int capacity; // initially committed prefix; immutable while workers run
+	size_t initial; // payload bytes initially committed; immutable while workers run
 	size_t reserved;
 	SRWLOCK growth; // zero-initialized (SRWLOCK_INIT)
 	bool growthFailed;
@@ -121,12 +177,12 @@ struct SkyReuse
 	// worker's entries or raising the per-pass memory ceiling.
 	bool EnsureSpace(LONG64 end)
 	{
-		if (end<=capacity)
+		if (end<=LONG64(initial))
 			return true;
-		if (end>LONG64(reserved/sizeof(SkyTerm)))
+		if (end>LONG64(reserved))
 			return false;
-		size_t need=size_t(reinterpret_cast<byte *>(terms)-static_cast<byte *>(buffer->data))
-			+size_t(end)*sizeof(SkyTerm);
+		size_t need=size_t(arena-static_cast<byte *>(buffer->data))
+			+size_t(end);
 		if (need>reserved)
 			return false;
 
@@ -149,7 +205,7 @@ struct SkyReuse
 		return ok;
 	}
 
-	void Begin(const sky::Scene &s, const SunKey &sun = {})
+	void Begin(const sky::Scene &s, const SunKey &sun = {}, const LocalTargets *targets = NULL)
 	{
 		BothPass *pair=CurrentPair();
 		if (!pair || !numfaces)
@@ -173,7 +229,7 @@ struct SkyReuse
 			if (!size.ok || !GlobalMemoryStatusEx(&mem))
 				return;
 			size_t limit=min(512ull*1024*1024,min(mem.ullAvailPhys,mem.ullAvailPageFile)/10);
-			size_t header=size.used+numfaces*sizeof(FaceRange);
+			size_t header=size.used+numfaces*sizeof(FaceRange)+sizeof(LocalTargets);
 			if (header>=limit || !groups)
 				return;
 			// Extra space for sparse adaptive samples, within the original cap.
@@ -199,7 +255,7 @@ struct SkyReuse
 			return;
 		SkyKey key(buffer->data,buffer->bytes,g_bHDR);
 		key.Inputs(s,sun);
-		const size_t first=key.used+numfaces*sizeof(FaceRange);
+		const size_t first=key.used+numfaces*sizeof(FaceRange)+sizeof(LocalTargets);
 		if (!key.ok || first>=buffer->bytes)
 		{
 			Msg("Sky reuse skipped: different scene or no capacity.\n");
@@ -207,8 +263,11 @@ struct SkyReuse
 			return;
 		}
 		faces=reinterpret_cast<FaceRange *>(key.data+key.used);
-		terms=reinterpret_cast<SkyTerm *>(key.data+first);
-		capacity=int((buffer->bytes-first)/sizeof(SkyTerm));
+		if (!g_bHDR && targets)
+			memcpy(faces+numfaces,targets,sizeof(*targets));
+		lights=reinterpret_cast<const LocalTargets *>(faces+numfaces);
+		arena=key.data+first;
+		initial=buffer->bytes-first;
 	}
 
 	// Each face is owned by one worker; reserve once per face, not per
@@ -220,36 +279,40 @@ struct SkyReuse
 		FaceRange &range=faces[face];
 		if (!g_bHDR)
 		{
-			LONG64 start=InterlockedExchangeAdd64(&next,count);
-			if (!EnsureSpace(start+count))
+			const LONG64 bytes=LONG64(count)*sizeof(SkyTerm);
+			LONG64 start=InterlockedExchangeAdd64(&next,bytes);
+			if (!EnsureSpace(start+bytes))
 				return NULL;
 			range.first=int(start);
 			range.count=count;
 		}
-		return range.count==count ? terms+range.first : NULL;
+		return range.count==count ? reinterpret_cast<SkyTerm *>(arena+range.first) : NULL;
 	}
 
 	// The same worker owns a face and all its supersampling passes.
 	// The set of samples selected by the gradient can change between
 	// LDR and HDR: index by luxel, not by visitation order. This locates
 	// a candidate only. The caller must still match every probe and normal.
-	void *Extra(int &index)
+	// Mixed records are addressed by byte offset (+1 so that zero is
+	// always a miss). No offset is published until the pages are committed.
+	void *Extra(int &index, int bytes = sizeof(SkyTerm))
 	{
 		if (!g_bHDR && !index)
 		{
-			LONG64 start=InterlockedExchangeAdd64(&next,1);
-			if (!EnsureSpace(start+1))
+			Assert(bytes>0 && !(bytes&3));
+			LONG64 start=InterlockedExchangeAdd64(&next,bytes);
+			if (!EnsureSpace(start+bytes))
 				return NULL;
 			index=int(start)+1;
 		}
-		return index ? terms+index-1 : NULL;
+		return index ? arena+(index-1) : NULL;
 	}
 
 	SkyTerm *Regular(int face, int sample)
 	{
 		if (!faces || face < 0 || face >= numfaces || sample < 0 || sample/4 >= faces[face].count)
 			return NULL;
-		return terms + faces[face].first + sample/4;
+		return reinterpret_cast<SkyTerm *>(arena+faces[face].first) + sample/4;
 	}
 
 	SkyTerm *Adaptive(int face, int sample)
@@ -258,28 +321,51 @@ struct SkyReuse
 		return group ? static_cast<SkyTerm *>(Extra(group->adaptive[sample%4])) : NULL;
 	}
 
+	static bool RegularOrigin(const SkyTerm &group, const FourVectors &pos)
+	{
+		// Ambient and directional lights need not have the same PVS.
+		for (int i=0; i<4; ++i)
+		{
+			Vector v=pos.Vec(i);
+			if (memcmp(&v,&group.probe.position[i],sizeof(sky::Vec)))
+				return false;
+		}
+		return true;
+	}
+
+	ShadowRows *Direct(SkyTerm &group, int sample, int row, const FourVectors &pos)
+	{
+		if (row<0 || row>=4)
+			return NULL;
+		const int bytes=sizeof(ShadowRows)+4*lights->Stride();
+		auto *rows=static_cast<ShadowRows *>(Extra(group.shadowRows[sample%4],bytes));
+		return rows && rows->Match(row,pos) ? rows : NULL;
+	}
+
 	SunSample *Sun(int face, int sample, int row, const FourVectors &pos)
 	{
-		SkyTerm *group = Regular(face,sample);
-		if (!group || row < -1 || row >= 4)
+		SkyTerm *group=Regular(face,sample);
+		if (!group)
 			return NULL;
-		if (row == -1)
+		if (row==-1)
+			return RegularOrigin(*group,pos) ? &group->sun : NULL;
+		ShadowRows *rows=Direct(*group,sample,row,pos);
+		return rows ? &rows->sun[row] : NULL;
+	}
+
+	byte *Local(int face, int sample, int row, const FourVectors &pos)
+	{
+		SkyTerm *group=Regular(face,sample);
+		if (!group || !lights->count)
+			return NULL;
+		if (row==-1)
 		{
-			// FaceSkyBatch already recorded the four regular positions.
-			// Compare explicitly: a directional light and ambient sky need
-			// not have identical PVS or even be visited in the same order.
-			for (int i = 0; i < 4; ++i)
-			{
-				Vector v = pos.Vec(i);
-				if (memcmp(&v, &group->probe.position[i], sizeof(sky::Vec)))
-					return NULL;
-			}
-			return &group->sun;
+			if (!RegularOrigin(*group,pos))
+				return NULL;
+			return static_cast<byte *>(Extra(group->local,lights->Stride()));
 		}
-		// Extra reserves raw, zeroed storage. The two index arrays are
-		// disjoint; no SunRows allocation is ever accessed as a SkyTerm.
-		void *slot = Extra(group->sunRows[sample%4]);
-		return slot ? static_cast<SunRows *>(slot)->Lookup(row,pos) : NULL;
+		ShadowRows *rows=Direct(*group,sample,row,pos);
+		return rows ? reinterpret_cast<byte *>(rows+1)+row*lights->Stride() : NULL;
 	}
 
 	void End(bool ok)
@@ -290,10 +376,19 @@ struct SkyReuse
 			Msg("Adaptive sky %s: %ld packets (included above).\n",g_bHDR ? "matched" : "saved",adaptiveHits);
 		if (faces && ok && sunHits)
 			Msg("Sun visibility %s: %ld packets.\n",g_bHDR ? "matched" : "saved",sunHits);
+		if (faces && ok && localHits)
+			Msg("Local visibility %s: %lld packets.\n",g_bHDR ? "matched" : "saved",localHits);
+		if (faces && ok && g_bHDR && (localHits || localMisses))
+			Msg("Local visibility retraced: %lld packets.\n",localMisses);
+		if (faces && ok && !g_bHDR &&
+			size_t(next)>buffer->bytes-size_t(arena-static_cast<byte *>(buffer->data)))
+			Msg("Sky reuse: storage limit reached; uncached samples will be traced again.\n");
 		if (buffer && (g_bHDR || !ok))
 			buffer->Clear();
+		localHits=localMisses=0;
+		lights=NULL;
 		faces=NULL;
-		terms=NULL;
+		arena=NULL;
 		buffer=NULL;
 		next=hits=adaptiveHits=sunHits=0;
 	}
