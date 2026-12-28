@@ -648,6 +648,104 @@ void RayTracingEnvironment::CalculateTriangleListBounds(int32 const *tris,int nt
 #define COST_OF_INTERSECTION 167							// approximate #operations
 
 
+static float SplitCost(int split_plane,Vector MinBound,Vector MaxBound,float &split_value,
+	int nleft,int nright,int nboth,float min_coord,float max_coord)
+{
+	// now, if the split resulted in one half being empty, "grow" the empty half
+	if (nleft && (nboth==0) && (nright==0))
+		split_value=max_coord;
+	if (nright && (nboth==0) && (nleft==0))
+		split_value=min_coord;
+
+	// now, perform surface area/cost check to determine whether this split was worth it
+	Vector LeftMins=MinBound;
+	Vector LeftMaxes=MaxBound;
+	Vector RightMins=MinBound;
+	Vector RightMaxes=MaxBound;
+	LeftMaxes[split_plane]=split_value;
+	RightMins[split_plane]=split_value;
+	float SA_L=BoxSurfaceArea(LeftMins,LeftMaxes);
+	float SA_R=BoxSurfaceArea(RightMins,RightMaxes);
+	float ISA=1.0/BoxSurfaceArea(MinBound,MaxBound);
+	float cost_of_split=COST_OF_TRAVERSAL+COST_OF_INTERSECTION*(nboth+
+		(SA_L*ISA*(nleft))+(SA_R*ISA*(nright)));
+	return cost_of_split;
+}
+
+
+namespace
+{
+// Try the midpoint, then at most Samples-1 triangles in input order.
+// A stride of 1+n/Samples guarantees n/stride < Samples.
+struct SplitTrials
+{
+	enum { Samples = 10, Limit = (1 + (Samples-1)*3 + 3) & ~3 };
+	float planes[Limit];
+
+	int Collect(RayTracingEnvironment &env, int axis, const int32 *list, int n, float low, float high)
+	{
+		planes[0] = 0.5 * (low + high);
+		int count = 1, stride = 1 + n/Samples;
+		for (int i=stride-1; i<n; i+=stride)
+		{
+			CacheOptimizedTriangle &tri = env.OptimizedTriangleList[list[i]];
+			for (int v=0; v<3; ++v)
+			{
+				float p = tri.Vertex(v)[axis];
+				if (p>high || p<low)
+					continue;
+				planes[count++] = p;
+			}
+		}
+		return count;
+	}
+
+#ifdef _M_X64
+	int less[Limit], greater[Limit];
+	float low, high;
+
+	void Count(RayTracingEnvironment &env, int axis, const int32 *list, int n, int count)
+	{
+		__m128 positions[Limit/4];
+		__m128i left[Limit/4], right[Limit/4];
+		int groups = (count+3)/4;
+		for (int i=count; i<groups*4; ++i)
+			planes[i] = 0;
+		for (int i=0; i<groups; ++i)
+		{
+			positions[i] = _mm_loadu_ps(planes+i*4);
+			left[i] = right[i] = _mm_setzero_si128();
+		}
+		low = 1.e23f;
+		high = -1.e23f;
+		for (int t=0; t<n; ++t)
+		{
+			CacheOptimizedTriangle &tri = env.OptimizedTriangleList[list[t]];
+			float a=tri.Vertex(0)[axis], b=tri.Vertex(1)[axis], c=tri.Vertex(2)[axis];
+			low = min(min(min(low,a),b),c);
+			high = max(max(max(high,a),b),c);
+			__m128 lo = _mm_set1_ps(min(min(a,b),c));
+			__m128 hi = _mm_set1_ps(max(max(a,b),c));
+			for (int j=0; j<groups; ++j)
+			{
+				// The positive test wins ties, including a flat
+				// triangle exactly on the split plane.
+				__m128 pos = _mm_cmpge_ps(lo,positions[j]);
+				__m128 neg = _mm_andnot_ps(pos,_mm_cmple_ps(hi,positions[j]));
+				left[j] = _mm_sub_epi32(left[j],_mm_castps_si128(neg));
+				right[j] = _mm_sub_epi32(right[j],_mm_castps_si128(pos));
+			}
+		}
+		for (int i=0; i<groups; ++i)
+		{
+			_mm_storeu_si128(reinterpret_cast<__m128i *>(less+i*4),left[i]);
+			_mm_storeu_si128(reinterpret_cast<__m128i *>(greater+i*4),right[i]);
+		}
+	}
+#endif
+};
+}
+
 float RayTracingEnvironment::CalculateCostsOfSplit(
 	int split_plane,int32 const *tri_list,int ntris,
 	Vector MinBound,Vector MaxBound, float &split_value,
@@ -692,32 +790,19 @@ float RayTracingEnvironment::CalculateCostsOfSplit(
 				break;
 		}
 	}
-	// now, if the split resulted in one half being empty, "grow" the empty half
-	if (nleft && (nboth==0) && (nright==0))
-		split_value=max_coord;
-	if (nright && (nboth==0) && (nleft==0))
-		split_value=min_coord;
-
-	// now, perform surface area/cost check to determine whether this split was worth it
-	Vector LeftMins=MinBound;
-	Vector LeftMaxes=MaxBound;
-	Vector RightMins=MinBound;
-	Vector RightMaxes=MaxBound;
-	LeftMaxes[split_plane]=split_value;
-	RightMins[split_plane]=split_value;
-	float SA_L=BoxSurfaceArea(LeftMins,LeftMaxes);
-	float SA_R=BoxSurfaceArea(RightMins,RightMaxes);
-	float ISA=1.0/BoxSurfaceArea(MinBound,MaxBound);
-	float cost_of_split=COST_OF_TRAVERSAL+COST_OF_INTERSECTION*(nboth+
-		(SA_L*ISA*(nleft))+(SA_R*ISA*(nright)));
-	return cost_of_split;
+	return SplitCost(split_plane,MinBound,MaxBound,split_value,nleft,nright,nboth,min_coord,max_coord);
 }
-
 
 #define NEVER_SPLIT 0
 
 void RayTracingEnvironment::RefineNode(int node_number,int32 const *tri_list,int ntris,
 									   Vector MinBound,Vector MaxBound, int depth)
+{
+	RefineTreeNode(node_number,tri_list,ntris,MinBound,MaxBound,depth,NULL);
+}
+
+void RayTracingEnvironment::RefineTreeNode(int node_number, const int32 *tri_list, int ntris,
+	Vector MinBound, Vector MaxBound, int depth, int *batchCount)
 {
 	if (ntris<3)											// never split empty lists
 	{
@@ -740,53 +825,60 @@ void RayTracingEnvironment::RefineNode(int node_number,int32 const *tri_list,int
 	float best_splitvalue=0;
 	int split_plane=0;
 
-	int tri_skip=1+(ntris/10);								// don't try all trinagles as split
-															// points when there are a lot of them
-	for(int axis=0;axis<3;axis++)
+	// Keep tiny lists scalar: setting up SIMD counters costs more
+	// than the handful of vertex reads avoided there.
+	const bool batch = batchCount && ntris>=8;
+	float bestTrial = 0;
+	for (int axis=0; axis<3; ++axis)
 	{
-		for(int ts=-1;ts<ntris;ts+=tri_skip)
+		SplitTrials trials;
+		int count = trials.Collect(*this,axis,tri_list,ntris,MinBound[axis],MaxBound[axis]);
+#ifdef _M_X64
+		if (batch)
 		{
-			for(int tv=0;tv<3;tv++)
+			trials.Count(*this,axis,tri_list,ntris,count);
+			if (!axis)
+				++*batchCount;
+		}
+#endif
+		for (int k=0; k<count; ++k)
+		{
+			float trial_splitvalue = trials.planes[k], trial_cost;
+			int trial_nleft, trial_nright, trial_nboth;
+#ifdef _M_X64
+			if (batch)
 			{
-				int trial_nleft,trial_nright,trial_nboth;
-				float trial_splitvalue;
-				if (ts==-1)
-					trial_splitvalue=0.5*(MinBound[axis]+MaxBound[axis]);
-				else
+				trial_nleft = trials.less[k];
+				trial_nright = trials.greater[k];
+				trial_nboth = ntris-trial_nleft-trial_nright;
+				trial_cost = SplitCost(axis,MinBound,MaxBound,trial_splitvalue,
+					trial_nleft,trial_nright,trial_nboth,trials.low,trials.high);
+			}
+			else
+#endif
+			{
+				trial_cost = CalculateCostsOfSplit(axis,tri_list,ntris,MinBound,MaxBound,
+					trial_splitvalue,trial_nleft,trial_nright,trial_nboth);
+			}
+			if (trial_cost<best_cost)
+			{
+				split_plane = axis;
+				best_cost = trial_cost;
+				best_nleft = trial_nleft;
+				best_nright = trial_nright;
+				best_nboth = trial_nboth;
+				best_splitvalue = trial_splitvalue;
+				bestTrial = trials.planes[k];
+				if (!batch)
 				{
-					// else, split at the triangle vertex if possible
-					CacheOptimizedTriangle &tri=OptimizedTriangleList[tri_list[ts]];
-					trial_splitvalue = tri.Vertex(tv)[axis];
-					if ((trial_splitvalue>MaxBound[axis]) || (trial_splitvalue<MinBound[axis]))
-						continue;							// don't try this vertex - not inside
-					
-				}
-//				printf("ts=%d tv=%d tp=%f\n",ts,tv,trial_splitvalue);
-				float trial_cost=
-					CalculateCostsOfSplit(axis,tri_list,ntris,MinBound,MaxBound,trial_splitvalue,
-										  trial_nleft,trial_nright, trial_nboth);
-// 				printf("try %d cost=%f nl=%d nr=%d nb=%d sp=%f\n",axis,trial_cost,trial_nleft,trial_nright, trial_nboth,
-// 					   trial_splitvalue);
-				if (trial_cost<best_cost)
-				{
-					split_plane=axis;
-					best_cost=trial_cost;
-					best_nleft=trial_nleft;
-					best_nright=trial_nright;
-					best_nboth=trial_nboth;
-					best_splitvalue=trial_splitvalue;
-					// save away the axis classification of each triangle
-					for(int t=0 ; t < ntris; t++)
+					for (int t=0; t<ntris; ++t)
 					{
-						CacheOptimizedTriangle &tri=OptimizedTriangleList[tri_list[t]];
+						CacheOptimizedTriangle &tri = OptimizedTriangleList[tri_list[t]];
 						tri.m_Data.m_GeometryData.m_nTmpData1 = tri.m_Data.m_GeometryData.m_nTmpData0;
 					}
 				}
-				if (ts==-1)
-					break;
 			}
 		}
-
 	}
 	float cost_of_no_split=COST_OF_INTERSECTION*ntris;
 	if ( (cost_of_no_split<=best_cost) || NEVER_SPLIT || (depth>MAX_TREE_DEPTH))
@@ -803,8 +895,16 @@ void RayTracingEnvironment::RefineNode(int node_number,int32 const *tri_list,int
 	}
 	else
 	{
-// 		printf("best split was %d at %f (mid=%f,n=%d, sk=%d)\n",split_plane,best_splitvalue,
-// 			   0.5*(MinBound[split_plane]+MaxBound[split_plane]),ntris,tri_skip);
+		// Grow empty space only in the bounds. The scalar classifier
+		// saw the original trial plane, before the adjustment.
+		if (batch)
+		{
+			for (int t=0; t<ntris; ++t)
+			{
+				CacheOptimizedTriangle &tri = OptimizedTriangleList[tri_list[t]];
+				tri.m_Data.m_GeometryData.m_nTmpData1 = tri.ClassifyAgainstAxisSplit(split_plane,bestTrial);
+			}
+		}
 		// its worth splitting!
 		// we will achieve the splitting without sorting by using a selection algorithm.
 		int32 *new_triangle_list;
@@ -861,15 +961,41 @@ void RayTracingEnvironment::RefineNode(int node_number,int32 const *tri_list,int
 		// now, recurse!
 		if ( (ntris<20) && ((best_nleft==0) || (best_nright==0)) )
 			depth+=100;
-		RefineNode(left_child,new_triangle_list,best_nleft+best_nboth,LeftMins,LeftMaxes,depth+1);
-		RefineNode(right_child,new_triangle_list+best_nleft,best_nright+best_nboth,
-				   RightMins,RightMaxes,depth+1);
+		RefineTreeNode(left_child,new_triangle_list,best_nleft+best_nboth,LeftMins,LeftMaxes,depth+1,batchCount);
+		RefineTreeNode(right_child,new_triangle_list+best_nleft,best_nright+best_nboth,
+				   RightMins,RightMaxes,depth+1,batchCount);
 		delete[] new_triangle_list;
 	}	
 }
 
 
 void RayTracingEnvironment::SetupAccelerationStructure(void)
+{
+	BuildAccelerationStructure(NULL);
+}
+
+int RayTracingEnvironment::SetupAccelerationStructureBatched()
+{
+	int batched = 0;
+#ifdef _M_X64
+	// Unordered comparisons do not obey the split tie rule.
+	for (int t=0; t<OptimizedTriangleList.Count(); ++t)
+	{
+		CacheOptimizedTriangle &tri = OptimizedTriangleList[t];
+		if (!tri.Vertex(0).IsValid() || !tri.Vertex(1).IsValid() || !tri.Vertex(2).IsValid())
+		{
+			SetupAccelerationStructure();
+			return 0;
+		}
+	}
+	BuildAccelerationStructure(&batched);
+#else
+	SetupAccelerationStructure();
+#endif
+	return batched;
+}
+
+void RayTracingEnvironment::BuildAccelerationStructure(int *batchCount)
 {
 	CacheOptimizedKDNode root{};
 	OptimizedKDTree.AddToTail(root);
@@ -878,7 +1004,7 @@ void RayTracingEnvironment::SetupAccelerationStructure(void)
 		root_triangle_list[t]=t;
 	CalculateTriangleListBounds(root_triangle_list,OptimizedTriangleList.Count(),m_MinBound,
 								m_MaxBound);
-	RefineNode(0,root_triangle_list,OptimizedTriangleList.Count(),m_MinBound,m_MaxBound,0);
+	RefineTreeNode(0,root_triangle_list,OptimizedTriangleList.Count(),m_MinBound,m_MaxBound,0,batchCount);
 	delete[] root_triangle_list;
 
 	// now, convert all triangles to "intersection format"
@@ -894,5 +1020,3 @@ void RayTracingEnvironment::AddInfinitePointLight(Vector position, Vector intens
 	LightList.AddToTail(mylight);
 	
 }
-
-

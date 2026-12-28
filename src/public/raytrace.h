@@ -296,6 +296,9 @@ public:
 
 	// SetupAccelerationStructure to prepare for tracing
 	void SetupAccelerationStructure(void);
+	// As above, but allow SIMD trial-plane counting on x64. Returns
+	// the number of nodes counted in batches (zero on scalar fallback).
+	int SetupAccelerationStructureBatched();
 
 
 	// lowest level intersection routine - fire 4 rays through the scene. all 4 rays must pass the
@@ -353,6 +356,12 @@ public:
 	void RefineNode(int node_number,int32 const *tri_list,int ntris,
 						 Vector MinBound,Vector MaxBound, int depth);
 	
+private:
+	void BuildAccelerationStructure(int *batchCount);
+	void RefineTreeNode(int node, const int32 *triangles, int count, Vector mins, Vector maxs,
+						int depth, int *batchCount);
+
+public:
 	void CalculateTriangleListBounds(int32 const *tris,int ntris,
 									 Vector &minout, Vector &maxout);
 
