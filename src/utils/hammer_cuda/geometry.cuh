@@ -151,7 +151,9 @@ DEV bool separate(Poly a, Poly b, Poly &w, bool flip, V *tmp)
 		bool ok = i < a.n && positive(len);
 		if (!__any_sync(ALL, ok))
 			continue;
-		normal = mul(normal, float(1.0 / sqrt(double(ok ? len : 1.f))));
+		// A qualifying length squared exceeds 0.01, so no positive
+		// subnormals reach this correctly rounded reciprocal square root.
+		normal = mul(normal, __frsqrt_rn(ok ? len : 1.f));
 		Plane p = {normal, dot(through, normal)};
 		bool found = false;
 		for (int k = 0; k < a.n; ++k)

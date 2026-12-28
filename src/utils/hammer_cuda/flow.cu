@@ -20,7 +20,7 @@ struct Link
 };
 struct Job
 {
-	int node, edge;
+	int node, edge; // Negative encodes ~portal: a continuation was possible at expansion.
 };
 struct Counts
 {
@@ -33,10 +33,11 @@ struct Wave
 	U *might;
 };
 using Stamp = unsigned long long;
-constexpr int SLOTS = 4;
-// This is a work limit for the scouting pass, never a depth limit or
-// a quality setting. In open spaces a few diverse paths often establish
-// the targets which otherwise keep millions of side paths alive.
+// Each scout ticket is a soft limit on the preliminary walk ONLY.
+// Rejecting even one duplicate ticket forces a complete traversal.
+constexpr int SCOUT_WORDS = 4;
+// Allow scouts only when the active-state budget can hold at least
+// this many paths per directed portal. Tickets are not memory reservations.
 constexpr int MIN_SCOUT_PATHS = 12;
 // Optional examples from earlier kernel launches in this batch.
 struct Window
@@ -58,8 +59,7 @@ struct Queue
 	Counts *count;
 	U *vis;
 	int *witness;
-	int *scouts;
-	int scoutPaths;
+	U *scouts;
 	Stamp *examples;
 	U epoch;
 	Archive archive;
@@ -168,48 +168,47 @@ DEV bool coveredEarlier(Map m, Queue q, const State &s, const U *mask)
 	return false;
 }
 
-// One writer lane per warp. Keep the first few examples, then rotate
-// the last slot. An old epoch cannot name a state in this input tile.
-// Inputs were written by an earlier kernel and stay immutable throughout
-// expand: atomic ordering is needed on the index only, not on its payload.
-DEV int previousExample(Stamp *entry, U epoch, int i, bool rotate)
+// Fingerprint the clipped aperture in registers. This need not be
+// collision-free: a collision can only force the exhaustive pass.
+DEV U scoutSlot(Poly pass)
 {
-	int prev = -1;
-	if (lane() == 0)
+	U h = 0;
+	if (lane() < pass.n)
 	{
-		Stamp value = (Stamp(epoch) << 32) | U(i);
-		Stamp old;
-		if (rotate)
-			old = atomicExch(entry, value);
-		else
-		{
-			old = cuda::atomic_ref<Stamp, cuda::thread_scope_device>(*entry).load(cuda::memory_order_relaxed);
-			if (U(old >> 32) != epoch)
-				old = atomicCAS(entry, old, value);
-		}
-		if (U(old >> 32) == epoch)
-			prev = int(U(old));
+		V v = pass.v;
+		h = __float_as_uint(v.x) + 33u * __float_as_uint(v.y) + 1089u * __float_as_uint(v.z);
+		h ^= h >> 16;
+		h *= 0x85ebca6bu + 2u * lane();
 	}
-	return pick(prev, 0);
+	for (int stride = 1; stride < 32; stride *= 2)
+		h ^= __shfl_xor_sync(ALL, h, stride);
+	return __umulhi(h * 0x9e3779b9u, U(32 * SCOUT_WORDS));
 }
 
-// A continuation through this state is possible through an identical
-// aperture with a superset mask: clip does not read the masks, and each
-// transition intersects both masks with the same bound. Never OR masks.
-// In the rotating slot each discard depends on an earlier exchange, so
-// a chain of discards always ends in an expanded representative. Keep
-// that path's own trail: proof failure still forces a replay as usual.
+// Immutable input states, one atomic exchange per warp. Each discard
+// depends on an earlier exchange in this tile and in this same slot.
+// The chain ends at a representative or an earlier, completed tile.
+// Never merge masks or transfer a witness from another path.
 DEV bool covered(Map m, Queue q, Wave wave, int i, const U *mask)
 {
 	const State &s = wave.nodes[i];
-	Stamp *table = q.examples + (s.row * m.n + s.prev) * SLOTS;
-	for (int slot = 0; slot < SLOTS; ++slot)
+	U salt = U(s.row * m.n + s.prev) * 0x9e3779b9u;
+	U key = (windowSlot(s.pass, 0x7fffffff) ^ salt) * 0x85ebca6bu;
+	key ^= key >> 16;
+	Stamp *slot = q.examples + __umulhi(key, U(4 * m.n));
+	int prev = -1;
+	if (!lane())
 	{
-		int prev = previousExample(table + slot, q.epoch, i, slot == SLOTS - 1);
-		if (prev < 0)
-			break;
+		Stamp old = atomicExch(slot, (Stamp(q.epoch) << 32) | U(i));
+		if (U(old >> 32) == q.epoch)
+			prev = int(U(old));
+	}
+	prev = pick(prev, 0);
+	if (prev >= 0)
+	{
 		const State &a = wave.nodes[prev];
-		if (covers(s, mask, m.words, a.src, a.pass, wave.might + prev * m.words))
+		if (a.row == s.row && a.prev == s.prev &&
+			covers(s, mask, m.words, a.src, a.pass, wave.might + prev * m.words))
 			return true;
 	}
 	return coveredEarlier(m, q, s, mask);
@@ -223,14 +222,56 @@ __global__ void expand(Map m, Queue q, Wave wave, int count)
 	const State &s = wave.nodes[i];
 	int leaf = m.portals[s.prev < 0 ? m.sorted[q.begin + s.row] : s.prev].target;
 	const U *mask = wave.might + i * m.words;
-	if (s.prev >= 0 && covered(m, q, wave, i, mask))
+	// Only one scout per (row, entry, aperture ticket) can be queued.
+	if (!q.scouts && s.prev >= 0 && covered(m, q, wave, i, mask))
 		return;
+
+	// No kernel writes vis during expand. Share the difference between
+	// this state's candidate set and the visible set across all its exits.
+	// Each lane can keep one nonempty word. On a collision or a dense
+	// difference, leave the full test to advance as before.
+	const U *seen = q.vis + s.row * m.words;
+	U pending = 0;
+	int word = -1;
+	if (!q.scouts)
+	{
+		for (int j = lane(); j < m.words; j += 32)
+		{
+			U live = mask[j] & ~seen[j];
+			if (live)
+				word = pending ? -2 : j;
+			pending |= live;
+		}
+	}
+	U sparse = ballot(pending != 0);
+	if (!q.scouts && !sparse)
+		return;
+	bool compact = sparse && __popc(sparse) <= 8 && !__any_sync(ALL, word == -2);
 	for (int start = m.start[leaf]; start < m.start[leaf + 1]; start += 32)
 	{
 		int pos = start + lane(), id = pos < m.start[leaf + 1] ? m.edges[pos] : -1;
 		U todo = ballot(id >= 0 && bit(mask, id));
 		if (!todo)
 			continue;
+		bool more = false;
+		if (compact)
+		{
+			U bits = 0;
+			for (U cur = sparse; cur; cur &= cur - 1)
+			{
+				int k = __ffs(cur) - 1;
+				int j = pick(word, k);
+				U need = __shfl_sync(ALL, pending, k);
+				if (todo & (1u << lane()))
+					bits |= m.flood[id * m.words + j] & need;
+			}
+			more = bits != 0;
+			// No continuation is not enough: an unseen exit is itself
+			// a target. It still needs a clip and a witness.
+			todo = ballot((todo & (1u << lane())) && (more || !bit(seen, id)));
+			if (!todo)
+				continue;
+		}
 		int base = 0;
 		if (lane() == 0)
 			base = atomicAdd(&q.count->jobs, __popc(todo));
@@ -242,7 +283,7 @@ __global__ void expand(Map m, Queue q, Wave wave, int count)
 			return;
 		int idx = base + __popc(todo & ((1u << lane()) - 1u));
 		if ((todo & (1u << lane())) && idx < q.jobCap)
-			q.jobs[idx] = {i, id};
+			q.jobs[idx] = {i, more ? ~id : id};
 	}
 }
 DEV U visible(U &word)
@@ -253,23 +294,23 @@ DEV U visible(U &word)
 }
 // q.vis is monotone. Reading an older value only causes redundant work.
 // Warp decisions use votes and lane-0 broadcasts, never a racy per-lane exit.
-__global__ void advance(Map m, Queue q, Wave in, Wave out, int jobs)
+DEV void traceJob(Map m, Queue q, Wave in, Wave out, Job job, V *tmp)
 {
-	__shared__ V tmp[WARPS][FIXED];
-	int idx = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-	if (idx >= jobs)
-		return;
-	Job job = q.jobs[idx];
 	const State &s = in.nodes[job.node];
-	int id = job.edge, row = s.row;
+	bool more = job.edge < 0;
+	int id = more ? ~job.edge : job.edge, row = s.row;
 	int root = m.sorted[q.begin + row];
 	const U *incoming = in.might + job.node * m.words;
 	const U *test = m.flood + id * m.words;
 	U *vis = q.vis + row * m.words;
-	U todo = 0;
-	for (int j = lane(); j < m.words; j += 32)
-		todo |= (incoming[j] & test[j]) & ~visible(vis[j]);
-	bool more = __any_sync(ALL, todo != 0);
+	// A positive from expand may be stale, but only adds work.
+	if (!more)
+	{
+		U todo = 0;
+		for (int j = lane(); j < m.words; j += 32)
+			todo |= (incoming[j] & test[j]) & ~visible(vis[j]);
+		more = __any_sync(ALL, todo != 0);
+	}
 	U mark = 1u << (id & 31);
 	if (!more)
 	{
@@ -280,8 +321,9 @@ __global__ void advance(Map m, Queue q, Wave in, Wave out, int jobs)
 			return;
 	}
 	Poly source, target;
-	if (!clip(m, root, s.prev, id, s.src, s.pass, source, target, tmp[threadIdx.x / 32]))
+	if (!clip(m, root, s.prev, id, s.src, s.pass, source, target, tmp))
 		return;
+	U ticket = more && q.scouts ? scoutSlot(target) : 0;
 	int next = -1;
 	if (lane() == 0)
 	{
@@ -291,11 +333,16 @@ __global__ void advance(Map m, Queue q, Wave in, Wave out, int jobs)
 		cuda::atomic_ref<U, cuda::thread_scope_device>(vis[id / 32])
 			.fetch_or(mark, cuda::memory_order_relaxed);
 		// Only successful clips set bits, with the usual path witnesses.
-		// Limit children per (root, portal) in the first pass only.
-		int seen = more && q.scouts ? atomicAdd(q.scouts + row * m.n + id, 1) : 0;
-		if (seen == q.scoutPaths)
-			atomicExch(&q.count->truncated, 1); // first omitted child of this pair
-		if (more && seen < q.scoutPaths)
+		bool queue = more;
+		if (more && q.scouts)
+		{
+			U *word = q.scouts + (row * m.n + id) * SCOUT_WORDS + ticket / 32;
+			U bit = 1u << (ticket & 31);
+			queue = !(atomicOr(word, bit) & bit);
+			if (!queue)
+				atomicExch(&q.count->truncated, 1);
+		}
+		if (queue)
 		{
 			next = atomicAdd(&q.count->next, 1);
 			if (next < q.stateCap)
@@ -325,6 +372,18 @@ __global__ void advance(Map m, Queue q, Wave in, Wave out, int jobs)
 	save(child.pass, target);
 	for (int j = lane(); j < m.words; j += 32)
 		out.might[next * m.words + j] = incoming[j] & test[j];
+}
+__global__ void advance(Map m, Queue q, Wave in, Wave out)
+{
+	__shared__ V tmp[WARPS][FIXED];
+	// The preceding expand kernel is complete. The host checks all counts
+	// after this launch and retries the whole batch on either overflow.
+	int jobs = q.count->jobs;
+	if (jobs > q.jobCap)
+		return;
+	int idx = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+	for (; idx < jobs; idx += gridDim.x * WARPS)
+		traceJob(m, q, in, out, q.jobs[idx], tmp[threadIdx.x / 32]);
 }
 template <class T> struct Buffer
 {
@@ -391,6 +450,12 @@ static bool prove(const Map &m, const U *vis, int begin, int rank, const U *row,
 	}
 	return true;
 }
+__global__ void commitRows(Map m, U *flood, const U *output, int begin)
+{
+	int root = m.sorted[begin + blockIdx.x];
+	for (int j = threadIdx.x; j < m.words; j += blockDim.x)
+		flood[root * m.words + j] = output[blockIdx.x * m.words + j];
+}
 static int run(Map m, U *vis, Stats &stats, Progress progress)
 {
 	const int n = m.n, w = m.words;
@@ -403,8 +468,8 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	GPU(cudaMemGetInfo(&freeBytes, &totalBytes));
 	// Two frontiers plus transient transitions and proof paths. Leave half of
 	// available memory for other users. cudaMalloc failure also selects CPU.
-	const size_t exampleCount = size_t(width) * n * SLOTS;
-	const size_t persistent = (size_t(n) * w + size_t(width) * (2 * n + w)) * sizeof(U)
+	const size_t exampleCount = size_t(4) * n;
+	const size_t persistent = (size_t(n) * w + size_t(width) * ((1 + SCOUT_WORDS) * n + w)) * sizeof(U)
 							  + exampleCount * sizeof(Stamp);
 	const size_t perState = 2 * (sizeof(State) + w * sizeof(U)) + 8 * sizeof(Job) + 16 * sizeof(Link);
 	if (freeBytes / 2 <= persistent)
@@ -415,8 +480,8 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	int jobCap = cap * 8, linkCap = cap * 16;
 	Buffer<Portal> p;
 	Buffer<V> xyz;
-	Buffer<int> start, edges, order, witness, scouts;
-	Buffer<U> flood, output, masks;
+	Buffer<int> start, edges, order, witness;
+	Buffer<U> flood, output, masks, scouts;
 	Buffer<State> nodes;
 	Buffer<Job> jobs;
 	Buffer<Link> links;
@@ -433,12 +498,11 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	GPU(flood.make(size_t(w) * n, m.flood));
 	GPU(output.make(size_t(width) * w));
 	GPU(witness.make(size_t(width) * n));
-	// Spend at most one frontier on a single source's scout quota.
-	// Match the old availability threshold on large or memory-bound maps.
-	const int scoutPaths = std::max(MIN_SCOUT_PATHS, std::min(32, cap / n));
+	// Do not try the optional pass on small queues. The combined live
+	// state limit is still cap; overflow retries, even during scouting.
 	bool scout = cap / MIN_SCOUT_PATHS >= n;
 	if (scout)
-		GPU(scouts.make(size_t(width) * n));
+		GPU(scouts.make(size_t(width) * n * SCOUT_WORDS));
 	GPU(nodes.make(size_t(2) * cap));
 	GPU(masks.make(size_t(2) * cap * w));
 	GPU(jobs.make(jobCap));
@@ -493,14 +557,14 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 		}
 		batch = std::min(batch, n - begin);
 		Queue q = {begin, cap, jobCap, linkCap, jobs.p, links.p, counts.p, output.p, witness.p,
-				   scout ? scouts.p : nullptr, scoutPaths, examples.p, 0,
+				   scout ? scouts.p : nullptr, examples.p, 0,
 				   {owner.p, windows.p, archived.p, std::min(choices, rows / batch)}};
 		if (q.archive.slots)
 			GPU(cudaMemset(owner.p, 0, size_t(q.archive.slots) * batch * n * sizeof(U)));
 		Wave in = {nodes.p, masks.p}, out = {nodes.p + cap, masks.p + size_t(cap) * w};
 		GPU(cudaMemset(output.p, 0, batch * w * sizeof(U)));
 		if (q.scouts)
-			GPU(cudaMemset(q.scouts, 0, size_t(batch) * n * sizeof(int)));
+			GPU(cudaMemset(q.scouts, 0, size_t(batch) * n * SCOUT_WORDS * sizeof(U)));
 		GPU(cudaMemset(witness.p, 0x7f, batch * n * sizeof(int)));
 		GPU(cudaMemset(counts.p, 0, sizeof(Counts)));
 		init<<<batch, BLOCK>>>(d, in, begin);
@@ -553,26 +617,17 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 			q.epoch = epoch;
 			expand<<<(take + WARPS - 1) / WARPS, BLOCK>>>(d, q, top, take);
 			GPU(cudaGetLastError());
-			DOWNLOAD(&c, counts.p, sizeof(c));
-			if (c.jobs > jobCap)
-			{
-				retry = true;
-				break;
-			}
-			if (!c.jobs)
-			{
-				active = waiting;
-				continue;
-			}
-			stats.jobs += c.jobs;
 			Wave dst = {out.nodes + pending, out.might + size_t(pending) * w};
 			// Keep the old *combined* limit, including both untouched
 			// prefixes. Lost jobs or links retry the entire batch.
 			q.stateCap = cap - pending - waiting;
-			advance<<<(c.jobs + WARPS - 1) / WARPS, BLOCK>>>(d, q, top, dst, c.jobs);
+			const int workers = std::min(take * 4, 16384);
+			advance<<<(workers + WARPS - 1) / WARPS, BLOCK>>>(d, q, top, dst);
 			GPU(cudaGetLastError());
 			DOWNLOAD(&c, counts.p, sizeof(c));
-			if (c.next > q.stateCap || c.links > linkCap)
+			if (c.jobs <= jobCap)
+				stats.jobs += c.jobs;
+			if (c.jobs > jobCap || c.next > q.stateCap || c.links > linkCap)
 			{
 				retry = true;
 				break;
@@ -617,11 +672,8 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 		// The first root of every batch has no speculative dependencies.
 		if (!accepted)
 			return -5;
-		for (int i = 0; i < accepted; ++i)
-		{
-			int root = m.sorted[begin + i];
-			GPU(cudaMemcpy(flood.p + root * w, vis + root * w, w * sizeof(U), cudaMemcpyHostToDevice));
-		}
+		commitRows<<<accepted,BLOCK>>>(d, flood.p, output.p, begin);
+		GPU(cudaGetLastError());
 		begin += accepted;
 		if (accepted < batch)
 		{
