@@ -4,6 +4,7 @@
 #include "vertex.h"
 #include "module.h"
 #include "leaf.h"
+#include "leaf_reuse.inc"
 
 bool CollectTerrain(CUtlVector<leafgpu::Terrain> &trees, CUtlVector<leafgpu::Bounds> &bounds,
 	CUtlVector<leafgpu::TerrainTriangle> &triangles);
@@ -146,6 +147,8 @@ bool UploadLeaves(leafgpu::Create create, bool vertices)
 		trees.Base(),bounds.Base(),triangles.Base(),nodes.Count(),leaves.Count(),faces.Count(),
 		indices.Count(),edges.Count(),boxes.Count(),trees.Count(),bounds.Count(),triangles.Count()};
 	leafPass.context=create(&scene);
+	if (leafPass.context && !vertices)
+		leafCache.Begin(scene);
 	return leafPass.context!=NULL;
 }
 
@@ -167,6 +170,7 @@ void EndLeafPass(const char *stage="leaf")
 {
 	if (leafPass.context)
 	{
+		leafCache.Finish(!leafPass.failed && !leafPass.retries);
 		leafPass.destroy(leafPass.context);
 		leafPass.context=NULL;
 		if (leafPass.check && (leafPass.failed || leafPass.retries || !leafPass.rays))
@@ -186,18 +190,22 @@ void EndLeafPass(const char *stage="leaf")
 
 // Results are direction-major. Only expose them after a complete
 // successful copy. On overflow keep CPU authority for that ray.
-bool TraceLeafSamples(const Vector *points, int count, leafgpu::Batch *batch, int rays=leafgpu::Directions, const Vector *normals=NULL)
+bool TraceLeafSamples(const Vector *points, int count, leafgpu::Batch *batch, int rays=leafgpu::Directions, const Vector *normals=NULL, int leaf=-1)
 {
 	if (InterlockedCompareExchange(&leafPass.failed,0,0))
 		return false;
 	leafgpu::Sample starts[leafgpu::MaxVertices];
 	for (int i=0; i<count; ++i)
 		starts[i]={LeafVec(points[i]),normals ? LeafVec(normals[i]) : leafgpu::Vec{}};
-	if (!batch || !leafPass.trace(leafPass.context,starts,count,batch))
+	const bool ambient = leaf>=0 && !normals && rays==leafgpu::Directions;
+	bool loaded = ambient && leafCache.Load(leaf,starts,count,batch);
+	if (!batch || (!loaded && !leafPass.trace(leafPass.context,starts,count,batch)))
 	{
 		InterlockedExchange(&leafPass.failed,1);
 		return false;
 	}
+	if (ambient && !loaded)
+		leafCache.Store(leaf,starts,count,*batch);
 	const leafgpu::Hit *hits=batch->hits;
 	int disp=0, retries=0, culled=0;
 	for (int i=0; i<count*rays; ++i)

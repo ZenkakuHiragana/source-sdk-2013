@@ -1562,7 +1562,7 @@ bool g_cudaProps, g_checkProps;
 static bool g_autoCuda, g_cudaSky, g_checkSky, g_noSkyReuse;
 static bool g_cudaDirect, g_checkDirect;
 
-bool UseSparsePatchLookup()
+static bool LocalAutoLighting()
 {
 	return g_autoCuda && !g_pIncremental
 #ifdef MPI
@@ -1570,11 +1570,19 @@ bool UseSparsePatchLookup()
 #endif
 		;
 }
+bool UseSparsePatchLookup()
+{
+	return LocalAutoLighting();
+}
 static bool g_cudaTransfers, g_checkTransfers, g_noTransferReuse;
 bool RestoreTransferTable();
 void SaveTransferTable();
 void ReleaseTransferRows(bool restored);
 extern bool g_cudaLeaf, g_checkLeaf;
+static bool CheckingLighting()
+{
+	return g_checkProps || g_checkDirect || g_checkSky || g_checkTransfers || g_checkLeaf || g_checkCudaBounces;
+}
 void BeginTransferRays(bool check);
 void EndTransferRays();
 void BeginFinalSky(bool check, bool reuse, bool direct, bool verifyDirect);
@@ -2447,13 +2455,15 @@ void VRAD_LoadBSP( char const *pFilename )
 	printf ( "Setting up ray-trace acceleration structure... ");
 	float start = Plat_FloatTime();
 #ifdef _WIN64
-	// Strict checks and explicit reuse opt-outs always build both trees.
+	// Keep non-auto jobs and diagnostic runs on the scalar builder.
+	const bool batch = LocalAutoLighting() && !CheckingLighting();
+	// Reusing a completed tree is independent of how it was built.
 	BuildRayTree( g_RtEnv, g_autoCuda && g_cudaSky && g_cudaTransfers && !g_pIncremental
 #ifdef MPI
 		&& !g_bUseMPI
 #endif
 		&& !g_noSkyReuse && !g_noTransferReuse && !g_checkSky && !g_checkLeaf
-		&& !g_checkTransfers && !g_checkCudaBounces );
+		&& !g_checkTransfers && !g_checkCudaBounces, batch );
 #else
 	g_RtEnv.SetupAccelerationStructure();
 #endif
@@ -2477,6 +2487,14 @@ void VRAD_LoadBSP( char const *pFilename )
 	}
 }
 
+
+#ifdef _WIN64
+bool AllowLeafPair()
+{
+	// Incremental and VMPI jobs have already disabled g_cudaLeaf.
+	return g_autoCuda && g_cudaLeaf && !g_noSkyReuse && !g_noTransferReuse && !CheckingLighting();
+}
+#endif
 
 void VRAD_ComputeOtherLighting()
 {
@@ -2581,7 +2599,7 @@ static void CheckFaceMaterials()
 			++incomplete;
 		}
 	}
-	if (incomplete && (g_checkProps || g_checkDirect || g_checkSky || g_checkTransfers || g_checkLeaf || g_checkCudaBounces))
+	if (incomplete && CheckingLighting())
 		Error("Cannot verify lighting: %d referenced BSP materials lack valid dimensions.\n", incomplete);
 }
 #endif

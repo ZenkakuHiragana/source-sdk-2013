@@ -20,6 +20,11 @@
 // slot without extending IVRadDLL or exposing an address on the command line.
 static BothPass *s_pair;
 static int s_pass;
+static PassBuffer *s_ambient;
+extern "C" __declspec(dllexport) PassBuffer *VradAmbientV1(int pass)
+{
+	return s_pair && pass == s_pass ? s_ambient : NULL;
+}
 extern "C" __declspec(dllexport) BothPass *VradBothPassV2(int pass)
 {
 	return pass == s_pass ? s_pair : NULL;
@@ -111,6 +116,7 @@ int main(int argc, char* argv[])
 
 #ifdef _WIN64
 	BothPass pair;
+	PassBuffer ambient;
 	const bool share = both_arg && !pModule; // never share across vrad.redirect
 #endif
 	int returnValue = 0;
@@ -155,15 +161,18 @@ int main(int argc, char* argv[])
 			strcpy(argv[both_arg],(mode)?"-hdr":"-ldr");
 #ifdef _WIN64
 		s_pass = mode;
+		s_ambient = &ambient;
 		s_pair = share ? &pair : NULL;
 #endif
 		returnValue = pDLL->main( argc, argv );
 #ifdef _WIN64
+		s_ambient = NULL;
 		s_pair = NULL;
 		if (returnValue)
 		{
 			pair.transfers.Clear();
 			pair.sky.Clear();
+			ambient.Clear();
 		}
 #endif
 		Sys_UnloadModule( pModule );

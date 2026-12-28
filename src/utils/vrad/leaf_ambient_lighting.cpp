@@ -530,14 +530,10 @@ static byte Fixed8Fraction( float t, float tMin, float tMax )
 
 CUtlVector< CUtlVector<ambientsample_t> > g_LeafAmbientSamples;
 
-void ComputeAmbientForLeaf( int iThread, int leafID, CUtlVector<ambientsample_t> &list,
-	leafgpu::Batch *scratch = NULL )
+static int AmbientPointCount(int leafID)
 {
-	CUtlVector<dplane_t> leafPlanes;
-	CLeafSampler sampler( iThread );
-
-	GetLeafBoundaryPlanes( leafPlanes, leafID );
-	list.RemoveAll();
+	if (dleafs[leafID].contents & CONTENTS_SOLID)
+		return 0;
 	// this heuristic tries to generate at least one sample per volume (chosen to be similar to the size of a player) in the space
 	int xSize = (dleafs[leafID].maxs[0] - dleafs[leafID].mins[0]) / 32;
 	int ySize = (dleafs[leafID].maxs[1] - dleafs[leafID].mins[1]) / 32;
@@ -553,7 +549,19 @@ void ComputeAmbientForLeaf( int iThread, int leafID, CUtlVector<ambientsample_t>
 		volumeCount = 1;
 	}
 	int sampleCount = clamp( volumeCount, 1, int(leafgpu::MaxSamples) );
-	if ( dleafs[leafID].contents & CONTENTS_SOLID )
+	return sampleCount;
+}
+
+void ComputeAmbientForLeaf( int iThread, int leafID, CUtlVector<ambientsample_t> &list,
+	leafgpu::Batch *scratch = NULL )
+{
+	CUtlVector<dplane_t> leafPlanes;
+	CLeafSampler sampler( iThread );
+
+	GetLeafBoundaryPlanes( leafPlanes, leafID );
+	list.RemoveAll();
+	int sampleCount = AmbientPointCount(leafID);
+	if ( !sampleCount )
 	{
 		// don't generate any samples in solid leaves
 		// NOTE: We copy the nearest non-solid leaf sample pointers into this leaf at the end
@@ -568,7 +576,7 @@ void ComputeAmbientForLeaf( int iThread, int leafID, CUtlVector<ambientsample_t>
 #ifdef _WIN64
 	if (leafPass.context)
 	{
-		if (!TraceLeafSamples(points,sampleCount,scratch))
+		if (!TraceLeafSamples(points,sampleCount,scratch,leafgpu::Directions,NULL,leafID))
 			scratch=NULL;
 		check=leafPass.check;
 	}
@@ -751,10 +759,14 @@ void ComputePerLeafAmbientLighting()
 #endif
 	{
 #ifdef _WIN64
+		if (g_bHDR && !g_cudaLeaf)
+			LeafCache::Discard("disabled");
 		if (g_cudaLeaf && !BeginLeafPass(g_checkLeaf))
 		{
 			if (g_checkLeaf)
 				Error("CUDA leaf check unavailable.\n");
+			if (g_bHDR)
+				LeafCache::Discard("leaf tracing unavailable");
 			Warning("CUDA leaf unavailable; using CPU.\n");
 		}
 #endif

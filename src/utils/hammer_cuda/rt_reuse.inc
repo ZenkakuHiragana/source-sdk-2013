@@ -53,12 +53,19 @@ bool RestoreTree(BothPass &pair, RayTracingEnvironment &env)
 	return true;
 }
 
-void BuildRayTree(RayTracingEnvironment &env, bool share)
+void BuildRayTree(RayTracingEnvironment &env, bool share, bool batch = false)
 {
+	auto build = [&]()
+	{
+		if (batch)
+			Msg("Batched ray tree: %d nodes. ",env.SetupAccelerationStructureBatched());
+		else
+			env.SetupAccelerationStructure();
+	};
 	BothPass *pair = share ? CurrentPair() : NULL;
 	if (!pair || env.OptimizedKDTree.Count() || env.TriangleIndexList.Count())
 	{
-		env.SetupAccelerationStructure();
+		build();
 		return;
 	}
 	PassBuffer &inputs = pair->treeInputs;
@@ -72,7 +79,7 @@ void BuildRayTree(RayTracingEnvironment &env, bool share)
 		if (matched)
 			Msg("Ray tree reuse matched: %d triangles. ",count);
 		else
-			env.SetupAccelerationStructure();
+			build();
 		return;
 	}
 
@@ -91,7 +98,7 @@ void BuildRayTree(RayTracingEnvironment &env, bool share)
 			inputs.bytes = size.used;
 			SceneKey key(inputs.data,inputs.bytes,false);
 			TreeInputs(key,env);
-			env.SetupAccelerationStructure();
+			build();
 			RayTreeHeader header = { env.m_MinBound,env.m_MaxBound,
 				env.OptimizedKDTree.Count(),env.TriangleIndexList.Count() };
 			size_t bytes = header.Bytes();
@@ -112,6 +119,6 @@ void BuildRayTree(RayTracingEnvironment &env, bool share)
 			return;
 		}
 	}
-	env.SetupAccelerationStructure();
+	build();
 }
 }
