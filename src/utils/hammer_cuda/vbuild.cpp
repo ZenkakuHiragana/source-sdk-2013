@@ -17,6 +17,7 @@
 #include "vbuild_options.h"
 #include "vbuild_process.h"
 #include "vbuild_wire.h"
+#include "vbuild_env.h"
 #pragma comment(lib, "ole32.lib")
 
 namespace {
@@ -140,6 +141,7 @@ struct Report
 {
     bool json = false, verbose = false, dry = false;
     Text fallback, output, error, probe = "off";
+    int fixedEnv = -1, fixedListed = 0;
     std::vector<std::unique_ptr<Stage>> stages;
     Clock::time_point start = Clock::now();
 
@@ -169,6 +171,7 @@ struct Report
           << ",\"seconds\":" << std::fixed << std::setprecision(6) << Seconds(start)
           << ",\"output\":" << Json(output)
           << ",\"probe\":" << Json(probe) << ",\"fallback\":" << Json(fallback)
+          << ",\"fixedenv\":" << fixedEnv << ",\"fixedenvListed\":" << fixedListed
           << ",\"error\":" << Json(error) << ",\"stages\":[";
         bool first = true;
         for (auto &s : stages) {
@@ -322,14 +325,14 @@ Path FirstPortals(Running &geometry, const Path &prt, const Path &probeDir,
     }
 }
 
-void Build(const Options &opt, Report &report, const Path &root, bool parallel)
+void Build(const Options &opt, Report &report, const Path &root, const Path &bspGame, bool parallel)
 {
     Path geom = root/"geometry", vis = root/"visibility", rad = root/"lighting";
     const auto base = opt.map.stem().wstring();
     Path source = geom/(base+L".bsp"), target = vis/source.filename();
     Path prt = geom/(base+L".prt"), copy = vis/prt.filename();
     const Text tag = Unique(), mode = parallel ? "overlap" : "serial";
-    Command vb{opt.vbsp.wstring(),L"-game",opt.game.wstring(),(geom/base).wstring()};
+    Command vb{opt.vbsp.wstring(),L"-game",bspGame.wstring(),(geom/base).wstring()};
     Command vi{(opt.bin/"vvis.exe").wstring(),L"-cuda_auto",L"-radius_bounds"};
     Command vr{(opt.bin/"vrad.exe").wstring(),L"-both",L"-final",L"-gmod_lights",L"-cuda_auto",L"-disp_extra"};
     // Explicit directory mode keeps its old synchronization contract.
@@ -463,8 +466,19 @@ void Execute(const Options &opt, Report &report)
     lights.replace_extension(L".rad");
     const bool hasLights = files::exists(lights);
     const Text definition = hasLights ? Read(lights) : Text();
+    vbuild_env::Overlay overlay;
+    auto prepare = [&](const Path &job) {
+        if (!opt.fixedEnv) return opt.game;
+        const Path toolGame = job/"fixedenv";
+        vbuild_options_detail::CheckAnsi(toolGame,"fixedenv profile path");
+        report.fixedEnv = overlay.prepare(opt.game,opt.vbsp,toolGame,opt.dryrun);
+        report.fixedListed = overlay.entries();
+        if (!report.json) std::cerr << "[VBSP] fixedenv: " << report.fixedEnv << "/"
+                                    << report.fixedListed << " materials\n";
+        return toolGame;
+    };
     if (opt.dryrun) {
-        Build(opt, report, L"<job>", !opt.serial);
+        Build(opt, report, L"<job>", prepare(L"<job>"), !opt.serial);
         return;
     }
     // Exclusive per-output marker, removed by Windows even on forced exit.
@@ -475,16 +489,17 @@ void Execute(const Options &opt, Report &report)
     std::unique_ptr<void,decltype(&CloseHandle)> guard(h,CloseHandle);
 
     Folder job;
+    const Path bspGame = prepare(job.root);
     Path root = job.root/"first";
-    if (opt.serial) Build(opt,report,root,false);
+    if (opt.serial) Build(opt,report,root,bspGame,false);
     else {
-        try { Build(opt,report,root,true); }
+        try { Build(opt,report,root,bspGame,true); }
         catch (const std::exception &e) {
             if (report.stages.size()<2 || report.stages.front()->code!=0) throw;
             report.fallback=e.what();
             std::cerr << "Overlap rejected: " << e.what() << "\nRetrying serially\n";
             root = job.root/"retry";
-            Build(opt,report,root,false);
+            Build(opt,report,root,bspGame,false);
         }
     }
     Require(Read(root/"geometry"/opt.map.filename())==input && Read(opt.map)==input,
@@ -493,6 +508,7 @@ void Execute(const Options &opt, Report &report)
     Require(files::exists(lights)==hasLights && files::exists(staged)==hasLights &&
             (!hasLights || (Read(lights)==definition && Read(staged)==definition)),
             "Lighting file changed during compile");
+    overlay.check();
     Path ready = root/"ready.bsp";
     // The job can be on another drive. Never copy over the last good BSP.
     Path next = out.wstring()+L".pending-"+Path(Unique()).wstring();

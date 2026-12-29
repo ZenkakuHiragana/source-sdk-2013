@@ -15,7 +15,7 @@
 struct Options
 {
 	bool json = false, verbose = false, serial = false, probePrt = false, dryrun = false, help = false;
-	bool noCache = false;
+	bool noCache = false, fixedEnv = false;
 	std::filesystem::path map, game, radGame, vbsp, bin, visCache;
 };
 
@@ -89,6 +89,7 @@ inline std::string Usage()
 		"  -json             Print machine-readable JSON output.\n"
 		"  -verbose          Print detailed progress.\n"
 		"  -nocache          Skip automatic <map>.vviscache beside the VMF.\n"
+		"  -fixedenv         Use a trusted vbuild-env.txt profile for VBSP only.\n"
 		"  -viscache <dir>   Reuse Full VIS rows in a trusted private directory.\n"
 		"                   Waits for geometry; incompatible with -probeprt.\n"
 		"  -probeprt         Race a disposable PRT (extra CPU; no cache).\n"
@@ -193,6 +194,8 @@ inline Options Parse( int argc, wchar_t **argv )
 			options.verbose = true;
 		else if ( Is( arg, L"-nocache" ) )
 			options.noCache = true;
+		else if ( Is( arg, L"-fixedenv" ) )
+			options.fixedEnv = true;
 		else if ( Is( arg, L"-viscache" ) )
 		{
 			options.visCache = value( i, "-viscache" );

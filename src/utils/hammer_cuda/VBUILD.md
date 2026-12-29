@@ -121,12 +121,55 @@ a miss does not guarantee a successful write. If VVIS reports
 `could not publish rows`, the current result is still usable but
 the cache was not updated. Look in VVIS warnings or on stderr.
 
+## Optional fixed reflections for GMod VBSP
+
+Use `-fixedenv` **only with a vetted tool-only -game profile**. Remove it
+to use VBSP's ordinary material lookup. It does not select a cache mode.
+Some materials use a fixed reflection texture. VBSP can repeatedly
+open the same VMT to determine that it has no local cubemap to patch.
+For approved files, vbuild gives VBSP a private lowercase `patch` VMT
+that includes the original bytes under a temporary alias. The material
+system resolves the same definition; the raw cubemap scan no longer sees
+the fixed key on each brush side. VVIS and VRAD use their normal profiles.
+
+The profile author must ensure that these are the winning loose files
+in the real mount order. Only allow plain, flat LightmappedGeneric VMTs
+with a literal fixed reflection. No env_cubemap, dependencies, patches,
+conditional blocks or explicit cubemap assignments. Reserve the
+`materials/__vbuild_fixed` namespace. Verify the resulting PRT, geometry,
+embedded files and lit BSP against normal VBSP. Do not use this option
+with an installation directory, overlapping mounts or untrusted inputs.
+
+The profile contains just these three files and `vbuild-env.txt`:
+
+- `gameinfo.txt` with the profile itself first and other mounts absolute
+- `cfg/mount.cfg` with absolute paths
+- `bin/win64/game_shader_generic_garrysmod.dll`
+
+Use ASCII lines in vbuild-env.txt. The first four are the lowercase
+SHA-256 digest, one space, then the literal name: `vbsp.exe` for the
+selected executable, then the three paths above in order (forward
+slashes). Next is the absolute materials folder, without quotes. Then
+one line per approved material: lowercase SHA-256, one space and
+`folder/name` without extension (lowercase ASCII letters, digits,
+underscore and hyphen, up to 80 characters including the slash; no
+Windows device names). List 1 to 4,096 entries. All pinned files and
+the manifest must fit within 16 MiB each.
+A pin change fails the request; remove the flag until revalidated.
+Changed or missing materials are skipped individually. The JSON field
+`fixedenv` is the number selected (-1 if not prepared), **not** the number
+of surfaces. The field `fixedenvListed` gives the total listed.
+Before BSP publication, vbuild checks the pinned files and selected
+source VMTs again. It does not monitor other mounts or detect edits
+that have already been reverted. Keep all inputs stable.
+
 ## Scope and failure behavior
 
 Use trusted self-contained maps and tool paths. Use simple short map names
 without embedded dots. Paths must fit legacy ANSI tools. Instance references
 are not supported; even a textual func_instance match rejects a VMF.
-The driver stages the VMF and a matching .rad if present. No pointfile or PRT export.
+The driver stages the VMF, a matching .rad if present and, only for
+-fixedenv, the private VBSP profile. No pointfile or PRT export.
 Use ordinary tools for leak diagnostics. Missing assets can still be warnings;
 inspect the log and check your mounts.
 
@@ -158,7 +201,8 @@ matching portals, different portals and a failed normal VBSP.
 A separate case checks that a cache write warning is reported
 but the preceding miss is not a warning.
 
-For sidecar, corruption and early rejection
+In the same prompt, run `python check_fixedenv.py` for a synthetic
+profile test without any map. For sidecar, corruption and early rejection
 tests use a small, radius-free map that selects CUDA automatically:
 
     python check_sidecar.py BIN GAME FRESH_BSP PRT EXPECTED_VIS_BSP
