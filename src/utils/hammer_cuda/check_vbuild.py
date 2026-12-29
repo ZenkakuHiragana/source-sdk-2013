@@ -34,11 +34,20 @@ def main():
         bsp.write_bytes(b"original")
         expected = set(root.iterdir())
 
-        def run(*flags, status=0):
-            result = subprocess.run([*cmd, *flags, vmf.with_suffix("")], cwd=root,
+        def run(*flags, status=0, cache_state=None):
+            verbose = ["-verbose"] if cache_state else []
+            result = subprocess.run([*cmd, *verbose, *flags, vmf.with_suffix("")], cwd=root,
                                     capture_output=True, timeout=180)
             doc = json.loads(result.stdout)
             require(doc["exit"] == result.returncode == status, doc)
+            if cache_state:
+                # Observe selection independently for each run. Small CPU fixtures
+                # cannot demonstrate a cache hit; check_sidecar uses a GPU fixture.
+                selections = [line for line in result.stderr.splitlines()
+                              if line.startswith(b"[VVIS] CUDA auto:")]
+                gpu = bool(selections and b"trying GPU" in selections[-1])
+                expected_cache = cache_state if gpu else "unused"
+                require(doc["stages"][-2]["viscache"] == expected_cache, (selections, doc))
             return doc
 
         sidecar = vmf.with_suffix(".vviscache")
@@ -68,7 +77,7 @@ def main():
         require(lock.exists(), "removed another job's lock")
         lock.unlink()
         require(bsp.read_bytes() == b"original", "overwrote old BSP")
-        auto = run("-both", "-final", "-cuda_auto")
+        auto = run("-both", "-final", "-cuda_auto", cache_state="miss")
         require([s["name"] for s in auto["stages"][-3:]] == ["VBSP", "VVIS", "VRAD"], auto)
         miss = auto["stages"][-2]["viscache"]
         require(miss in ("miss", "unused") and sidecar.exists() == (miss == "miss"), auto)
@@ -76,7 +85,7 @@ def main():
             expected.add(sidecar)
         before = bsp.read_bytes()
         require(before.startswith(b"VBSP"), "expected BSP")
-        serial = run("-serial", "-verbose")["stages"]
+        serial = run("-serial", cache_state="hit")["stages"]
         require(len(serial) == 3 and serial[1]["viscache"] == ("hit" if miss == "miss" else "unused"),
                 serial)
         require(bsp.read_bytes() == before, "use a deterministic small fixture; BSP bytes differ")
@@ -85,11 +94,10 @@ def main():
         require(bsp.read_bytes() == before, "probe changed output")
         with tempfile.TemporaryDirectory(dir=root) as cache:
             for state in ("miss", "hit"):
-                row = run("-viscache", cache)
+                row = run("-viscache", cache, cache_state=state)
                 vis = [s for s in row["stages"] if s["name"] == "VVIS"][-1]
-                expected_state = state if miss == "miss" else "unused"
-                require(vis["viscache"] == expected_state, vis)
-                require((Path(cache) / "vvis-flow-v1.bin").exists() == (expected_state != "unused"), vis)
+                stored = (Path(cache) / "vvis-flow-v1.bin").exists()
+                require(stored == (vis["viscache"] != "unused"), vis)
                 require(bsp.read_bytes() == before, "cache changed output")
         vmf.write_bytes(b"broken")
         run("-serial", status=1)

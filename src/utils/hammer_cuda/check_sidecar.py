@@ -48,6 +48,9 @@ def main():
                             (b"could not publish rows" in output) == warn and
                             (b"proof retries" in output) == (outcome == "miss") and
                             bsp.read_bytes() == expected, (label, result.returncode, output[-600:]))
+                if warn:
+                    require(b"leaving unrecognized or linked sidecar untouched" in output,
+                            (label, output[-600:]))
                 print("PASS", label, outcome, flush=True)
 
         for flag in ("-viscache", "-viscachefile"):
@@ -76,15 +79,16 @@ def main():
             solve("corrupt row" if index == -1 else "corrupt protected header", "miss")
             solve("repaired", "hit")
         other = root / "other.vviscache"
-        other.hardlink_to(side)
+        os.link(side, other)
         with other.open("r+b") as f:
             f.seek(-1, 2)
             value = f.read(1)[0]
             f.seek(-1, 2)
             f.write(bytes([value ^ 1]))
-        saved = side.read_bytes()
+        saved = (side.read_bytes(), side.stat().st_mtime_ns)
         solve("linked miss", "miss", path=other, warn=True)
-        require(other.samefile(side) and side.read_bytes() == saved, "modified a linked file")
+        require(other.samefile(side) and (side.read_bytes(), side.stat().st_mtime_ns) == saved,
+                "modified a linked file")
         other.unlink()
         other.write_bytes(b"not ours")
         solve("unrelated file", "miss", path=other, warn=True)
