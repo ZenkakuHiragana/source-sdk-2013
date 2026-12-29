@@ -769,6 +769,24 @@ A sky or transfer cache miss is safe in normal use but does not pass this test.
 python src\utils\hammer_cuda\check_map.py --only vrad --final-sky --transfers --leaf --reuse --bin game\bin\x64 --game PATH_TO_MOD PATH_TO_MAP.bsp NEW_OUTPUT_DIR
 ```
 
+### Test a scout collision
+
+From an x64 developer prompt in `src\utils\hammer_cuda`, with
+`BIN` set to the absolute path of a private directory
+containing the built `hammer_cuda.dll`, run:
+
+```bat
+cl /nologo /O2 /std:c++17 /EHsc /MD check_flow.cpp ^
+  /Fo"%BIN%\check_flow.obj" /Fe"%BIN%\check_flow.exe"
+"%BIN%\check_flow.exe"
+```
+
+Expect `PortalFlow fork: both orders matched.` and exit code
+0. Two routes through one window compete for a scout ticket.
+The test checks that the solver restarts within the same
+batch and the first root sees both routes' exits but not the
+third exit, in either order.
+
 ## How VVIS advances the search
 
 VVIS works through a group of tiles before the host reads the queue
@@ -786,6 +804,16 @@ within the group. In the current implementation (`steps` in `flow.cu`),
 but increases kernel launches. Small tiles cannot use the whole fixed
 grid, and any launches left after a stop still run as no-ops.
 
+Scouts take a whole wave at a time. During the exhaustive
+search, a wider tile puts more paths in reach of the same
+duplicate check. The single-root limit is the queue capacity
+divided by 32, rounded down. With multiple roots the solver
+budgets a third of the free space per tile, but never less
+than twice the single-root limit or more than eight times
+that limit. This changes which paths meet, not the memory
+limit or the overflow checks. The lookup uses both ordered
+polygons, but a matching key is never enough to skip a path.
+
 In `geometry.cuh`, `separate` constructs a plane through an edge of one
 polygon and a vertex of another. When checking the other vertices
 against that plane, it skips the two endpoints of the defining edge
@@ -800,13 +828,17 @@ produced a candidate for it.
 
 ## Failure handling
 
-When the queue holds at least 12 states per directed portal, VVIS
-can scout before the full search. It uses 128 tickets per source and
-entry, selected by a fingerprint of the clipped aperture, not by arrival
-order alone. A ticket is not a proof. Only a successful clip can set
-a bit. If even one continuation lost its ticket to a collision, restart
-an exhaustive search from all its roots, retaining witnesses and bits
-but never partial coverage entries. Otherwise the first pass was itself
+When the queue holds at least 12 states per directed portal,
+VVIS can scout before the full search. It uses 128 tickets
+per source and entry. To select a ticket, it groups the
+clipped aperture's corners into 64-unit grid cells. Repeated
+corners in one cell count only once. The grid favors
+different openings over near-duplicates. It never changes a
+vertex used for clipping. A ticket is not a proof. Only a
+successful clip can set a bit. If even one continuation lost
+its ticket to a collision, restart an exhaustive search from
+all its roots, retaining witnesses and bits but never partial
+coverage entries. Otherwise the first pass was itself
 exhaustive. The same ordered proof is required in both cases.
 
 During the exhaustive restart (or if scouting is unavailable), even

@@ -99,39 +99,49 @@ DEV bool covers(const State &s, const U *mask, int words, const Shape &source, c
 
 // Just an index hint. A collision can cost an opportunity, never a bit:
 // the actual test compares both polygons and the entire candidate mask.
-DEV U windowSlot(const Shape &pass, int slots)
+DEV U windowKey(const State &s)
 {
+	// Hash both ordered polygons together. On axis-aligned rectangles
+	// a simple XOR of coordinates can cancel every corner in pairs.
+	static_assert(FIXED <= 16, "Half a warp per polygon");
+	const Shape &poly = lane() < 16 ? s.src : s.pass;
+	int k = lane() & 15;
 	U h = 0;
-	if (pass.n <= FIXED && lane() < pass.n)
+	if (poly.n <= FIXED && k < poly.n)
 	{
-		const V &v = pass.v[lane()];
-		h = (__float_as_uint(v.x) + 33u * __float_as_uint(v.y)) ^ __float_as_uint(v.z);
-	}
-	// Inline shapes have at most 12 vertices, all in the low half-warp.
-	for (int stride = 1; stride < 16; stride *= 2)
-		h ^= __shfl_xor_sync(ALL, h, stride);
-	h = __shfl_sync(ALL, h, 0);
-	h ^= h >> 16;
-	h *= 0x85ebca6bu;
-	h ^= h >> 13;
-	return __umulhi(h, U(slots));
-}
-
-// Fingerprint the clipped aperture in registers. This need not be
-// collision-free: a collision can only force the exhaustive pass.
-DEV U scoutSlot(Poly pass)
-{
-	U h = 0;
-	if (lane() < pass.n)
-	{
-		V v = pass.v;
+		V v = poly.v[k];
 		h = __float_as_uint(v.x) + 33u * __float_as_uint(v.y) + 1089u * __float_as_uint(v.z);
-		h ^= h >> 16;
-		h *= 0x85ebca6bu + 2u * lane();
+		h = (h ^ (h >> 16)) * (0x85ebca6bu + 2u * lane());
 	}
 	for (int stride = 1; stride < 32; stride *= 2)
 		h ^= __shfl_xor_sync(ALL, h, stride);
-	return __umulhi(h * 0x9e3779b9u, U(32 * SCOUT_WORDS));
+	return h;
+}
+
+// Scouting only. Bin corners in 64-unit cells to give different
+// openings priority over many nearly identical paths. Bound even
+// non-finite coordinates before converting to a signed integer.
+DEV U scoutCell(float x)
+{
+	return U(__float2int_rn(fmaxf(-32768.f, fminf(x * (1.f / 64), 32768.f))));
+}
+
+// Two bits per cell. Union ignores vertex order and repeated cells.
+// Neither the grid nor the ticket decides visibility. A collision
+// defers work to the exhaustive pass with original, unsnapped vertices.
+DEV U scoutSlot(Poly pass)
+{
+	U cells = 0;
+	if (lane() < pass.n)
+	{
+		U x = scoutCell(pass.v.x), y = scoutCell(pass.v.y), z = scoutCell(pass.v.z);
+		U h = x * 0x9e3779b9u + y * 0x85ebca6bu + z * 0xc2b2ae35u;
+		h = (h ^ (h >> 16)) * 0x85ebca6bu;
+		cells = (1u << (h >> 27)) | (1u << (h & 31));
+	}
+	for (int stride = 1; stride < 32; stride *= 2)
+		cells |= __shfl_xor_sync(ALL, cells, stride);
+	return __umulhi((cells ^ (cells >> 16)) * 0x9e3779b9u, U(32 * SCOUT_WORDS));
 }
 
 // A hint must name a state in this tile, or the immediately preceding
@@ -149,7 +159,7 @@ DEV bool covered(Map m, Queue q, Wave wave, int i, const U *mask)
 {
 	const State &s = wave.nodes[i];
 	U salt = U(s.row * m.n + s.prev) * 0x9e3779b9u;
-	U key = (windowSlot(s.pass, 0x7fffffff) ^ salt) * 0x85ebca6bu;
+	U key = (windowKey(s) ^ salt) * 0x85ebca6bu;
 	key ^= key >> 16;
 	int index = __umulhi(key, U(q.slots));
 	Stamp *slot = q.examples + index + (q.epoch & 1u) * q.slots;
@@ -379,9 +389,16 @@ __global__ void advance(Map m, Queue q, Wave base, const Cursor *c)
 		traceJob(m, q, in, out, q.jobs[idx], tmp[threadIdx.x / 32]);
 }
 
+// Equal bounds give scouts a whole wave and single-root retries their
+// original narrow tile. Only multi-root exhaustive passes vary the width.
+struct TileLimits
+{
+	int lower, upper;
+};
+
 // One thread, ordered after every writer. take == 0 means this pass is
 // finished; take < 0 invalidates the whole attempt. Both are sticky.
-__global__ void turn(Cursor *c, int cap, int tile, int jobCap, int linkCap)
+__global__ void turn(Cursor *c, int cap, TileLimits limit, int jobCap, int linkCap)
 {
 	if (c->take <= 0)
 		return;
@@ -412,6 +429,12 @@ __global__ void turn(Cursor *c, int cap, int tile, int jobCap, int linkCap)
 	}
 	c->prior = c->top;
 	c->peak = max(c->peak, active + pending);
+	// A broad frontier lets more equivalent paths meet in the same
+	// expansion. Throttle it as the two retained prefixes grow. This
+	// is a scheduling hint, not a bound on the number of children:
+	// keep the overflow checks and retry even for the narrowest tile.
+	const int freeStates = cap - active - pending;
+	const int tile = min(limit.upper, max(limit.lower, freeStates / 3));
 	c->take = min(active, tile);
 	c->waiting = active - c->take;
 	c->pending = pending;
@@ -565,7 +588,7 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	std::vector<U> results(size_t(width) * w);
 	std::vector<int> proofs(size_t(width) * n);
 	std::vector<Link> history;
-	const int tile = std::max(1, cap / 32);
+	const int singleTile = cap / 32; // cap >= 4096
 	int begin = 0, batch = width;
 	int printAt = 0;
 	// Bit i means the CPU has already proved rank begin+i. Never tighten
@@ -596,7 +619,11 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 		{
 			// Scouts always consume a whole wave. A withheld child forces
 			// a complete second pass, retaining proofs but no coverage hints.
-			const int limit = q.scouts ? cap : (batch == 1 ? tile : 2 * tile);
+			TileLimits limit = {2 * singleTile, 8 * singleTile};
+			if (q.scouts)
+				limit = {cap, cap};
+			else if (batch == 1)
+				limit = {singleTile, singleTile};
 			state.top = state.waiting = state.pending = 0;
 			state.dst = cap;
 			state.prior = -1;
@@ -710,7 +737,7 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 		}
 		// A tiled stack peak understates breadth. Leave headroom for
 		// the next group instead of immediately undoing a capacity split.
-		else if (batch < width && (batch != 1 || peak <= tile) && peak < cap / 8 && c.links < linkCap / 3)
+		else if (batch < width && (batch != 1 || peak <= singleTile) && peak < cap / 8 && c.links < linkCap / 3)
 			batch = std::min(width, batch * 2);
 	}
 	if (progress)
