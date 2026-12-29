@@ -1,4 +1,5 @@
 #include "sky.h"
+#include "sky_ceiling.h"
 #include "sse_rcp.cuh"
 #include <cuda_runtime.h>
 #include <cub/device/device_radix_sort.cuh>
@@ -94,6 +95,7 @@ struct Tables
 	Lengths sky;
 	SkyOrder order;
 	unsigned rcp[sse_rcp::Seeds];
+	SkyCeiling ceiling;
 };
 
 __device__ inline float reciprocal(float a, const Tables *t)
@@ -106,6 +108,14 @@ __device__ inline bool invalid(float v)
 }
 
 struct Pending { int index; float lo, hi; };
+
+__device__ inline bool insideTriangle(int4 a0, int4 b0, float x, float y)
+{
+	const float eps = 1.0e-10f;
+	float a = (__int_as_float(a0.y)*x + __int_as_float(a0.z)*y) + __int_as_float(a0.w);
+	float b = (__int_as_float(b0.x)*x + __int_as_float(b0.y)*y) + __int_as_float(b0.z);
+	return a >= eps && b >= eps && b+a <= 1.f;
+}
 
 // WholePoint consumes a preloaded record. Unbounded trees, vertices
 // and direct lights keep the checked traversal and lazy field loads.
@@ -140,9 +150,7 @@ __device__ inline void hitTriangle(const DeviceTriangle &tri, Vec start, Vec dir
 		x = axis(start,c0) + t * axis(dir,c0);
 		y = axis(start,c1) + t * axis(dir,c1);
 	}
-	float a = (__int_as_float(a0.y)*x + __int_as_float(a0.z)*y) + __int_as_float(a0.w);
-	float b = (__int_as_float(b0.x)*x + __int_as_float(b0.y)*y) + __int_as_float(b0.z);
-	if (a0.x != skip && a >= eps && b >= eps && b+a <= 1.f)
+	if (a0.x != skip && insideTriangle(a0,b0,x,y))
 	{
 		distance = t;
 		id = a0.x;
@@ -188,7 +196,52 @@ __device__ inline bool voted(unsigned wave, unsigned mask, bool value)
 	return (__ballot_sync(wave, value) & mask) != 0;
 }
 
-template<bool Vertex=false, bool Segment=false, bool Bounded=false>
+__device__ inline bool inRoom(const SkyCeiling &c, Vec p)
+{
+	return p.x >= c.mins.x && p.x <= c.maxs.x && p.y >= c.mins.y && p.y <= c.maxs.y &&
+	       p.z >= c.mins.z && p.z <= c.maxs.z;
+}
+
+// A sky triangle alone is not proof: it may be stored in a leaf
+// this packet will never visit. Use the walk's rounded split time
+// for reachability, and hitTriangle's division for the actual hit.
+__device__ inline bool throughCeiling(const Data &s, Vec start, Vec dir, Vec inv, float lo, float hi)
+{
+	const SkyCeiling &c = s.math->ceiling;
+	float dz = c.height - start.z;
+	float split = dz * inv.z;
+	float t = dz / dir.z;
+	float limit = fmaxf(split,t);
+	// Rounded coordinates are monotone in time. The whole prefix
+	// through both events stays inside the certified empty box.
+	if (!(dir.z > 1.e-10f && inv.z > 0 && lo <= split && split <= hi &&
+	      t > 1.e-10f && limit <= 4096 && inRoom(c,start) && inRoom(c,add(start,mul(dir,limit)))))
+		return false;
+
+	Vec p = add(start,mul(dir,t));
+	// Wrapping an edge bin is safe: even a wrong hint has to pass
+	// both tests below. In particular, no leaf is inferred from x,y.
+	int x = int((p.x-c.mins.x)*c.scale) & (SkyCeiling::Side-1);
+	int y = int((p.y-c.mins.y)*c.scale) & (SkyCeiling::Side-1);
+	int slot = c.cells[y][x];
+	if (!slot)
+		return false;
+	const SkyCeiling::Portal &w = c.portals[slot];
+	// The leaf interval contains split, so this lane votes for the
+	// path to the leaf at every ancestor. A preceding leaf has hi
+	// <= split in this lane. Early packet termination there requires
+	// an even closer hit, which can itself only be sky.
+	float l = (w.left-start.x)*inv.x, r = (w.right-start.x)*inv.x;
+	float b = (w.bottom-start.y)*inv.y, u = (w.top-start.y)*inv.y;
+	if (!(fminf(l,r) <= split && split <= fmaxf(l,r) && fminf(b,u) <= split && split <= fmaxf(b,u)))
+		return false;
+	// Both references have normal +Z and project onto X,Y. Later
+	// hits can only lower the hit distance, still inside the box.
+	const DeviceTriangle &a = s.triangles[w.first], &d = s.triangles[w.second];
+	return insideTriangle(a.first,a.second,p.x,p.y) || insideTriangle(d.first,d.second,p.x,p.y);
+}
+
+template<bool Vertex=false, bool Segment=false, bool Bounded=false, bool Ceiling=false>
 __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec start, Vec dir,
                            float length, int signs, int allowFlags, int skip=-1)
 {
@@ -204,6 +257,15 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 	}
 	if (!keepPacket<Vertex>(wave, anyLane<Vertex>(mask, lo <= hi)))
 		return 1;
+	if constexpr (Ceiling)
+	{
+		static_assert(Bounded && !Vertex && !Segment, "ambient sky only");
+		// Keep all four lanes in the original walk if even one needs it.
+		// Retry checks have already run; the bounded walk cannot overflow.
+		bool clear = throughCeiling(s,start,dir,inv,lo,hi);
+		if (!keepPacket<false>(wave, __any_sync(mask,!clear)))
+			return 1;
+	}
 	Pending stack[Depth];
 	int top = 0, current = 0, hit = -1;
 	float closest = 1.e23f;
@@ -314,7 +376,7 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 	return hit == -1 || !(closest < length) || (hit & allowFlags);
 }
 
-template<bool Vertex=false, bool Bounded=false>
+template<bool Vertex=false, bool Bounded=false, bool Ceiling=false>
 __device__ int trace(unsigned wave, const Data &s, unsigned mask, Vec start, Vec delta, float &invNorm,
 						int skip=-1, const Lengths *disc=nullptr)
 {
@@ -331,7 +393,7 @@ __device__ int trace(unsigned wave, const Data &s, unsigned mask, Vec start, Vec
 	bool bad = signs != first || invalid(dir.x) || invalid(dir.y) || invalid(dir.z);
 	if (!keepPacket<Vertex>(wave, !anyLane<Vertex>(mask, bad)))
 		return Retry;
-	return walk<Vertex,false,Bounded>(s,wave,mask,start,dir,scale.length,signs,s.skyFlag,skip);
+	return walk<Vertex,false,Bounded,Ceiling>(s,wave,mask,start,dir,scale.length,signs,s.skyFlag,skip);
 }
 
 // The static-prop caller duplicates one position/normal into all four
@@ -445,7 +507,7 @@ __global__ void faceVisibility(Data s, const FaceRay *input, int count, unsigned
 // A disc direction has its own length, and the CPU has already
 // accepted the quartet for the entire sun. Only ambient sky tests
 // per-direction normals. Both use the ordinary length for recursion.
-template<bool Sun, bool Bounded=false>
+template<bool Sun, bool Bounded=false, bool Ceiling=false>
 __global__ void visibility(Data s, const Probe *input, int count, int stride, unsigned char *output,
 						   const Solar *disc)
 {
@@ -477,7 +539,7 @@ __global__ void visibility(Data s, const Probe *input, int count, int stride, un
 		{
 			Vec sky = p.skyOrigin[lane];
 			Vec end = add(mul(mul(delta,invNorm),s.length),sky);
-			int skySees = trace<false,Bounded>(wave, s, mask, sky, sub(end,sky), invNorm);
+			int skySees = trace<false,Bounded,Ceiling>(wave, s, mask, sky, sub(end,sky), invNorm);
 			sees = skySees == Retry ? Retry : (sees & skySees);
 		}
 		unsigned bits = __ballot_sync(mask, sees != 0);
@@ -573,6 +635,7 @@ struct Context
 	// proof but are bundled here to leave other kernels unchanged. Only
 	// segments read one additional triangle ahead within the same leaf.
 	bool shortTree = false;
+	bool hasCeiling = false;
 	bool vertices = false;
 	bool direct = false; // borrows Data, owns lanes and optional disc table
 	const Solar *disc = nullptr;
@@ -615,6 +678,7 @@ struct Context
 		tables.order.init(!origins && !vertices ? s.directions : nullptr);
 		int budget = s.nNodes;
 		shortTree = !vertices && s.nodes && fitsStack(s, 0, 0, budget);
+		hasCeiling = shortTree && !origins && tables.ceiling.build(s);
 		data.mins=s.mins;
 		data.maxs=s.maxs;
 		data.length=s.length;
@@ -743,7 +807,9 @@ struct Context
 			int stride = (count+7)&~7;
 			auto probes = reinterpret_cast<const Probe *>(lane.in);
 			int blocks = (Directions*stride*4+127)/128;
-			if (shortTree)
+			if (hasCeiling)
+				visibility<false,true,true><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,nullptr);
+			else if (shortTree)
 				visibility<false,true><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,nullptr);
 			else
 				visibility<false,false><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,nullptr);

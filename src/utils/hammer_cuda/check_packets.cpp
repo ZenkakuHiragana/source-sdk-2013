@@ -368,6 +368,78 @@ bool ParkedSky(const SkyAPI &api)
 	return true;
 }
 
+// The first ray misses the scene. In the sky room, a roof at z=8
+// covers only part of the right leaf; a wall at z=32 sits behind it.
+// The left leaf has no roof but shares one lookup bin with the right.
+// Then put an opaque triangle at z=4 to invalidate the empty room.
+bool Ceiling(const SkyAPI &api)
+{
+	Node nodes[3] = {};
+	nodes[0].children = 1 << 2;
+	nodes[0].split = .125f;
+	nodes[1].children = 3;
+	nodes[1].count = 1;
+	nodes[2].children = (1 << 2) | 3;
+	nodes[2].count = 2;
+	const Triangle triangles[] = {
+		{{0,0,1}, 32, 7, {0,0,.25f,0,0,.25f}, 0,1,0,0},
+		{{0,0,1},  8, 8, {.03125f,0,0,0,.0625f,.25f}, 0,1,0,0},
+		{{0,0,1},  4, 7, {0,0,.25f,0,0,.25f}, 0,1,0,0}
+	};
+	const int indices[] = {0,1,0,2};
+	Vec dirs[Directions] = {};
+	for (Vec &d : dirs)
+		d.z = -1;
+	Scene s = {{-64,-64,0}, {64,64,128}, 64, .001f, 8, dirs, 3, 4, 2, nodes, indices, triangles};
+	Probe probes[3] = {};
+	for (int i = 0; i < 3; ++i)
+	{
+		probes[i].recurse = 1;
+		for (int j = 0; j < 4; ++j)
+		{
+			probes[i].position[j].x = 128;
+			probes[i].normal[j].z = 1;
+			// Probe 1: odd lanes fall exactly on the excluded b=0
+			// edge. Probe 2: the roof would pass, but is never tested.
+			probes[i].skyOrigin[j] = {i == 2 ? .0625f : 1.f, i == 1 && (j & 1) ? -4.f : 0.f, 1};
+		}
+	}
+
+	for (int wall : {0,1})
+	{
+		s.nTriangles = 2 + wall;
+		s.nIndices = 3 + wall;
+		nodes[2].count = 2 + wall;
+		void *ctx = api.create(&s);
+		if (!ctx)
+		{
+			std::fprintf(stderr, "Ceiling setup failed (wall=%d).\n", wall);
+			return false;
+		}
+		unsigned char out[3*Directions];
+		std::memset(out, 0xff, sizeof(out));
+		bool ok = api.trace(ctx, probes, 3, out) != 0;
+		Stats stats = {};
+		if (!api.destroy(ctx,&stats) || !ok || stats.packets != 3)
+		{
+			std::fprintf(stderr, "Ceiling trace or teardown failed (wall=%d).\n", wall);
+			return false;
+		}
+		const int expected[] = {15, 5, 0};
+		for (int i = 0; i < 3*Directions; ++i)
+		{
+			int want = wall ? 0 : expected[i/Directions];
+			if (out[i] != want)
+			{
+				std::fprintf(stderr, "Ceiling wall=%d probe=%d direction=%d expected=%d got=%d.\n",
+				             wall, i/Directions, i%Directions, want, int(out[i]));
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 bool Ambient(HMODULE dll, const Scene &scene, const SkyAPI &api, unsigned char deepRayExpected)
 {
 	const unsigned char answers[] = {deepRayExpected, 0, 15, 15, 0, deepRayExpected, 10, Skipped};
@@ -481,7 +553,7 @@ int main()
 	if (!ok)
 		std::fprintf(stderr,"Leaf order test failed.\n");
 	else
-		ok = ParkedSky(api);
+		ok = ParkedSky(api) && Ceiling(api);
 	FreeLibrary(dll);
 	if (!ok)
 		return 1;
@@ -490,5 +562,6 @@ int main()
 	std::puts("Large segment masks passed: 163840 packets.");
 	std::puts("Depth 24 and 25 passed: 2145 segments, 375 sky, 561 local and 561 sun packets per tree.");
 	std::puts("Stopped sky packets stayed at their last leaf: primary and recursive masks passed.");
+	std::puts("Sky ceiling passed: clear, edge, unvisited leaf and nearer wall.");
 	return 0;
 }
