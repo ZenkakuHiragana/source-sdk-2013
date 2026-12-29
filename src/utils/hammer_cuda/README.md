@@ -5,6 +5,10 @@ use their CPU paths. No engine, BSP format or Hammer changes are required.
 
 ## Build and run
 
+[Part 1](PART1.md) covers the clean Windows build and acceptance
+checks. It also documents the early-PRT protocol for developers;
+the local benchmark driver itself is not included.
+
 1. Build the SDK's Release x64 VVIS and VRAD DLLs and launchers as usual.
    Use a private SDK checkout/output directory if you already have tools in
    `game/bin/x64`: the SDK post-build step publishes there.
@@ -460,6 +464,10 @@ start the LDR leaf intersection work before the bounces. Look for
 `Leaf lead: matched` to see how many rays were actually used. It checks
 the scene again after the workers join, verifies each group of origins,
 and traces missing or mismatched samples at normal shading time.
+If reserving the ambient snapshot would leave less than five times
+the committed transfer storage available, VRAD postpones ambient work
+(`preserving transfer budget`). Other allocations can still change
+the available memory before publication.
 No sidecar or shared disk cache is created.
 
 Different inputs, insufficient memory, an older launcher or a loaded
@@ -624,7 +632,12 @@ It also checks all 16 local masks, changed endpoints and origins,
 emitter bounds, mixed-size records and storage exhaustion.
 It compares scalar and batched trees when the candidate spacing changes, checks
 leaf surface and flag order, and rejects changed sample positions, changed scenes,
-partial saves, disabled sharing and short buffers.
+partial saves, disabled sharing and short buffers. It also checks that
+speculative hits are not published directly, that shading replaces
+mismatched samples, and that the transfer directory rejects invalid
+counts, missing rows and duplicates before installing pointers.
+The memory tests cover the exact budget boundary with and without an
+earlier ambient snapshot. See [Part 1](PART1.md) for the winding test.
 
 ```bat
 cl /nologo /O2 /EHsc /MT /DWIN32 /DWIN64 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /DNDEBUG /DVRAD /DPROTECTED_THINGS_DISABLE /D_CRT_SECURE_NO_WARNINGS /I. /I..\vrad /I..\common /I..\..\common /I..\..\public /I..\..\public\tier0 /I..\..\public\tier1 check_pair.cpp /Fo"%BIN%\pair.obj" /Fe:"%BIN%\pair.exe" /link /libpath:..\..\lib\public\x64 raytrace.lib mathlib.lib tier1.lib tier0.lib vstdlib.lib user32.lib advapi32.lib /OPT:REF && "%BIN%\pair.exe"
@@ -697,6 +710,9 @@ In the depth-24 group (after the large segment test), expect 65
 group expect 65 `segments<false>` and 8 `visibility<false,false>`.
 Sunlight remains `visibility<true,false>` in both groups. Output masks
 alone cannot detect a silent fallback to checked kernels at depth 24.
+The final `LeafOrder` test (one node, identified as group 1 in our
+local profiler) adds 22 `segments<true>` and two
+`visibility<false,true>` launches, with no sunlight launches.
 
 The following checks both LDR and HDR in a new directory. Add
 `--final-sky` to check sky visibility too on a map with ambient sky light.
@@ -775,6 +791,12 @@ polygon and a vertex of another. When checking the other vertices
 against that plane, it skips the two endpoints of the defining edge
 and the defining vertex. It preserves the original order of the
 remaining vertices and applies the clipping planes in the same order.
+
+When proving multiple roots at once, a retry may leave later proofs
+intact. Only already proved rows may be held. Restore those rows in
+rank order before committing a contiguous prefix. An unproved row
+contributes no bits to any later proof, even if a previous attempt
+produced a candidate for it.
 
 ## Failure handling
 
