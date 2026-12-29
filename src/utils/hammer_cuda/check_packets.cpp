@@ -194,16 +194,21 @@ bool Direct(HMODULE dll, void *parent, Destroy destroy, unsigned char deepRayExp
 	return ok;
 }
 
+struct SkyAPI
+{
+	Create create;
+	Trace trace;
+	Destroy destroy;
+};
+
 // One leaf, starting at a nonzero index. For count==0 the offset is
 // exactly one past the allocation. The other cases put the only blocker
 // first, last, or in the middle of repeated misses.
-bool LeafOrder(HMODULE dll, Scene scene, Destroy destroy)
+bool LeafOrder(HMODULE dll, Scene scene, const SkyAPI &api)
 {
 	auto create = reinterpret_cast<CreateSegments>(GetProcAddress(dll, "CreateSegmentsV1"));
 	auto trace = reinterpret_cast<TraceSegments>(GetProcAddress(dll, "TraceSegmentsV1"));
-	auto createSky = reinterpret_cast<Create>(GetProcAddress(dll, "CreateSkyV1"));
-	auto traceSky = reinterpret_cast<Trace>(GetProcAddress(dll, "TraceSkyV2"));
-	if (!create || !trace || !createSky || !traceSky)
+	if (!create || !trace)
 		return false;
 
 	Node leaf = {};
@@ -241,7 +246,7 @@ bool LeafOrder(HMODULE dll, Scene scene, Destroy destroy)
 			unsigned char out[] = {0xff,0xfe};
 			bool ok = trace(ctx,&packet,1,out) && out[0] == (where < 0 ? 15 : 5) && out[1] == 0xfe;
 			Stats stats = {};
-			if (!destroy(ctx,&stats) || !ok || stats.packets != 1)
+			if (!api.destroy(ctx,&stats) || !ok || stats.packets != 1)
 			{
 				std::fprintf(stderr,"Leaf count=%d hit=%d mask=%u.\n",count,where,out[0]);
 				return false;
@@ -262,7 +267,7 @@ bool LeafOrder(HMODULE dll, Scene scene, Destroy destroy)
 	{
 		order[1] = first;
 		order[3] = 2-first;
-		void *ctx = createSky(&scene);
+		void *ctx = api.create(&scene);
 		if (!ctx)
 		{
 			std::fprintf(stderr,"CreateSkyV1 failed for first=%d.\n",first);
@@ -270,7 +275,7 @@ bool LeafOrder(HMODULE dll, Scene scene, Destroy destroy)
 		}
 		unsigned char out[Directions+1];
 		std::memset(out,0xff,sizeof(out));
-		bool ok = traceSky(ctx,&probe,1,out) != 0;
+		bool ok = api.trace(ctx,&probe,1,out) != 0;
 		if (!ok)
 			std::fprintf(stderr,"TraceSkyV2 failed for first=%d.\n", first);
 		for (int i=0; i<=Directions && ok; ++i)
@@ -283,7 +288,7 @@ bool LeafOrder(HMODULE dll, Scene scene, Destroy destroy)
 			}
 		}
 		Stats stats = {};
-		if (!destroy(ctx,&stats) || stats.packets != 1)
+		if (!api.destroy(ctx,&stats) || stats.packets != 1)
 		{
 			std::fprintf(stderr,"Sky teardown/count failed for first=%d.\n",first);
 			return false;
@@ -294,22 +299,86 @@ bool LeafOrder(HMODULE dll, Scene scene, Destroy destroy)
 	return true;
 }
 
-bool Ambient(HMODULE dll, const Scene &scene, Destroy destroy, unsigned char deepRayExpected)
+// All but three directions go straight through a nearby sky triangle.
+// The oblique packet necessarily shares a warp with straight packets.
+// It misses that triangle and still has two more leaves to visit.
+bool ParkedSky(const SkyAPI &api)
 {
-	auto create = reinterpret_cast<Create>(GetProcAddress(dll, "CreateSkyV1"));
-	auto trace = reinterpret_cast<Trace>(GetProcAddress(dll, "TraceSkyV2"));
-	if (!create || !trace)
+	Node nodes[5] = {};
+	nodes[0].children = 1 << 2;
+	nodes[0].split = 8;
+	nodes[1].children = 3;
+	nodes[1].count = 1;
+	nodes[2].children = 3 << 2;
+	nodes[2].split = 16;
+	nodes[3].children = 3; // Empty. Forces another outer iteration.
+	nodes[4].children = (1 << 2) | 3;
+	nodes[4].count = 1;
+	// As in Segments, the last leaf deliberately lists a nearer wall.
+	// A straight packet that resumes after stopping at x=4 will hit it.
+	const Triangle triangles[] = {
+		{{1,0,0}, 4, 8, {0.5f,0,0.25f,0,0.25f,0.25f}, 1,2,0,0},
+		{{1,0,0}, 1, 7, {0.25f,0,0.25f,0,0.25f,0.25f}, 1,2,0,0}
+	};
+	const int indices[] = {0,1};
+	Vec dirs[Directions] = {};
+	for (Vec &d : dirs)
+		d.x = -1;
+	dirs[0] = {-0.8f,-0.6f,0}; // At x=4, y=3: miss. At x=1, y=0.75: hit.
+	dirs[1].x = -0.5f; // Outside the length table.
+	dirs[2].x = 1;     // Back-facing.
+	Scene scene = {{-2,-32,-2}, {64,32,2}, 32, 0.001f, 8, dirs, 5, 2, 2, nodes, indices, triangles};
+	Probe probes[2] = {};
+	// In the second probe only the recursive trace starts at the origin.
+	probes[1].recurse = 1;
+	for (int lane = 0; lane < 4; ++lane)
+	{
+		probes[0].normal[lane].x = probes[1].normal[lane].x = 1;
+		probes[1].position[lane].x = 25;
+	}
+	void *ctx = api.create(&scene);
+	if (!ctx)
+	{
+		std::fprintf(stderr,"Parked sky: CreateSkyV1 failed.\n");
 		return false;
+	}
+	unsigned char out[2 * Directions + 1];
+	std::memset(out, 0xff, sizeof(out));
+	int traced = api.trace(ctx, probes, 2, out);
+	Stats stats = {};
+	int released = api.destroy(ctx, &stats);
+	if (!traced || !released || stats.packets != 2 || out[2 * Directions] != 0xff)
+	{
+		std::fprintf(stderr,"Parked sky: trace=%d destroy=%d packets=%llu/2 guard=%02x/ff.\n",
+			traced, released, stats.packets, unsigned(out[2 * Directions]));
+		return false;
+	}
+	const int expected[] = {0, Retry, Skipped};
+	for (int i = 0; i < 2 * Directions; ++i)
+	{
+		int j = i % Directions;
+		int want = j < 3 ? expected[j] : 15;
+		if (out[i] != want)
+		{
+			std::fprintf(stderr,"Parked sky probe %d direction %d expected %d, got %d.\n",
+				i / Directions, j, want, int(out[i]));
+			return false;
+		}
+	}
+	return true;
+}
 
+bool Ambient(HMODULE dll, const Scene &scene, const SkyAPI &api, unsigned char deepRayExpected)
+{
 	const unsigned char answers[] = {deepRayExpected, 0, 15, 15, 0, deepRayExpected, 10, Skipped};
-	void *ctx = create(&scene);
+	void *ctx = api.create(&scene);
 	if (!ctx)
 		return false;
-	bool ok = Direct(dll,ctx,destroy,deepRayExpected);
+	bool ok = Direct(dll,ctx,api.destroy,deepRayExpected);
 	if (!ok)
 	{
 		Stats stats = {};
-		destroy(ctx,&stats);
+		api.destroy(ctx,&stats);
 		return false;
 	}
 	for (int n : {7, 8, 9, 31, 32, 33, 127, 128})
@@ -331,7 +400,7 @@ bool Ambient(HMODULE dll, const Scene &scene, Destroy destroy, unsigned char dee
 				p.skyOrigin[r].x = k == 5 ? 0.5f : 21.f;
 			}
 		}
-		ok = trace(ctx, probes, n, out) && out[n * Directions] == 0xff;
+		ok = api.trace(ctx, probes, n, out) && out[n * Directions] == 0xff;
 		for (int j = 0; j < n * Directions && ok; ++j)
 		{
 			int expected = (j & 1) ? Skipped : answers[(j / Directions + n) % 8];
@@ -345,7 +414,7 @@ bool Ambient(HMODULE dll, const Scene &scene, Destroy destroy, unsigned char dee
 			break;
 	}
 	Stats stats = {};
-	return destroy(ctx, &stats) && ok && stats.packets == 375;
+	return api.destroy(ctx, &stats) && ok && stats.packets == 375;
 }
 } // namespace
 
@@ -354,7 +423,17 @@ int main()
 	HMODULE dll = hammer_cuda::LoadCompanion();
 	if (!dll)
 		return 1;
-	auto destroy = reinterpret_cast<sky::Destroy>(GetProcAddress(dll, "DestroySkyV1"));
+	const SkyAPI api = {
+		reinterpret_cast<sky::Create>(GetProcAddress(dll, "CreateSkyV1")),
+		reinterpret_cast<sky::Trace>(GetProcAddress(dll, "TraceSkyV2")),
+		reinterpret_cast<sky::Destroy>(GetProcAddress(dll, "DestroySkyV1"))
+	};
+	if (!api.create || !api.trace || !api.destroy)
+	{
+		std::fprintf(stderr,"Missing sky packet exports.\n");
+		FreeLibrary(dll);
+		return 1;
+	}
 	// The near child keeps splitting, the far child is a leaf. Enter
 	// from x=0.5 to exhaust Depth=24, x=1.5 to use exactly 24 slots.
 	sky::Node nodes[51] = {};
@@ -375,8 +454,8 @@ int main()
 	for (int j = 0; j < sky::Directions; ++j)
 		dirs[j].x = (j & 1) ? 1.f : -1.f;
 	sky::Scene scene = {{-2, -2, -2}, {36, 2, 2}, 32, 0.001f, 8, dirs, 51, 1, 1, nodes, &index, &triangle};
-	bool ok = destroy && Segments(dll, scene, destroy, sky::Retry) && SplitBlockers(dll, scene, destroy)
-		&& LargeSegments(dll, scene, destroy) && Ambient(dll, scene, destroy, sky::Retry);
+	bool ok = Segments(dll, scene, api.destroy, sky::Retry) && SplitBlockers(dll, scene, api.destroy)
+		&& LargeSegments(dll, scene, api.destroy) && Ambient(dll, scene, api, sky::Retry);
 
 	if (!ok)
 	{
@@ -391,23 +470,25 @@ int main()
 	nodes[47].children = 3;
 	nodes[47].count = 0;
 	scene.nNodes = 49;
-	ok = Segments(dll, scene, destroy, 0) && Ambient(dll, scene, destroy, 0);
+	ok = Segments(dll, scene, api.destroy, 0) && Ambient(dll, scene, api, 0);
 	if (!ok)
 	{
 		std::fprintf(stderr, "Depth 24 packet test failed.\n");
 		FreeLibrary(dll);
 		return 1;
 	}
-	ok = LeafOrder(dll,scene,destroy);
+	ok = LeafOrder(dll,scene,api);
+	if (!ok)
+		std::fprintf(stderr,"Leaf order test failed.\n");
+	else
+		ok = ParkedSky(api);
 	FreeLibrary(dll);
 	if (!ok)
-	{
-		std::fprintf(stderr,"Leaf order test failed.\n");
 		return 1;
-	}
 	std::puts("Leaf order passed: lengths 0,1,2,3,17,65 and equal-distance sky/wall.");
 	std::puts("Split blockers passed: 4 packets.");
 	std::puts("Large segment masks passed: 163840 packets.");
 	std::puts("Depth 24 and 25 passed: 2145 segments, 375 sky, 561 local and 561 sun packets per tree.");
+	std::puts("Stopped sky packets stayed at their last leaf: primary and recursive masks passed.");
 	return 0;
 }

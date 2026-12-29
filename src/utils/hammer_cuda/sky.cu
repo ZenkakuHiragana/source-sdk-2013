@@ -167,10 +167,11 @@ __device__ inline bool anyLane(unsigned mask, bool test)
 	return __any_sync(mask,test);
 }
 
-// 'wave' is the union of the four-lane masks still traversing this
-// level. Every member executes each ballot with exactly the same wave.
-// Only a packet-uniform decision can remove a packet. Vertex rays run
-// independently, so they never need a collective or an active mask.
+// 'wave' is the union of the four-lane masks participating in a vote.
+// Every member executes each ballot with exactly the same wave.
+// Only whole packets can leave a vote. A finished packet need not
+// leave: bounded ambient traversal keeps it voting until all finish.
+// Independent vertex rays never need a collective or a vote mask.
 template<bool Vertex>
 __device__ inline bool keepPacket(unsigned &wave, bool keep)
 {
@@ -206,6 +207,10 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 	Pending stack[Depth];
 	int top = 0, current = 0, hit = -1;
 	float closest = 1.e23f;
+	// Use a fixed voting set only for bounded ambient sky. Here
+	// active means this packet still traces, not that it still votes.
+	constexpr bool parkFinished = Bounded && !Segment && !Vertex;
+	bool active = true;
 	for (;;)
 	{
 		int2 node = __ldg(s.nodes + current);
@@ -244,7 +249,7 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 		// Opaque triangles are idempotent: a repeated hit cannot beat
 		// itself (strict less-than). The CPU's mailbox isn't needed.
 		int left = node.x >> 2;
-		int count = retry ? 0 : node.y;
+		int count = retry || !active ? 0 : node.y;
 		if (Bounded && Segment)
 		{
 			// Keep the current record in registers while requesting the next.
@@ -282,7 +287,20 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 			bool open = voted<Vertex>(wave, mask, hit == -1 || !(closest < length));
 			more = more && open;
 		}
-		if (!keepPacket<Vertex>(wave, more))
+		if constexpr (parkFinished)
+		{
+			// Ambient sky: keep the vote mask fixed after box clipping.
+			// Finished packets stay at this leaf with zero triangles;
+			// their votes cannot cross the four-lane packet boundary.
+			// An early hit can leave pending branches. Never pop one
+			// after stopping, even if the empty count makes more true.
+			active = active && more;
+			if (!__any_sync(wave,active))
+				break;
+			if (!active)
+				continue;
+		}
+		else if (!keepPacket<Vertex>(wave, more))
 		{
 			if (retry)
 				return Retry;
