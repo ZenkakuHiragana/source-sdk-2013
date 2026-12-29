@@ -13,9 +13,16 @@ namespace sky
 // Bounds on *accepted hit points*, not on the kd cells. Even a triangle
 // outside its cell may hit a different lane in the same SDK packet.
 // One pair of float4 loads per pending branch. No change to Scene.
+// The two .w words are zero after build. For leaves, TriangleMailbox
+// can then store one 64-bit mask for the tail of the GPU index list.
+// Context checks the offsets of mailLow and mailHigh against float4.w.
+// The GPU reads the two words as bits, not coordinates.
 struct SegmentBox
 {
-	float lo[4], hi[4];
+	float lo[3];
+	unsigned mailLow;
+	float hi[3];
+	unsigned mailHigh;
 
 	// Domain of the point and slab error bounds below.
 	static constexpr float MaxOrigin = 32768.f;
@@ -68,11 +75,11 @@ private:
 	static constexpr float Extent = 524288.f;
 	static SegmentBox empty()
 	{
-		return {{Extent,Extent,Extent}, {-Extent,-Extent,-Extent}};
+		return {{Extent,Extent,Extent}, 0, {-Extent,-Extent,-Extent}, 0};
 	}
 	static SegmentBox all()
 	{
-		return {{-Extent,-Extent,-Extent}, {Extent,Extent,Extent}};
+		return {{-Extent,-Extent,-Extent}, 0, {Extent,Extent,Extent}, 0};
 	}
 
 	void include(const SegmentBox &b)

@@ -1,5 +1,5 @@
 #include "sky.h"
-#include "segment_bounds.h"
+#include "triangle_mailbox.h"
 #include "sky_ceiling.h"
 #include "sse_rcp.cuh"
 #include <cuda_runtime.h>
@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 #include <new>
 #include <immintrin.h>
 #define WIN32_LEAN_AND_MEAN
@@ -159,7 +160,7 @@ __device__ inline void hitTriangle(const DeviceTriangle &tri, Vec start, Vec dir
 }
 
 // The specialized path issues all three record loads together. This is
-// still a read of one indexed triangle; no scene expansion or reordering.
+// still one indexed triangle; only the index list can be reordered.
 __device__ inline DeviceTriangle readTriangle(const Data &s, int slot)
 {
 	const DeviceTriangle &t = s.triangles[__ldg(s.indices + slot)];
@@ -266,7 +267,7 @@ __device__ inline bool mayBlock(const float4 *bounds, int node, Vec start, Vec i
 	return a.x <= b.x && enter <= exit;
 }
 
-template<bool Vertex=false, bool Segment=false, bool Bounded=false, bool Ceiling=false>
+template<bool Vertex=false, bool Segment=false, bool Bounded=false, bool Ceiling=false, bool Mailbox=false>
 __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec start, Vec dir,
                            float length, int signs, int allowFlags, int skip=-1, const float4 *bounds=nullptr)
 {
@@ -291,10 +292,14 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 		if (!keepPacket<false>(wave, __any_sync(mask,!clear)))
 			return 1;
 	}
-	Vec slabInv = {};
+	[[maybe_unused]] Vec slabInv = {};
 	// Only primary sky and segments on bounded trees receive boxes.
 	if constexpr (Bounded && !Vertex)
 		slabInv = {slabInverse(dir.x), slabInverse(dir.y), slabInverse(dir.z)};
+	// Only the bounded primary sky and segment kernels can use the
+	// mailbox. Each ray starts with an empty mask.
+	static_assert(!Mailbox || (Bounded && !Vertex));
+	[[maybe_unused]] TriangleMailbox::Mask seen = 0;
 	Pending stack[Depth];
 	int top = 0, current = 0, hit = -1;
 	float closest = 1.e23f;
@@ -337,10 +342,23 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 			node = __ldg(s.nodes + current);
 			dim = retry ? 3 : node.x & 3;
 		}
-		// Opaque triangles are idempotent: a repeated hit cannot beat
-		// itself (strict less-than). The CPU's mailbox isn't needed.
 		int left = node.x >> 2;
 		int count = retry || !active ? 0 : node.y;
+		if constexpr (Mailbox)
+		{
+			if (count >= TriangleMailbox::MinRun)
+			{
+				// Same ray, same triangle, and closest can only shrink.
+				// Skip the entire suffix only if all its tests already ran.
+				// Otherwise test it in full before consulting seen again.
+				unsigned a = __float_as_uint(__ldg(&bounds[2*current].w));
+				unsigned b = __float_as_uint(__ldg(&bounds[2*current+1].w));
+				auto bits = a | (TriangleMailbox::Mask(b) << 32);
+				if (!(bits & ~seen))
+					count -= __popcll(bits);
+				seen |= bits;
+			}
+		}
 		if (Bounded && Segment)
 		{
 			// Keep the current record in registers while requesting the next.
@@ -368,7 +386,8 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 				hitTriangle<false>(s.triangles[s.indices[left+i]],start,dir,closest,hit,skip);
 		}
 		bool need = voted<Vertex>(wave, mask, hi <= closest);
-		bool more = !retry && top && (!count || need);
+		// A skipped nonempty leaf still has the SDK's stopping vote.
+		bool more = !retry && top && (!node.y || need);
 		if (Segment && Bounded)
 		{
 			// All four opaque segments must already have a blocker strictly
@@ -384,7 +403,7 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 			// Finished packets stay at this leaf with zero triangles;
 			// their votes cannot cross the four-lane packet boundary.
 			// An early hit can leave pending branches. Never pop one
-			// after stopping, even if the empty count makes more true.
+			// after stopping, even if a later vote would allow it.
 			active = active && more;
 			if (!__any_sync(wave,active))
 				break;
@@ -473,7 +492,7 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 	return hit == -1 || !(closest < length) || (hit & allowFlags);
 }
 
-template<bool Vertex=false, bool Bounded=false, bool Ceiling=false>
+template<bool Vertex=false, bool Bounded=false, bool Ceiling=false, bool Mailbox=false>
 __device__ int trace(unsigned wave, const Data &s, unsigned mask, Vec start, Vec delta, float &invNorm,
 						int skip=-1, const Lengths *disc=nullptr, const float4 *bounds=nullptr)
 {
@@ -490,7 +509,7 @@ __device__ int trace(unsigned wave, const Data &s, unsigned mask, Vec start, Vec
 	bool bad = signs != first || invalid(dir.x) || invalid(dir.y) || invalid(dir.z);
 	if (!keepPacket<Vertex>(wave, !anyLane<Vertex>(mask, bad)))
 		return Retry;
-	return walk<Vertex,false,Bounded,Ceiling>(s,wave,mask,start,dir,scale.length,signs,s.skyFlag,skip,bounds);
+	return walk<Vertex,false,Bounded,Ceiling,Mailbox>(s,wave,mask,start,dir,scale.length,signs,s.skyFlag,skip,bounds);
 }
 
 // The static-prop caller duplicates one position/normal into all four
@@ -533,7 +552,7 @@ __global__ void vertexVisibility(Data s, const VertexRay *rays, int count, unsig
 // Match AddToRayStream + FlushStreamEntry. The sign bucket was chosen
 // before normalization (negative zero is in the positive half). In
 // particular, hitting a sky triangle does *not* pass a transfer ray.
-template<bool Bounded>
+template<bool Bounded, bool Mailbox=false>
 __global__ void segments(Data s, const Vec *points, const SegmentPacket *packets,
                          int count, unsigned char *output, const int *order, const float4 *bounds)
 {
@@ -562,7 +581,7 @@ __global__ void segments(Data s, const Vec *points, const SegmentPacket *packets
 		Vec dir = mul(delta,reciprocal(length,s.math));
 		bool invalidDir = invalid(dir.x) || invalid(dir.y) || invalid(dir.z);
 		if (keepPacket<false>(wave, !__any_sync(mask, invalidDir)))
-			result = walk<false,true,Bounded>(s,wave,mask,start,dir,length,signs,0,-1,bounds);
+			result = walk<false,true,Bounded,false,Mailbox>(s,wave,mask,start,dir,length,signs,0,-1,bounds);
 	}
 	unsigned bits = __ballot_sync(mask,result != 0);
 	if ((i & 3)==0)
@@ -604,7 +623,7 @@ __global__ void faceVisibility(Data s, const FaceRay *input, int count, unsigned
 // A disc direction has its own length, and the CPU has already
 // accepted the quartet for the entire sun. Only ambient sky tests
 // per-direction normals. Both use the ordinary length for recursion.
-template<bool Sun, bool Bounded=false, bool Ceiling=false>
+template<bool Sun, bool Bounded=false, bool Ceiling=false, bool Mailbox=false>
 __global__ void visibility(Data s, const Probe *input, int count, int stride, unsigned char *output,
 						   const Solar *disc, const float4 *bounds=nullptr)
 {
@@ -630,7 +649,7 @@ __global__ void visibility(Data s, const Probe *input, int count, int stride, un
 		Vec offset = Sun ? disc[j].delta : mul(s.directions[j],-s.length);
 		Vec delta = sub(add(offset,origin),origin);
 		float invNorm;
-		int sees = trace<false,Bounded>(wave, s, mask, origin, delta, invNorm, -1, Sun ? &disc[j].samples : nullptr,bounds);
+		int sees = trace<false,Bounded,false,Mailbox>(wave, s, mask, origin, delta, invNorm, -1, Sun ? &disc[j].samples : nullptr,bounds);
 		bool follow = sees != Retry && p.recurse && __any_sync(mask, sees);
 		if (keepPacket<false>(wave, follow))
 		{
@@ -733,6 +752,7 @@ struct Context
 	// segments read one additional triangle ahead within the same leaf.
 	bool shortTree = false;
 	bool hasCeiling = false;
+	bool mailbox = false;
 	bool vertices = false;
 	bool direct = false; // borrows Data, owns lanes and optional disc table
 	const Solar *disc = nullptr;
@@ -754,9 +774,9 @@ struct Context
 		dst = p;
 		return cudaMemcpy(p,src,size_t(count)*sizeof(T),cudaMemcpyHostToDevice)==cudaSuccess;
 	}
-	// Optional, only after all mandatory allocations have succeeded.
-	// No geometry or cache format changes. Limit both storage and work.
-	bool prepareBounds(const Scene &s, const Vec *origins, int count)
+	// Optional branch boxes and corresponding leaf lists. A null output
+	// list keeps the original order. Allocate only after required buffers.
+	bool prepareTraversal(const Scene &s, const Vec *origins, int count, std::unique_ptr<int[]> &indices)
 	{
 		if (!shortTree)
 			return true;
@@ -764,7 +784,9 @@ struct Context
 		if (!eligible)
 			return true;
 		static_assert(sizeof(SegmentBox) == 2*sizeof(float4) &&
-		              offsetof(SegmentBox,hi) == sizeof(float4), "segment box layout");
+		              offsetof(SegmentBox,hi) == sizeof(float4) &&
+		              offsetof(SegmentBox,mailLow) == offsetof(float4,w) &&
+		              offsetof(SegmentBox,mailHigh) == sizeof(float4)+offsetof(float4,w), "segment box layout");
 		auto *boxes = new(std::nothrow) SegmentBox[s.nNodes]();
 		if (!boxes)
 			return true;
@@ -778,9 +800,13 @@ struct Context
 				cudaGetLastError();
 				bounds = nullptr;
 			}
+			else if (rc == cudaSuccess)
+			{
+				indices = TriangleMailbox::prepare(s,boxes);
+				ok = cudaMemcpy(bounds,boxes,bytes,cudaMemcpyHostToDevice) == cudaSuccess;
+			}
 			else
-				ok = rc == cudaSuccess && cudaMemcpy(bounds,boxes,bytes,cudaMemcpyHostToDevice) == cudaSuccess
-				     && cudaStreamSynchronize(nullptr) == cudaSuccess;
+				ok = false;
 		}
 		delete[] boxes;
 		return ok;
@@ -813,17 +839,32 @@ struct Context
 		data.length=s.length;
 		data.epsilon=s.epsilon;
 		data.skyFlag=s.skyFlag;
+		// Reserve the mandatory list before any optional box allocation.
+		// The context owns the buffer even if a later allocation fails.
+		int *indices = nullptr;
+		if (s.nIndices <= 0 || !s.indices || cudaMalloc(&indices,size_t(s.nIndices)*sizeof(int)) != cudaSuccess)
+			return false;
+		data.indices = indices;
 		if (!(upload(data.nodes,s.nodes,s.nNodes)
 		    && upload(data.triangles,s.triangles,s.nTriangles)
-		    && upload(data.indices,s.indices,s.nIndices)
 		    && (origins || upload(data.directions,s.directions,Directions))
 		    && upload(data.math,&tables,1)))
 			return false;
-		// A pageable H2D copy may return after staging. Publish the
-		// whole scene before any nonblocking stream can read it.
-		if (cudaStreamSynchronize(nullptr) != cudaSuccess)
+		std::unique_ptr<int[]> reordered;
+		if (!initLanes() || !prepareTraversal(s,origins,count,reordered))
 			return false;
-		return initLanes() && prepareBounds(s,origins,count);
+		// Upload the chosen list once. A pageable H2D copy may return
+		// after staging. Publish the scene (including borrowed views
+		// for direct lights) only after all uploads have completed.
+		mailbox = bool(reordered);
+		const int *list = mailbox ? reordered.get() : s.indices;
+		if (cudaMemcpy(indices,list,size_t(s.nIndices)*sizeof(int),cudaMemcpyHostToDevice) != cudaSuccess ||
+		    cudaStreamSynchronize(nullptr) != cudaSuccess)
+			return false;
+		if (!vertices)
+			std::fprintf(stderr,"CUDA triangle reuse: %s %s.\n", origins ? "transfers" : "ambient sky",
+			             mailbox ? "enabled" : "disabled");
+		return true;
 	}
 	bool borrow(const Data &scene, const Vec *delta)
 	{
@@ -927,7 +968,9 @@ struct Context
 			if (!lane.order.prepare(points, packets, count, lane.stream, order))
 				return false;
 			int blocks = (count*4+127)/128;
-			if (shortTree)
+			if (mailbox)
+				segments<true,true><<<blocks,128,0,lane.stream>>>(data,points,packets,count,lane.out,order,bounds);
+			else if (shortTree)
 				segments<true><<<blocks,128,0,lane.stream>>>(data,points,packets,count,lane.out,order,bounds);
 			else
 				segments<false><<<blocks,128,0,lane.stream>>>(data,points,packets,count,lane.out,order,bounds);
@@ -937,7 +980,11 @@ struct Context
 			int stride = (count+7)&~7;
 			auto probes = reinterpret_cast<const Probe *>(lane.in);
 			int blocks = (Directions*stride*4+127)/128;
-			if (hasCeiling)
+			if (mailbox && hasCeiling)
+				visibility<false,true,true,true><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,nullptr,bounds);
+			else if (mailbox)
+				visibility<false,true,false,true><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,nullptr,bounds);
+			else if (hasCeiling)
 				visibility<false,true,true><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,nullptr,bounds);
 			else if (shortTree)
 				visibility<false,true><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,nullptr,bounds);

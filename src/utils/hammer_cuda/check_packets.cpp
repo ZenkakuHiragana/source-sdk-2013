@@ -3,7 +3,8 @@
 #include "module.h"
 #include "sky.h"
 #include "sky_ceiling.h"
-#include "segment_bounds.h"
+#include "triangle_mailbox.h"
+#include <algorithm>
 #include <limits>
 #include <cstdio>
 #include <cstring>
@@ -613,6 +614,168 @@ bool PendingSky(const SkyAPI &api)
 	return true;
 }
 
+bool MailFailure(const char *test, const char *why)
+{
+	std::fprintf(stderr,"Mailbox %s: %s.\n",test,why);
+	return false;
+}
+
+bool MailboxLimits()
+{
+	// Exactly 64 grouped entries. The third leaf repeats one index;
+	// its list must remain intact, not contribute to the group count.
+	Node nodes[3] = {};
+	Triangle triangles[64] = {};
+	int ids[257];
+	for (int j = 0; j < 257; ++j)
+		ids[j] = j < 64 ? j % 32 : 32;
+	for (int i = 0; i < 3; ++i)
+	{
+		nodes[i].children = ((32*i) << 2) | 3;
+		nodes[i].count = i < 2 ? 32 : 192;
+	}
+	Scene s = {};
+	s.nodes = nodes; s.nNodes = 3;
+	s.triangles = triangles; s.nTriangles = 64;
+	s.indices = ids; s.nIndices = 256;
+	SegmentBox boxes[3] = {};
+	auto list = TriangleMailbox::prepare(s,boxes);
+	if (!list || boxes[2].mailLow || boxes[2].mailHigh || !std::equal(ids,ids+256,list.get()))
+		return MailFailure("coverage","expected original lists at exactly 25%, duplicate leaf unmarked");
+	++s.nIndices;
+	++nodes[2].count;
+	if (TriangleMailbox::prepare(s,boxes))
+		return MailFailure("coverage","selected below 25%");
+	--s.nIndices;
+	--nodes[2].count;
+	s.nTriangles = 63;
+	if (TriangleMailbox::prepare(s,boxes))
+		return MailFailure("coverage","selected with fewer than 64 triangles");
+	s.nTriangles = 64;
+	nodes[1].children = (31 << 2) | 3;
+	return !TriangleMailbox::prepare(s,boxes) || MailFailure("coverage","accepted overlapping leaf lists");
+}
+
+bool MailboxSegments(HMODULE dll, const SkyAPI &api, const Scene &scene, const char *name)
+{
+	auto create = reinterpret_cast<CreateSegments>(GetProcAddress(dll,"CreateSegmentsV1"));
+	auto trace = reinterpret_cast<TraceSegments>(GetProcAddress(dll,"TraceSegmentsV1"));
+	if (!create || !trace)
+		return MailFailure(name,"missing transfer exports");
+	// Both packets hit the sky triangle at x=20 on long segments only.
+	// One starts in the first leaf; the other starts in the second.
+	Vec points[] = {{0,0,0},{16,0,0},{32,0,0},{12,0,0}};
+	SegmentPacket packets[] = {{0,{1,2,1,2}},{3,{2,1,2,1}}};
+	void *ctx = create(&scene,points,4);
+	if (!ctx)
+		return MailFailure(name,"transfer context creation failed");
+	unsigned char bits[3] = {0xff,0xff,0xff};
+	int traced = trace(ctx,packets,2,bits);
+	Stats stats = {};
+	int done = api.destroy(ctx,&stats);
+	if (traced && done && stats.packets == 2 && bits[0] == 5 && bits[1] == 10 && bits[2] == 0xff)
+		return true;
+	std::fprintf(stderr,"Mailbox %s transfer: trace=%d destroy=%d packets=%llu bits=%u,%u guard=%u.\n",
+	             name,traced,done,stats.packets,unsigned(bits[0]),unsigned(bits[1]),unsigned(bits[2]));
+	return false;
+}
+
+// The wall at x=5 in the last leaf exposes a missing stop at the
+// second leaf. Only the first two leaves can have a marked suffix.
+bool Mailboxes(HMODULE dll, const SkyAPI &api)
+{
+	if (!MailboxLimits())
+		return false;
+	enum Case { Stop, Prefix, Tie, Partial };
+	for (Case test : {Stop,Prefix,Tie,Partial})
+	{
+		const char *names[] = {"stop","prefix","tie","partial"};
+		const char *name = names[test];
+		Node nodes[5] = {};
+		nodes[0].children = 1 << 2;
+		nodes[0].split = 40;
+		nodes[1].children = 3 << 2;
+		nodes[1].split = 10;
+		int indices[130], used = 0;
+		// Partial and Tie omit index 63 in the first leaf. In the
+		// second leaf, only bit 63 is new to the ray in Partial.
+		// Tie puts a wall before that triangle at the same distance.
+		const bool partial = test == Partial || test == Tie;
+		auto leaf = [&](int node, int count) {
+			nodes[node].children = (used << 2) | 3;
+			nodes[node].count = count;
+			for (int i = 0; i < count; ++i)
+				indices[used++] = i;
+		};
+		leaf(3,partial ? 63 : 64);
+		leaf(4,test == Prefix || test == Tie ? 65 : 64);
+		if (test == Tie)
+			std::swap(indices[used-1],indices[used-2]);
+		leaf(2,partial ? 2 : 1);
+		indices[nodes[2].children >> 2] = 65;
+		if (partial)
+			indices[used-1] = 63; // Second real reference puts 63 in the tracked set.
+
+		Triangle triangles[66];
+		for (auto &t : triangles)
+			t = {{1,0,0}, 60, 8, {.01f,0,.25f,0,.25f,.25f}, 1,2,0,0};
+		triangles[63].dist = test == Prefix ? 60.f : 20.f;
+		triangles[64].dist = 20;
+		triangles[64].id = test == Tie ? 7 : 8;
+		triangles[65].id = 7;
+		triangles[65].dist = 5;
+		Vec dirs[Directions] = {};
+		for (Vec &v : dirs)
+			v.x = -1;
+		Scene scene = {{-2,-2,-2},{65,64,2},64,.001f,8,dirs,5,used,66,nodes,indices,triangles};
+
+		SegmentBox boxes[5] = {};
+		auto order = TriangleMailbox::prepare(scene,boxes);
+		if (!order)
+			return MailFailure(name,"missing host index");
+		for (int node : {3,4,2})
+		{
+			int first = nodes[node].children >> 2;
+			auto *begin = indices + first, *end = begin + nodes[node].count;
+			auto *list = order.get() + first;
+			if (!std::is_permutation(begin,end,list))
+				return MailFailure(name,"lost or added a triangle");
+			if (node == 4 && test == Prefix)
+			{
+				if (list[0] != 64 || list[64] != 63)
+					return MailFailure(name,"missing untracked prefix");
+			}
+			else if (!std::equal(begin,end,list))
+				return MailFailure(name,"unexpected change of order");
+		}
+		const unsigned second = test == Tie ? 0u : ~0u;
+		if (boxes[3].mailLow != ~0u || boxes[3].mailHigh != (partial ? 0x7fffffffu : ~0u) ||
+		    boxes[4].mailLow != second || boxes[4].mailHigh != second || boxes[2].mailLow || boxes[2].mailHigh)
+			return MailFailure(name,"unexpected leaf mask");
+		Probe probe = {};
+		for (Vec &n : probe.normal)
+			n.x = 1;
+		void *ctx = api.create(&scene);
+		if (!ctx)
+			return MailFailure(name,"sky context creation failed");
+		unsigned char out[Directions+1];
+		std::memset(out,0xff,sizeof(out));
+		int traced = api.trace(ctx,&probe,1,out);
+		Stats stats = {};
+		if (!api.destroy(ctx,&stats) || !traced || stats.packets != 1 || out[Directions] != 0xff)
+			return MailFailure(name,"sky submission, teardown, packet count or guard");
+		for (int j = 0; j < Directions; ++j)
+			if (out[j] != (test == Tie ? 0 : 15))
+			{
+				std::fprintf(stderr,"Mailbox sky %s direction %d got %d.\n",name,j,int(out[j]));
+				return false;
+			}
+		if ((test == Prefix || test == Partial) && !MailboxSegments(dll,api,scene,name))
+			return false;
+	}
+	return true;
+}
+
 // The first ray misses the scene. In the sky room, a roof at z=8
 // covers only part of the right leaf; a wall at z=32 sits behind it.
 // The left leaf has no roof but shares one lookup bin with the right.
@@ -824,7 +987,7 @@ int main()
 	if (!ok)
 		std::fprintf(stderr,"Leaf order test failed.\n");
 	else
-		ok = ParkedSky(api) && PendingSky(api) && Ceiling(api) && PendingSegments(dll,api.destroy);
+		ok = ParkedSky(api) && PendingSky(api) && Mailboxes(dll,api) && Ceiling(api) && PendingSegments(dll,api.destroy);
 	FreeLibrary(dll);
 	if (!ok)
 		return 1;
@@ -835,6 +998,7 @@ int main()
 	std::puts("Depth 24 and 25 passed: 2145 segments, 375 sky, 561 local and 561 sun packets per tree.");
 	std::puts("Stopped sky packets stayed at their last leaf: primary and recursive masks passed.");
 	std::puts("Pending sky passed: stop, empty leaf, resume and nearer sky.");
+	std::puts("Mailbox passed: stop, partial mask, bit 63, cold prefix, tie, duplicates and overlap.");
 	std::puts("Sky ceiling passed: clear, edge, unvisited leaf and nearer wall.");
 	return 0;
 }

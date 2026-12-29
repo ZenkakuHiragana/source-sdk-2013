@@ -535,7 +535,8 @@ an interrupted batch is recomputed there as well. Remove just
   Warp ballots advance several packets at once. The votes are masked
   back to groups of four before deciding which children to visit.
   A packet that reaches a leaf waits there; retries and completed
-  packets leave as whole groups. Triangle order is unchanged.
+  packets leave as whole groups. If a wall and the sky are
+  equally close to a ray's origin, the first hit still wins.
   For ambient sky, one warp processes eight nearby directions
   for the same four sample positions and writes the answers at the original indices. This
   does not reorder the solar disc or the static prop directions.
@@ -543,23 +544,63 @@ an interrupted batch is recomputed there as well. Remove just
   in the original order. Sun, point and spot lights, transfer construction,
   leaf ambient lighting and static props are not accelerated by this option.
 
-  Only the first ambient trace uses a triangle index to
-  skip pending subtrees. The index covers whole triangles,
-  including parts outside a leaf. A nearer sky hit can
-  replace a wall hit. The GPU skips a subtree only if no
-  ray can get a closer hit before its endpoint and at
-  least one ray keeps the packet moving through it.
+  **Repeated triangles (ambient sky and transfers).** A long
+  triangle can appear in thousands of leaves. To avoid
+  retesting it, VRAD can track up to 64 triangles that
+  appear more than once. This requires at least 64 triangles
+  in the scene, more list entries than triangles and disjoint
+  lists for the leaves. The context also needs a branch index:
+  a box per node that bounds possible hits in that subtree.
+
+  VRAD groups tracked triangles at the end of each eligible
+  leaf's list on the GPU. A group needs at least three entries
+  and no duplicate triangle indices. All triangles in that
+  leaf must have the same hit ID. VRAD keeps mixed leaves in
+  their original order and never changes the CPU tree.
+
+  VRAD uses the groups only when they cover at least a quarter
+  of all list entries. Each primary ambient ray and each
+  transfer ray starts with an empty 64-bit mask. It skips a
+  group only if that ray has tested every triangle in it.
+  Retesting a triangle cannot help: its distance is
+  unchanged and only a closer hit wins. The leaf still counts
+  as nonempty for the packet's stop test. Other rays sharing
+  the lists still test them without the mask.
+
+  The groups use spare words in the branch index. After
+  freeing the per-triangle boxes, VRAD needs up to 24 MiB
+  of host scratch to form the groups. If allocation fails,
+  VRAD keeps the original lists. No extra switch is needed.
+
+  Check VRAD's stderr or use `-verbose` with vbuild.
+  The CUDA DLL reports its choice at setup, for example:
+
+  ```text
+  CUDA triangle reuse: ambient sky enabled.
+  CUDA triangle reuse: transfers enabled.
+  ```
+
+  These lines do not go through VRAD's map log. They do not
+  count skipped tests. A context without groups reports
+  `disabled`, whether the scene is ineligible or there was
+  too little memory for the optional data.
+
+  **Ambient branch index.** Only the first ambient trace
+  uses this index to skip pending subtrees. It covers whole
+  triangles, including parts outside a leaf. A nearer sky
+  hit can replace a wall hit. The GPU skips a subtree only
+  if no ray can get a closer hit before its endpoint and
+  at least one ray keeps the packet moving through it.
 
   This shortcut requires a tree that fits the stack.
   Each ray needs an origin within ±32768 on every axis
   and a length of at most 131072. Each sky context owns
-  a separate index: up to 32 MiB on the GPU and up to
-  64 MiB on the host during setup.
-  An oversized index or insufficient index
-  memory leaves the ordinary GPU walk in place. An
-  upload or synchronization error instead triggers CPU
-  fallback or stops a strict check. The batch log does
-  not count skipped branches.
+  a separate branch index: up to 32 MiB on the GPU and up to
+  64 MiB on the host during setup. An oversized branch index
+  or insufficient memory for it leaves the ordinary GPU walk
+  in place. An upload or synchronization error instead
+  triggers CPU fallback or stops a strict check. The batch
+  log does not count skipped branches.
 - **VRAD, `-cuda_transfers`**: visibility between patches during
   BuildVisLeafs. The GPU uses finite ray segments, not sky visibility.
   The host preserves the SDK's eight sign buckets and four-ray groups,
@@ -576,16 +617,21 @@ an interrupted batch is recomputed there as well. Remove just
   all four rays have opaque hits strictly before their endpoints.
   On those same trees, VRAD can skip a branch saved on the
   stack if it cannot block any ray that is still open. The
-  index covers whole triangles, including parts outside a
-  leaf. Blocked rays still vote in every visited branch.
+  transfer branch index covers whole triangles, including
+  parts outside a leaf. Blocked rays still vote in every
+  visited branch. As with ambient sky, a ray can skip groups
+  of repeated triangles (see **Repeated triangles** above).
 
-  Each transfer context has its own index: 32 bytes per
+  Each transfer context owns a branch index: 32 bytes per
   node on the GPU (up to 32 MiB). During setup the host
-  needs the same amount plus 32 bytes per triangle (up
-  to 64 MiB per context). Oversized trees or index lists,
-  endpoints outside ±32768 on any axis and insufficient
-  index memory leave the ordinary GPU walk in place.
-  If index upload or synchronization fails, VRAD warns
+  needs that amount plus the larger of two scratch buffers:
+  32 bytes per triangle for bounds, or 8 bytes per triangle
+  plus 4 bytes per list entry for grouping. The combined
+  peak for the branch index and scratch is at most 64 MiB
+  per context. Oversized trees or lists, endpoints outside
+  ±32768 on any axis and insufficient memory for the branch
+  index leave the ordinary GPU walk in place.
+  If branch index upload or synchronization fails, VRAD warns
   and uses the CPU. Strict transfer verification fails.
 
   `CUDA transfers complete:` reports rays, packets and
@@ -734,6 +780,23 @@ leaf stops the packet even when none of its triangles can
 improve an earlier hit. An empty leaf must not stop it.
 Two more cases check resumption and a nearer sky hit
 that replaces a wall in only two lanes.
+
+`Mailboxes` checks four cases:
+
+- `Stop`: a nonempty leaf must still stop the packet after
+  a ray skips all 64 triangles.
+- `Prefix`: an untracked triangle precedes the group.
+- `Tie`: a wall precedes a sky triangle at the same distance.
+- `Partial`: only bit 63 is new to the ray. It must test
+  the group rather than skip it.
+
+Each case runs one sky test. In `Prefix` and `Partial`,
+two transfer packets also start in different leaves.
+Only their longer segments should hit the blocker: the
+untracked triangle in `Prefix` or triangle 63 in `Partial`.
+
+Host checks cover the 25% threshold, duplicate entries,
+overlapping lists and the contents of all three test leaves.
 These tests check masks, not the number of branches skipped.
 A shallow tree also tests all 16 transfer masks in mixed directions
 at 32,767, 32,768, 32,769 and 65,536 packets. This verifies the returned
@@ -755,15 +818,27 @@ compute-sanitizer --tool memcheck --error-exitcode 31 "%BIN%\check_packets.exe"
 compute-sanitizer --tool synccheck --error-exitcode 31 "%BIN%\check_packets.exe"
 ```
 
-For dispatch verification, trace the launches with a CUDA profiler.
-In the depth-24 group (after the large segment test), expect 65
-`segments<true>` and 8 `visibility<false,true>` launches; in the depth-25
-group expect 65 `segments<false>` and 8 `visibility<false,false>`.
-Sunlight remains `visibility<true,false>` in both groups. Output masks
-alone cannot detect a silent fallback to checked kernels at depth 24.
-The final `LeafOrder` test (one node, identified as group 1 in our
-local profiler) adds 22 `segments<true>` and two
-`visibility<false,true>` launches, with no sunlight launches.
+Verify dispatch separately with a CUDA profiler. Matching
+masks cannot distinguish the optimized and fallback kernels.
+Count only `segments` and `visibility` launches across one
+complete, successful run of `check_packets.exe`. With enough
+memory for the optional data, expect these totals:
+
+- 65 `segments<false,false>`
+- 93 `segments<true,false>`
+- 2 `segments<true,true>`
+- 8 `visibility<false,false,false,false>`
+- 16 `visibility<false,true,false,false>`
+- 4 `visibility<false,true,false,true>`
+- 1 `visibility<false,true,true,false>`
+- 66 `visibility<true,false,false,false>`
+
+The last template argument turns on triangle reuse. All
+six launches with that argument set to `true` come from
+`Mailboxes`: four sky launches and two transfer launches.
+Both depth tests use the same sunlight kernel (66 launches
+in total). Counts include the other synthetic trees too,
+not just the two depth tests.
 
 The following checks both LDR and HDR in a new directory. Add
 `--final-sky` to check sky visibility too on a map with ambient sky light.
