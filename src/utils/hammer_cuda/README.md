@@ -923,6 +923,30 @@ For this optional test, budget well over 1 GiB of host memory
 and 2 GiB of free device memory. These are planning estimates,
 not measured peaks.
 
+### Test VVIS history and slot reuse
+
+This standalone test compiles the solver source, not the DLL.
+Use an x64 developer prompt in `src\utils\hammer_cuda` with
+CUDA 12.9. Set `BIN` to the absolute path of an existing
+private output directory (no DLL required). Replace
+`sm_75` with your device target if necessary.
+
+```bat
+nvcc -std=c++17 -arch=sm_75 --fmad=false -O3 ^
+  check_flow_history.cu -o "%BIN%\history.exe"
+"%BIN%\history.exe"
+```
+
+Look for exit code 0 and
+`PortalFlow history and slot reuse matched.`
+The first test checks two independent masks, a stale hint
+whose slot now has the same timestamp as the hint, and a
+missing band. It also submits five identical paths together.
+At least one must continue; only paths that continue may
+publish a suggestion. The second test sends three chains
+through ten slots and checks the visibility row and counters
+after the free list wraps twice.
+
 ## How VVIS advances the search
 
 A row lists possible destinations, one bit per directed portal.
@@ -940,8 +964,9 @@ VVIS works through a group of tiles before the host reads the queue
 state back from the GPU. Each tile runs three kernels in order on the
 same default stream: expand the frontier, clip the resulting jobs, then
 update the queue offsets and check capacity. The third kernel also
-adds the tile to the work counters. Do not overlap these phases: the
-next expansion can use the previous input only until the next clip.
+adds the tile to the work counters. Do not overlap these phases.
+Expansion reads paths, including retired ones. Clipping can
+reuse storage from earlier tiles and updates the visible set.
 
 The signed tile size (`Cursor::take`) is positive while work remains.
 Zero ends a pass. A negative size records the tile that overflowed;
@@ -952,9 +977,9 @@ but increases kernel launches. Small tiles cannot use the whole fixed
 grid, and any launches left after a stop still run as no-ops.
 
 Scouts take a whole wave at a time. During the exhaustive
-search, a wider tile puts more paths in reach of the same
-duplicate check. The single-root limit is the queue capacity
-divided by 32, rounded down. With multiple roots the solver
+search the solver can recognize duplicate paths across tiles.
+For one root the tile limit is the queue capacity divided by
+32, rounded down. With multiple roots the solver
 budgets a third of the free space per tile, but never less
 than twice the single-root limit or more than eight times
 that limit. This changes which paths meet, not the memory
@@ -996,25 +1021,46 @@ on the stack with their original source and trail. On pressure the
 solver discards the whole attempt and splits a batch; a single root
 can retry without scouting before falling back to the CPU.
 
-VVIS keeps independent path geometry and masks. Within an expansion
-tile or the preceding tile, a path can stand in for another only if
-both have the same source and entry portal, bit-identical source and
-aperture vertices, and the representative has a superset of the other
-path's candidate mask. A hash only suggests a previous example. Masks
-are never combined. Every proposed bit must still pass the ordered
-proof or replay described below.
+### Skipping a repeated path
+
+Two routes can enter the same portal but leave different parts
+of it visible. During the exhaustive search, one path can stand
+in for another only if they share the source and entry portal,
+both ordered polygons match bit for bit, and the representative
+alone covers the other path's entire mask. Two partial masks do
+not suffice. A hash only suggests where to look.
+
+Each bucket holds two suggestions. A path checks both as needed
+before offering itself as a representative. A path that defers
+to another is never published. Concurrent misses may therefore
+both do the work, but neither can skip it on the other's behalf.
+Every proposed bit still needs the ordered proof below.
 
 During a full traversal, expansion can use the outstanding targets
 of the parent for all its exits. An exit with no possible continuation
 is still tested when the exit itself is unseen. Dense masks fall back
 to the full per-exit test.
 
-Two alternating tables store only epochs and state indices. The
-previous input is read during expansion, before the next advance can
-overwrite it. The previous view is dropped on every new attempt, on
-the transition from scouting and on epoch wrap. The extra slots use
-only space left after sizing the queues. The log reports the slot
-count per tile and total table size. Neither table survives the run.
+### How long a suggestion is valid
+
+The two logical stacks still determine which paths run next.
+To retain useful examples, the exhaustive pass recycles their
+physical slots in first-in, first-out order. There are twice as
+many physical slots as the live-state limit. Even at the limit,
+one full tile of children can use previously free slots without
+overwriting its own inputs. The two arrays of 32-bit indices
+cost at most 4 MiB together, included when sizing the queues.
+Scouts use direct positions and never consult this history.
+
+Each suggestion records the slot, a short tag and the tile
+number (epoch) of publication. If that slot was written in
+the same or a later epoch, reject the suggestion: clipping
+writes children **after** expansion. The table is cleared
+before each exhaustive pass and before the epoch can wrap.
+The log reports the number of two-way buckets and their total
+size, not a count of successful skips. No path history survives
+the run. This is independent of the on-disk cache of final rows.
+
 Device masks use a warp-aligned stride. Only the original words cross
 the host boundary; padding starts at zero and cannot introduce bits.
 
