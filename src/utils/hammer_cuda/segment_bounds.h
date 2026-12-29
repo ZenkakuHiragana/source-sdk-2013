@@ -17,13 +17,20 @@ struct SegmentBox
 {
 	float lo[4], hi[4];
 
+	// Shared per scene. Ambient origins arrive later in probe batches;
+	// unlike transfer endpoints they must be checked on the device.
+	static bool fits(const Scene &s)
+	{
+		return s.nNodes > 0 && s.nNodes <= MaxBoxes && s.nIndices <= (1<<22) &&
+		       s.nTriangles <= MaxBoxes;
+	}
+
 	// The segment kernel also rejects |dir| > 2 via invalid().
 	// With both ends in this cube, even the longest diagonal
 	// sqrt(3)*65536 + 1 is below the proof limit of 131072.
 	static bool eligible(const Scene &s, const Vec *points, int count)
 	{
-		if (!points || count <= 0 || s.nNodes > MaxBoxes || s.nIndices > (1<<22) ||
-		    s.nTriangles > MaxBoxes)
+		if (!points || count <= 0 || !fits(s))
 			return false;
 		for (int j = 0; j < count; ++j)
 		{

@@ -531,6 +531,74 @@ bool ParkedSky(const SkyAPI &api)
 	return true;
 }
 
+// Three leaves in order: x < 10, x < 40, then the rest. As in
+// ParkedSky, some triangles deliberately extend outside their leaf.
+bool PendingSky(const SkyAPI &api)
+{
+	Node nodes[5] = {};
+	nodes[0].children = 1 << 2;
+	nodes[0].split = 40;
+	nodes[1].children = 3 << 2;
+	nodes[1].split = 10;
+	nodes[2].children = (2 << 2) | 3;
+	nodes[3].children = 3;
+	nodes[4].children = (1 << 2) | 3;
+	nodes[3].count = 1;
+	const int indices[] = {0,1,2};
+	Vec dirs[Directions] = {};
+	for (Vec &d : dirs)
+		d.x = -1;
+	Probe probe = {};
+	for (int i = 0; i < 4; ++i)
+	{
+		probe.normal[i].x = 1;
+		probe.position[i].y = (i & 1) ? 32.f : 0.f;
+	}
+
+	// The middle leaf cannot improve a sky hit at x=20. But being
+	// nonempty it ends the walk before the last leaf's wall at x=5.
+	// An empty leaf must not stop us. With the first hit at x=45
+	// even a nonempty miss must resume. Finally a nearer sky patch
+	// replaces a wall only in lanes 0 and 2.
+	const int expected[] = {15,0,0,5};
+	for (int test = 0; test < 4; ++test)
+	{
+		Triangle triangles[] = {
+			{{1,0,0}, test < 2 ? 20.f : 45.f, test == 3 ? 7 : 8, {.01f,0,.25f,0,.25f,.25f}, 1,2,0,0},
+			{{1,0,0}, test == 3 ? 5.f : 60.f, test == 3 ? 8 : 7, {.25f,0,.25f,0,.25f,.25f}, 1,2,0,0},
+			{{1,0,0}, 5, 7, {.01f,0,.25f,0,.25f,.25f}, 1,2,0,0}
+		};
+		nodes[4].count = test == 1 ? 0 : 1;
+		nodes[2].count = test == 3 ? 0 : 1;
+		Scene scene = {{-2,-2,-2},{65,64,2},64,.001f,8,dirs,5,3,3,nodes,indices,triangles};
+		void *ctx = api.create(&scene);
+		if (!ctx)
+		{
+			std::fprintf(stderr,"Pending sky %d: CreateSkyV1 failed.\n",test);
+			return false;
+		}
+		unsigned char out[Directions+1];
+		std::memset(out,0xff,sizeof(out));
+		int traced = api.trace(ctx,&probe,1,out);
+		Stats stats = {};
+		int released = api.destroy(ctx,&stats);
+		if (!traced || !released || stats.packets != 1 || out[Directions] != 0xff)
+		{
+			std::fprintf(stderr,"Pending sky %d: trace=%d destroy=%d packets=%llu guard=%02x.\n",
+			             test,traced,released,stats.packets,unsigned(out[Directions]));
+			return false;
+		}
+		for (int j = 0; j < Directions; ++j)
+			if (out[j] != expected[test])
+			{
+				std::fprintf(stderr,"Pending sky %d direction %d expected %d, got %d.\n",
+				             test,j,expected[test],int(out[j]));
+				return false;
+			}
+	}
+	return true;
+}
+
 // The first ray misses the scene. In the sky room, a roof at z=8
 // covers only part of the right leaf; a wall at z=32 sits behind it.
 // The left leaf has no roof but shares one lookup bin with the right.
@@ -742,7 +810,7 @@ int main()
 	if (!ok)
 		std::fprintf(stderr,"Leaf order test failed.\n");
 	else
-		ok = ParkedSky(api) && Ceiling(api) && PendingSegments(dll,api.destroy);
+		ok = ParkedSky(api) && PendingSky(api) && Ceiling(api) && PendingSegments(dll,api.destroy);
 	FreeLibrary(dll);
 	if (!ok)
 		return 1;
@@ -752,6 +820,7 @@ int main()
 	std::puts("Large segment masks passed: 163840 packets.");
 	std::puts("Depth 24 and 25 passed: 2145 segments, 375 sky, 561 local and 561 sun packets per tree.");
 	std::puts("Stopped sky packets stayed at their last leaf: primary and recursive masks passed.");
+	std::puts("Pending sky passed: stop, empty leaf, resume and nearer sky.");
 	std::puts("Sky ceiling passed: clear, edge, unvisited leaf and nearer wall.");
 	return 0;
 }

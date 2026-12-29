@@ -292,7 +292,7 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 			return 1;
 	}
 	Vec slabInv = {};
-	if constexpr (Segment && Bounded)
+	if constexpr (Bounded && !Vertex)
 		slabInv = {slabInverse(dir.x), slabInverse(dir.y), slabInverse(dir.z)};
 	Pending stack[Depth];
 	int top = 0, current = 0, hit = -1;
@@ -387,6 +387,42 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 			active = active && more;
 			if (!__any_sync(wave,active))
 				break;
+			if (bounds)
+			{
+				// Primary sky only. An earlier sky hit can replace a wall
+				// (and vice versa). Keep every lane in both votes, even
+				// after a hit. invalid() already checked the direction.
+				bool safe = fabsf(start.x) <= 32768 && fabsf(start.y) <= 32768 &&
+				            fabsf(start.z) <= 32768 && length <= 131072;
+				bool seeking = active;
+				do
+				{
+					int next = current;
+					if (seeking)
+					{
+						Pending p = stack[--top];
+						next = p.index;
+						lo = p.lo;
+						hi = p.hi;
+					}
+					// If no lane can get a closer in-range hit, one vote
+					// to continue here persists in every descendant:
+					// hi can only shrink and is always <= length. Without
+					// that vote a nonempty leaf could have stopped us.
+					bool continues = voted<false>(wave,mask,hi <= closest);
+					bool possible = mayBlock(bounds,next,start,slabInv,fminf(length,closest));
+					bool mayHit = voted<false>(wave,mask,possible || !safe);
+					bool found = seeking && (!continues || mayHit);
+					if (found)
+						current = next;
+					// Leave finished packets parked on their last leaf.
+					active = active && (!seeking || found || top);
+					seeking = seeking && !found && top;
+				} while (__any_sync(wave,seeking));
+				if (!__any_sync(wave,active))
+					break;
+				continue;
+			}
 			if (!active)
 				continue;
 		}
@@ -434,7 +470,7 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 
 template<bool Vertex=false, bool Bounded=false, bool Ceiling=false>
 __device__ int trace(unsigned wave, const Data &s, unsigned mask, Vec start, Vec delta, float &invNorm,
-						int skip=-1, const Lengths *disc=nullptr)
+						int skip=-1, const Lengths *disc=nullptr, const float4 *bounds=nullptr)
 {
 	const Lengths &lookup=disc ? *disc : s.math->sky;
 	unsigned idx = __float_as_uint(dot(delta,delta)) - lookup.middle + Radius;
@@ -449,7 +485,7 @@ __device__ int trace(unsigned wave, const Data &s, unsigned mask, Vec start, Vec
 	bool bad = signs != first || invalid(dir.x) || invalid(dir.y) || invalid(dir.z);
 	if (!keepPacket<Vertex>(wave, !anyLane<Vertex>(mask, bad)))
 		return Retry;
-	return walk<Vertex,false,Bounded,Ceiling>(s,wave,mask,start,dir,scale.length,signs,s.skyFlag,skip);
+	return walk<Vertex,false,Bounded,Ceiling>(s,wave,mask,start,dir,scale.length,signs,s.skyFlag,skip,bounds);
 }
 
 // The static-prop caller duplicates one position/normal into all four
@@ -565,7 +601,7 @@ __global__ void faceVisibility(Data s, const FaceRay *input, int count, unsigned
 // per-direction normals. Both use the ordinary length for recursion.
 template<bool Sun, bool Bounded=false, bool Ceiling=false>
 __global__ void visibility(Data s, const Probe *input, int count, int stride, unsigned char *output,
-						   const Solar *disc)
+						   const Solar *disc, const float4 *bounds=nullptr)
 {
 	const int directions = Sun ? Disc : Directions;
 	int i = blockIdx.x*blockDim.x+threadIdx.x;
@@ -589,7 +625,7 @@ __global__ void visibility(Data s, const Probe *input, int count, int stride, un
 		Vec offset = Sun ? disc[j].delta : mul(s.directions[j],-s.length);
 		Vec delta = sub(add(offset,origin),origin);
 		float invNorm;
-		int sees = trace<false,Bounded>(wave, s, mask, origin, delta, invNorm, -1, Sun ? &disc[j].samples : nullptr);
+		int sees = trace<false,Bounded>(wave, s, mask, origin, delta, invNorm, -1, Sun ? &disc[j].samples : nullptr,bounds);
 		bool follow = sees != Retry && p.recurse && __any_sync(mask, sees);
 		if (keepPacket<false>(wave, follow))
 		{
@@ -717,7 +753,7 @@ struct Context
 	// No geometry or cache format changes. Limit both storage and work.
 	bool prepareBounds(const Scene &s, const Vec *origins, int count)
 	{
-		if (!shortTree || !SegmentBox::eligible(s,origins,count))
+		if (!shortTree || !(origins ? SegmentBox::eligible(s,origins,count) : SegmentBox::fits(s)))
 			return true;
 		static_assert(sizeof(SegmentBox) == 2*sizeof(float4) &&
 		              offsetof(SegmentBox,hi) == sizeof(float4), "segment box layout");
@@ -894,9 +930,9 @@ struct Context
 			auto probes = reinterpret_cast<const Probe *>(lane.in);
 			int blocks = (Directions*stride*4+127)/128;
 			if (hasCeiling)
-				visibility<false,true,true><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,nullptr);
+				visibility<false,true,true><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,nullptr,bounds);
 			else if (shortTree)
-				visibility<false,true><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,nullptr);
+				visibility<false,true><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,nullptr,bounds);
 			else
 				visibility<false,false><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,nullptr);
 		}
