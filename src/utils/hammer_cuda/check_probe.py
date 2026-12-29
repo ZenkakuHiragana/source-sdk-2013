@@ -2,6 +2,7 @@
 
 No game or content needed. The real driver coordinates fake compilers. Event
 files force the probe to win; VVIS always fails before any BSP can be accepted.
+A separate serial test checks which VVIS cache messages reach the caller.
 """
 import json
 import os
@@ -47,7 +48,7 @@ int wmain(int argc, wchar_t **argv)
         const bool probe = has(L"-dxlevel");
         const bool retry = fs::current_path().parent_path().filename() == L"retry";
         if (retry) { mark("serial.retry"); return 9; }
-        if (!probe && !wait("visibility.started")) return 8;
+        if (!probe && mode != "cache" && !wait("visibility.started")) return 8;
         if (!probe && mode == "failure") { mark("normal.failed"); return 1; }
         auto pending = prt.wstring() + L".tmp";
         std::ofstream(pending) << "PRT1\n2\n1\n3 0 1 (0 0 "
@@ -61,6 +62,11 @@ int wmain(int argc, wchar_t **argv)
         std::ofstream(fs::path(args.back() + L".bsp"), std::ios::binary) << data;
         std::cout << "1 second elapsed\n";
         return 0;
+    }
+    if (exe == L"vvis.exe" && has(L"-viscache")) {
+        std::cout << "PortalFlow cache: miss; solving normally.\n"
+                     "PortalFlow cache: could not publish rows; keeping the computed result.\n";
+        return 3;
     }
     if (exe == L"vvis.exe" && has(L"-early_prt")) {
         auto dir = fs::current_path().filename().string();
@@ -109,6 +115,27 @@ def check(binary, fake, root, mode):
     print("PASS", mode)
 
 
+def check_cache_warning(binary, root):
+    # Fail deliberately after the diagnostics. The miss itself is not a warning.
+    case = root / "cache"
+    case.mkdir()
+    vmf = case / "test.vmf"
+    vmf.write_bytes(b"fixture")
+    env = dict(os.environ, PROBE_CHECK=str(case), PROBE_MODE="cache", PI_SCRATCHPAD=str(case))
+    args = [binary, "-serial", "-json", "-viscache", case, "-game", root,
+            "-bin", root, "-vbsp", root / "vbsp.exe", vmf]
+    result = subprocess.run(args, env=env, capture_output=True, timeout=45)
+    doc = json.loads(result.stdout)
+    stage = doc["stages"][-1]
+    marker = "PortalFlow cache: could not publish rows;"
+    if not (doc["exit"] == result.returncode == 1 and stage["name"] == "VVIS"
+            and stage["exit"] == 3 and len(stage["warnings"]) == 1
+            and stage["warnings"][0].startswith(marker)
+            and b"[VVIS] " + marker.encode() in result.stderr):
+        raise RuntimeError("cache warning", stage, result.stderr[-500:])
+    print("PASS cache warning")
+
+
 def main(binary):
     with tempfile.TemporaryDirectory(prefix="probe test ", dir=os.getenv("PI_SCRATCHPAD")) as d:
         root = Path(d).resolve()
@@ -121,6 +148,7 @@ def main(binary):
             (root / name).touch()
         for mode in ("different", "same", "failure"):
             check(binary, root / "vbsp.exe", root, mode)
+        check_cache_warning(binary, root)
 
 
 if __name__ == "__main__":

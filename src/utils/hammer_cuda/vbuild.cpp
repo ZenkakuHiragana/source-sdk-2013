@@ -231,6 +231,13 @@ struct Running
                            lower.find("incomplete bsp material") != Text::npos ||
                            (lower.find("material ") != Text::npos && lower.find("not found") != Text::npos) ||
                            lower.find("missing material") != Text::npos || lower.find("unable to load model") != Text::npos;
+            // VVIS emits these warnings without a "Warning:" prefix. Ordinary
+            // cache hits and misses are status messages, not diagnostics.
+            if (stage.name == "VVIS" &&
+                (lower.find("portalflow cache: could not publish rows") != Text::npos ||
+                 lower.find("portalflow cache: unavailable") != Text::npos ||
+                 lower.find("portalflow cache: ignored") != Text::npos))
+                warning = true;
             if (warning) stage.warnings.push_back(Diagnostic(line));
             if (warning || report.verbose) std::cerr << "[" << stage.name << "] " << line << "\n";
             for (auto word : {"leaked!", "no vis information", "mismatch", "discarded", "interrupted"})

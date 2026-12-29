@@ -83,7 +83,9 @@ VVIS has stage exit -1. Check the overall exit and fallback too.
 With a requested cache, check `viscache` on the completed VVIS stage:
 `hit`, `miss` or `unused` (no confirmed lookup, including a CPU run or
 unavailable cache). A dry run reports `planned`. Check the warnings:
-a miss does not guarantee a successful write.
+a miss does not guarantee a successful write. If VVIS reports
+`could not publish rows`, the current result is still usable but
+the cache was not updated. Look in VVIS warnings or on stderr.
 
 ## Scope and failure behavior
 
@@ -103,7 +105,8 @@ Each child has a one-hour limit. A per-output lock excludes another vbuild,
 not other editors or compilers. A forced kill can leave temporary files.
 The driver checks completion logs and required lumps, not artistic correctness.
 
-For a repeatable test, supply a small deterministic map to:
+From `src\utils\hammer_cuda`, use absolute paths and a small
+deterministic map:
 
     python check_vbuild.py VBUILD_EXE GAME_DIR MAP_VMF
 
@@ -119,3 +122,5 @@ To test speculative PRT rejection without game content, run
 `python check_probe.py PATH_TO_EXE` from this directory in the same
 x64 MSVC prompt. The test compiles its own fake children. They force
 matching portals, different portals and a failed normal VBSP.
+A separate case checks that a cache write warning is reported
+but the preceding miss is not a warning.
