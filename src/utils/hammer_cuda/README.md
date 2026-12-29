@@ -3,6 +3,8 @@
 The normal SDK build does not need CUDA. Without an explicit switch, the tools
 use their CPU paths. No engine, BSP format or Hammer changes are required.
 
+[vbuild](VBUILD.md) runs all three stages from one Hammer command or CLI.
+
 ## Build and run
 
 [Part 1](PART1.md) covers the clean Windows build and acceptance
