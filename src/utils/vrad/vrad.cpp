@@ -1909,6 +1909,10 @@ int CountClusters( void )
 }
 
 
+#ifdef _WIN64
+#include "../hammer_cuda/early_vis.inc"
+#endif
+
 /*
 =============
 RadWorld
@@ -1971,6 +1975,13 @@ void RadWorld_Start()
 
 	// add displacement faces to cluster table
 	AddDispsToClusterTable();
+
+#ifdef _WIN64
+	// The first light PVS is built by CreateDirectLights. Cluster setup
+	// and patch subdivision above need the cluster count but not the rows.
+	if (EarlyVisPending())
+		FinishEarlyVis();
+#endif
 
 	// create directlights out of patches and lights
 	CreateDirectLights ();
@@ -2437,6 +2448,11 @@ void VRAD_LoadBSP( char const *pFilename )
 	StaticPropMgr()->Init();
 	StaticDispMgr()->Init();
 
+#ifdef _WIN64
+	if (earlyTag[0])
+		PrepareEarlyVis();
+	else
+#endif
 	if (!visdatasize)
 	{
 		Msg("No vis information, direct lighting only.\n");
@@ -2640,6 +2656,7 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 	g_cudaDirect = g_checkDirect = false;
 	g_cudaTransfers = g_checkTransfers = g_noTransferReuse = false;
 	g_cudaLeaf = g_checkLeaf = false;
+	earlyTag[0] = 0;
 	g_autoCuda = false;
 	g_cudaProps = g_checkProps = false;
 #endif
@@ -2652,6 +2669,11 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 	for( i=1 ; i<argc ; i++ )
 	{
 #ifdef _WIN64
+		if (!Q_stricmp(argv[i], "-early_vis"))
+		{
+			SetEarlyTag(i + 1 < argc ? argv[++i] : NULL);
+			continue;
+		}
 		if ( !Q_stricmp(argv[i],"-cuda_auto") )
 		{
 			g_autoCuda = true;
@@ -3299,6 +3321,12 @@ int RunVRAD( int argc, char **argv )
 	}
 
 #ifdef _WIN64
+	if (earlyTag[0] &&
+	    (!LocalAutoLighting() || !g_cudaSky || CheckingLighting() || !CurrentPair() ||
+	     onlydetail || g_bOnlyStaticProps || !numbounce || do_fast || g_bTextureShadows ||
+	     g_flSkySampleScale != 16.0f ||
+	     (EarlyVisPending() && GetFileType(GetStdHandle(STD_INPUT_HANDLE)) != FILE_TYPE_PIPE)))
+		Error("Early VIS: private -both -final -cuda_auto jobs only.");
 	if (g_checkDirect && (g_noSkyReuse || g_checkSky))
 		Error("CUDA direct check needs sky reuse; run the independent sky check separately.\n");
 	if ((g_checkSky || g_checkDirect) && (onlydetail || g_bOnlyStaticProps

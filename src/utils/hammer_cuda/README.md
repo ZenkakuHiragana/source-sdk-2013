@@ -8,6 +8,7 @@ use their CPU paths. No engine, BSP format or Hammer changes are required.
 [Part 1](PART1.md) covers the clean Windows build and acceptance
 checks. It also documents the early-PRT protocol for developers;
 the local benchmark driver itself is not included.
+For the optional VRAD extension see [Private early VIS](#private-early-vis).
 
 1. Build the SDK's Release x64 VVIS and VRAD DLLs and launchers as usual.
    Use a private SDK checkout/output directory if you already have tools in
@@ -933,3 +934,65 @@ isolate a stage. VRAD alone uses the VIS already present in its input.
 ```bat
 python src\utils\hammer_cuda\check_map.py --bin game\bin\x64 --game PATH_TO_MOD PATH_TO_MAP.bsp NEW_OUTPUT_DIR
 ```
+
+## Private early VIS
+
+**Do not put `-early_vis` in Hammer.**
+This optional Windows x64 driver protocol lets VRAD prepare
+the ray tree and patches while Full VVIS finishes.
+Ordinary VRAD and the Part 1 runner do not use it.
+
+Use matching tools on trusted local inputs.
+Do not use `vrad.redirect`, other writers, caches,
+incremental lighting or diagnostic modes.
+Set the same game search paths as in a serial run.
+Keep loose assets out of the private job directories.
+
+1. Follow the [early-PRT contract](PART1.md#private-early-prt-contract)
+   through the B confirmation. Require a successful VBSP and
+   two identical PRTs, each equal to the original snapshot.
+   VVIS updates its own private copy of the fresh BSP.
+   Keep the original, still without VIS, for VRAD.
+   The two files must have the same map name in separate
+   directories. Do not hard-link them.
+2. Generate a new `tag = secrets.token_hex(8)` for this job.
+   Start VRAD with that tag, a private binary stdin pipe and
+   a file-backed log. MAP names the **VRAD** input.
+   Use `vrad.exe -both -final -cuda_auto -early_vis TAG`
+   followed by `-game MOD MAP`. The LDR pass sets the cluster
+   count from the leaves. It waits for visibility before
+   creating the first direct light. HDR reads the LDR output.
+3. Require Full VVIS success, including the Part 1 log
+   confirmation. Verify that the VRAD input still matches
+   the original VBSP bytes. Call
+   [early_vis_message](early_vis.py) with the tag,
+   those original bytes and the completed VVIS bytes.
+   Send the returned bytes once and close stdin.
+4. Accept only the VRAD file, after successful exit, one
+   `Early VIS: joined` line, two completed lighting passes,
+   clean logs and output verification. The driver must bound
+   each child's lifetime, including lighting after the join.
+   On any failure, close the pipe, stop and reap remaining
+   children and discard the job. Retry serially from scratch.
+
+The helper accepts a restricted uncompressed BSP v20 layout
+with v1 leaves. It compares all lumps, allowing relocated
+game entries, generated empty ambient samples, VIS, fog
+flags and water distances. The DLL checks the job tag,
+counts, checksums, PVS and PAS rows, fog values and EOF.
+The pipe has one 300-second timeout at the barrier.
+The tag and CRCs detect mix-ups and transfer errors.
+Only the driver can ensure VVIS solved this particular map.
+
+To test without a scheduler, run this command here.
+Use paths to the new VRAD executable, the game directory,
+a small fresh VBSP file and its Full VVIS result, in order:
+
+```bat
+python check_early_vis.py VRAD_EXE MOD RAW_BSP VIS_BSP
+```
+
+The [integration test](check_early_vis.py) uses temporary
+copies. It checks that rejected runs leave the input bytes
+unchanged and compares the two lighting results byte for
+byte. It does not measure overlap.
