@@ -541,6 +541,10 @@ IVRadDispMgr *StaticDispMgr( void );
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
+#ifdef _WIN64
+bool UseLocalSampleWindings();
+#endif
+
 inline bool ValidDispFace( dface_t *pFace )
 {
 	if( !pFace ) { return false; }

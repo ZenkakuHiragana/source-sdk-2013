@@ -28,6 +28,8 @@ struct winding_t
 };
 
 #define	MAX_POINTS_ON_WINDING	64
+// ClipWindingEpsilon requests numpoints + 4, inclusive.
+enum { WINDING_POOL_SIZE = MAX_POINTS_ON_WINDING + 5 };
 
 // you can define on_epsilon in the makefile as tighter
 // point on plane side epsilon
@@ -37,6 +39,22 @@ struct winding_t
 #define	ON_EPSILON	0.1
 #endif
 
+
+#if defined(VRAD) && defined(_WIN64)
+// Within a brush face, recycle only windings that the caller has
+// already freed. Live sample windings keep their normal ownership.
+class CFaceWindingScope
+{
+public:
+	explicit CFaceWindingScope( bool enable );
+	~CFaceWindingScope();
+	CFaceWindingScope( const CFaceWindingScope & ) = delete;
+	CFaceWindingScope &operator=( const CFaceWindingScope & ) = delete;
+
+private:
+	winding_t *m_heads[WINDING_POOL_SIZE];
+};
+#endif
 
 winding_t	*AllocWinding (int points);
 vec_t	WindingArea (winding_t *w);

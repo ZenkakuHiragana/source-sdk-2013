@@ -1199,6 +1199,13 @@ void MakeTransfer( int ndxPatch1, int ndxPatch2, transfer_t *all_transfers )
 }
 
 
+#ifdef _WIN64
+transfer_t *ClaimTransferRow(int id, int count);
+void BeginTransferRows();
+size_t FinishTransferRows();
+const int *TransferReceiverOrder();
+#endif
+
 void MakeScales ( int ndxPatch, transfer_t *all_transfers )
 {
 	int		j;
@@ -1215,7 +1222,11 @@ void MakeScales ( int ndxPatch, transfer_t *all_transfers )
 	{
 
 
-		patch->transfers = ( transfer_t* )calloc (1, patch->numtransfers * sizeof(transfer_t));
+#ifdef _WIN64
+		patch->transfers = ClaimTransferRow(ndxPatch,patch->numtransfers);
+		if (!patch->transfers)
+#endif
+			patch->transfers = ( transfer_t* )calloc (1, patch->numtransfers * sizeof(transfer_t));
 		if (!patch->transfers)
 			Error ("Memory allocation failure");
 
@@ -1583,6 +1594,10 @@ static bool CheckingLighting()
 {
 	return g_checkProps || g_checkDirect || g_checkSky || g_checkTransfers || g_checkLeaf || g_checkCudaBounces;
 }
+bool UseLocalSampleWindings()
+{
+	return LocalAutoLighting() && !g_bDumpPatches && !CheckingLighting();
+}
 void BeginTransferRays(bool check);
 void EndTransferRays();
 void BeginFinalSky(bool check, bool reuse, bool direct, bool verifyDirect);
@@ -1611,6 +1626,9 @@ void GatherLight (int threadnum, void *pUserData)
 	CPatch		*patch;
 	Vector		sum, v;
 #ifdef _WIN64
+	// The directory is a checked permutation of all patches. Only the
+	// receiver changes; inner sums and the subsequent CollectLight do not.
+	const int *order = pUserData ? TransferReceiverOrder() : NULL;
 	int first = 0, end = 0;
 #endif
 
@@ -1627,7 +1645,8 @@ void GatherLight (int threadnum, void *pUserData)
 				first = range * GatherRange;
 				end = min(first + GatherRange, g_Patches.Count());
 			}
-			j = first++;
+			j = order ? order[first] : first;
+			++first;
 		}
 		else
 #endif
@@ -2215,6 +2234,7 @@ bool RadWorld_Go()
 
 #ifdef _WIN64
 			const bool share = g_cudaTransfers && !g_checkTransfers && !g_noTransferReuse;
+			size_t transferCommit = 0;
 			const bool restored = share && g_bHDR && RestoreTransferTable();
 			if (!restored)
 			{
@@ -2223,10 +2243,16 @@ bool RadWorld_Go()
 					gpu.Wait();
 					BeginTransferRays(g_checkTransfers);
 				}
+				if (share && !g_bHDR)
+					BeginTransferRows();
 				MakeAllScales();
 				if (g_cudaTransfers)
 					EndTransferRays();
+				if (share && !g_bHDR)
+					transferCommit = FinishTransferRows();
 			}
+			if (share && !g_useCudaBounces)
+				StartLeafLead(transferCommit);
 #else
 			MakeAllScales();
 #endif

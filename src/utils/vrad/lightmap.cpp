@@ -649,6 +649,11 @@ bool BuildSamplesAndLuxels_DoFast( lightinfo_t *pLightInfo, facelight_t *pFaceLi
 //-----------------------------------------------------------------------------
 bool BuildFacesamples( lightinfo_t *pLightInfo, facelight_t *pFaceLight )
 {
+#if defined(VRAD) && defined(_WIN64)
+	// HDR replays visibility and exposes contention in the polygon pool.
+	// On the full LDR trace, recycling here did not consistently pay off.
+	CFaceWindingScope recycle( g_bHDR && UseLocalSampleWindings() );
+#endif
 	// lightmap size
 	int width = pLightInfo->face->m_LightmapTextureSizeInLuxels[0]+1;
 	int height = pLightInfo->face->m_LightmapTextureSizeInLuxels[1]+1;
@@ -3482,6 +3487,7 @@ void BuildFacelights (int iThread, int facenum)
 
 #ifdef _WIN64
 	FaceSkyBatch batch;
+	batch.ChooseBuffer(iThread,numGroups);
 	batch.count = batch.numProbes = 0;
 	batch.entries=skyReuse.ForFace(facenum,numGroups);
 #endif

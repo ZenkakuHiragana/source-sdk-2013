@@ -442,12 +442,24 @@ With the matching Windows x64 launcher, `-cuda_transfers` can reuse the
 normalized LDR transfer rows in HDR **within one process only**. VRAD
 compares the ray scene, PVS, ordered face/cluster lists, patch geometry,
 windings and sky flags byte for byte before attaching the rows. It never
-reuses light colors or bounce results. After the last LDR bounce VRAD
-copies and releases one row at a time. The snapshot is in RAM and is
-limited to 4 GiB total (1280 MiB for the input key), and one fifth of
-the remaining physical and commit memory at allocation. The destination
-is committed up front; returning rows can reduce resident duplication,
-but does not guarantee an immediate drop in the process working set.
+reuses light colors or bounce results. Each nonempty row is normalized
+directly into the launcher's process-private allocation. A directory
+records patch indices in allocation order without changing the order
+of terms within a row. CPU gathers can process receivers in storage order
+after checking that every patch occurs exactly once, including empty rows.
+Look for `Transfer rows in place:` after LDR and
+`Transfer reuse matched:` in HDR. The address reservation is capped
+at 4 GiB (1280 MiB for the key) and one sixth of available physical
+and commit memory at setup. VRAD commits space on demand in blocks
+of up to 2 MiB and checks the one-fifth budget again before publishing.
+If a block fails, subsequent LDR rows use the normal heap, and the
+entire HDR table is computed independently. A row reservation failure,
+a changed scene and a rejected row directory have separate log messages.
+With local automatic CPU bounces and at least four threads, VRAD may also
+start the LDR leaf intersection work before the bounces. Look for
+`Leaf lead: matched` to see how many rays were actually used. It checks
+the scene again after the workers join, verifies each group of origins,
+and traces missing or mismatched samples at normal shading time.
 No sidecar or shared disk cache is created.
 
 Different inputs, insufficient memory, an older launcher or a loaded
@@ -666,6 +678,25 @@ masks in either order, not the availability of sort scratch.
 ```bat
 cl /nologo /std:c++17 /O2 /EHsc check_packets.cpp /Fo"%BIN%\check_packets.obj" /Fe:"%BIN%\check_packets.exe" && "%BIN%\check_packets.exe"
 ```
+
+Repeat on a tree that fits exactly 24 levels as well as the one
+that requires a retry at 25. Leaf lengths 0, 1, 2, 3, 17 and 65 test
+the first and last index; equal-distance sky and wall hits check that
+the first hit still wins. The ordinary run checks results, not unused
+reads beyond a leaf. Use both tools below on the same executable to
+check device accesses and warp synchronization (CUDA Toolkit on PATH).
+
+```bat
+compute-sanitizer --tool memcheck --error-exitcode 31 "%BIN%\check_packets.exe"
+compute-sanitizer --tool synccheck --error-exitcode 31 "%BIN%\check_packets.exe"
+```
+
+For dispatch verification, trace the launches with a CUDA profiler.
+In the depth-24 group (after the large segment test), expect 65
+`segments<true>` and 8 `visibility<false,true>` launches; in the depth-25
+group expect 65 `segments<false>` and 8 `visibility<false,false>`.
+Sunlight remains `visibility<true,false>` in both groups. Output masks
+alone cannot detect a silent fallback to checked kernels at depth 24.
 
 The following checks both LDR and HDR in a new directory. Add
 `--final-sky` to check sky visibility too on a map with ambient sky light.

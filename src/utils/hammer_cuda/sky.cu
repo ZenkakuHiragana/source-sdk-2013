@@ -18,7 +18,7 @@ namespace sky
 // Geometry is the SDK's own optimized tree. The CPU does not intersect each
 // ray independently: even an inactive lane may hit a triangle in a leaf
 // visited on behalf of another lane. Keep each SSE packet in four CUDA lanes.
-enum { MaxBatch = 128, Depth = 24, Radius = 128 };
+enum { Depth = 24, Radius = 128 };
 struct Scale { float length, inverse, rsqrt; };
 struct Lengths
 {
@@ -50,7 +50,6 @@ struct Data
 	Vec mins, maxs;
 	float length, epsilon;
 	int skyFlag;
-	bool bounded;
 	const Tables *math;
 	const Vec *directions;
 	const int2 *nodes;
@@ -70,8 +69,12 @@ __device__ inline float dot(Vec a, Vec b) { return (a.x*b.x + a.y*b.y) + a.z*b.z
 #include "schedule.cuh"
 namespace sky
 {
-// A short-circuit must not hide a possible stack overflow. Only opt in
-// when the entire tree fits. Bound the check even for a non-tree input.
+// Each pending branch belongs to a different ancestor of the current
+// node. A tree of height <= Depth therefore needs at most Depth entries,
+// including for packets which visit both children at every split.
+// A segment shortcut must never conceal an otherwise required Retry.
+// Limit visits by the number of nodes even for malformed graphs. Keep
+// the checked traversal on any failure to establish the bound.
 static bool fitsStack(const Scene &s, int node, int depth, int &budget)
 {
 	if (node < 0 || node >= s.nNodes || --budget < 0)
@@ -104,12 +107,15 @@ __device__ inline bool invalid(float v)
 
 struct Pending { int index; float lo, hi; };
 
+// WholePoint consumes a preloaded record. Unbounded trees, vertices
+// and direct lights keep the checked traversal and lazy field loads.
+template<bool WholePoint>
 __device__ inline void hitTriangle(const DeviceTriangle &tri, Vec start, Vec dir,
 								 float &distance, int &id, int skip)
 {
 	// raytrace.cpp's FourZeros (also used for both edge tests) is 1e-10.
 	const float eps = 1.0e-10f;
-	float4 plane = __ldg(&tri.plane);
+	float4 plane = WholePoint ? tri.plane : __ldg(&tri.plane);
 	Vec normal = {plane.x,plane.y,plane.z};
 	float d = dot(dir,normal);
 	if (!(fabsf(d) > eps))
@@ -117,11 +123,23 @@ __device__ inline void hitTriangle(const DeviceTriangle &tri, Vec start, Vec dir
 	float t = (plane.w - dot(start,normal)) / d;
 	if (!(t > eps && t < distance))
 		return;
-	int4 a0 = __ldg(&tri.first);
-	int4 b0 = __ldg(&tri.second);
+	int4 a0 = WholePoint ? tri.first : __ldg(&tri.first);
+	int4 b0 = WholePoint ? tri.second : __ldg(&tri.second);
 	int c0 = b0.w & 255, c1 = (unsigned(b0.w) >> 8) & 255;
-	float x = axis(start,c0) + t * axis(dir,c0);
-	float y = axis(start,c1) + t * axis(dir,c1);
+	float x, y;
+	if (WholePoint)
+	{
+		// Move the projection after t*dir + start. Every selected component
+		// uses the original two rounded operations (--fmad=false).
+		Vec point = add(start, mul(dir,t));
+		x = axis(point,c0);
+		y = axis(point,c1);
+	}
+	else
+	{
+		x = axis(start,c0) + t * axis(dir,c0);
+		y = axis(start,c1) + t * axis(dir,c1);
+	}
 	float a = (__int_as_float(a0.y)*x + __int_as_float(a0.z)*y) + __int_as_float(a0.w);
 	float b = (__int_as_float(b0.x)*x + __int_as_float(b0.y)*y) + __int_as_float(b0.z);
 	if (a0.x != skip && a >= eps && b >= eps && b+a <= 1.f)
@@ -129,6 +147,14 @@ __device__ inline void hitTriangle(const DeviceTriangle &tri, Vec start, Vec dir
 		distance = t;
 		id = a0.x;
 	}
+}
+
+// The specialized path issues all three record loads together. This is
+// still a read of one indexed triangle; no scene expansion or reordering.
+__device__ inline DeviceTriangle readTriangle(const Data &s, int slot)
+{
+	const DeviceTriangle &t = s.triangles[__ldg(s.indices + slot)];
+	return {__ldg(&t.plane), __ldg(&t.first), __ldg(&t.second)};
 }
 
 // Return one visibility bit per lane, or Retry for the whole packet. No
@@ -161,7 +187,7 @@ __device__ inline bool voted(unsigned wave, unsigned mask, bool value)
 	return (__ballot_sync(wave, value) & mask) != 0;
 }
 
-template<bool Vertex=false, bool Segment=false>
+template<bool Vertex=false, bool Segment=false, bool Bounded=false>
 __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec start, Vec dir,
                            float length, int signs, int allowFlags, int skip=-1)
 {
@@ -199,7 +225,7 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 			bool farSide = voted<Vertex>(wave, mask, lo <= hi && t <= hi);
 			if (dim != 3 && nearSide && farSide)
 			{
-				if (top == Depth)
+				if (!Bounded && top == Depth)
 					retry = true;
 				else
 					stack[top++] = {left + (side ^ 1), fmaxf(lo,t), hi};
@@ -219,11 +245,35 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 		// itself (strict less-than). The CPU's mailbox isn't needed.
 		int left = node.x >> 2;
 		int count = retry ? 0 : node.y;
-		for (int i=0; i<count; ++i)
-			hitTriangle(s.triangles[s.indices[left+i]],start,dir,closest,hit,skip);
+		if (Bounded && Segment)
+		{
+			// Keep the current record in registers while requesting the next.
+			// A leaf may be empty; never read past its last triangle.
+			if (count > 0)
+			{
+				DeviceTriangle next = readTriangle(s,left);
+				for (int i=0; i<count; ++i)
+				{
+					DeviceTriangle currentTri = next;
+					if (i+1 < count)
+						next = readTriangle(s,left+i+1);
+					hitTriangle<true>(currentTri,start,dir,closest,hit,skip);
+				}
+			}
+		}
+		else if (Bounded)
+		{
+			for (int i=0; i<count; ++i)
+				hitTriangle<true>(readTriangle(s,left+i),start,dir,closest,hit,skip);
+		}
+		else
+		{
+			for (int i=0; i<count; ++i)
+				hitTriangle<false>(s.triangles[s.indices[left+i]],start,dir,closest,hit,skip);
+		}
 		bool need = voted<Vertex>(wave, mask, hi <= closest);
 		bool more = !retry && top && (!count || need);
-		if (Segment && s.bounded)
+		if (Segment && Bounded)
 		{
 			// All four opaque segments must already have a blocker strictly
 			// before their endpoint. Later hits can only decrease closest.
@@ -246,7 +296,7 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 	return hit == -1 || !(closest < length) || (hit & allowFlags);
 }
 
-template<bool Vertex=false>
+template<bool Vertex=false, bool Bounded=false>
 __device__ int trace(unsigned wave, const Data &s, unsigned mask, Vec start, Vec delta, float &invNorm,
 						int skip=-1, const Lengths *disc=nullptr)
 {
@@ -263,7 +313,7 @@ __device__ int trace(unsigned wave, const Data &s, unsigned mask, Vec start, Vec
 	bool bad = signs != first || invalid(dir.x) || invalid(dir.y) || invalid(dir.z);
 	if (!keepPacket<Vertex>(wave, !anyLane<Vertex>(mask, bad)))
 		return Retry;
-	return walk<Vertex>(s,wave,mask,start,dir,scale.length,signs,s.skyFlag,skip);
+	return walk<Vertex,false,Bounded>(s,wave,mask,start,dir,scale.length,signs,s.skyFlag,skip);
 }
 
 // The static-prop caller duplicates one position/normal into all four
@@ -306,6 +356,7 @@ __global__ void vertexVisibility(Data s, const VertexRay *rays, int count, unsig
 // Match AddToRayStream + FlushStreamEntry. The sign bucket was chosen
 // before normalization (negative zero is in the positive half). In
 // particular, hitting a sky triangle does *not* pass a transfer ray.
+template<bool Bounded>
 __global__ void segments(Data s, const Vec *points, const SegmentPacket *packets,
                          int count, unsigned char *output, const int *order)
 {
@@ -334,7 +385,7 @@ __global__ void segments(Data s, const Vec *points, const SegmentPacket *packets
 		Vec dir = mul(delta,reciprocal(length,s.math));
 		bool invalidDir = invalid(dir.x) || invalid(dir.y) || invalid(dir.z);
 		if (keepPacket<false>(wave, !__any_sync(mask, invalidDir)))
-			result = walk<false,true>(s,wave,mask,start,dir,length,signs,0);
+			result = walk<false,true,Bounded>(s,wave,mask,start,dir,length,signs,0);
 	}
 	unsigned bits = __ballot_sync(mask,result != 0);
 	if ((i & 3)==0)
@@ -376,7 +427,7 @@ __global__ void faceVisibility(Data s, const FaceRay *input, int count, unsigned
 // A disc direction has its own length, and the CPU has already
 // accepted the quartet for the entire sun. Only ambient sky tests
 // per-direction normals. Both use the ordinary length for recursion.
-template<bool Sun>
+template<bool Sun, bool Bounded=false>
 __global__ void visibility(Data s, const Probe *input, int count, int stride, unsigned char *output,
 						   const Solar *disc)
 {
@@ -402,13 +453,13 @@ __global__ void visibility(Data s, const Probe *input, int count, int stride, un
 		Vec offset = Sun ? disc[j].delta : mul(s.directions[j],-s.length);
 		Vec delta = sub(add(offset,origin),origin);
 		float invNorm;
-		int sees = trace(wave, s, mask, origin, delta, invNorm, -1, Sun ? &disc[j].samples : nullptr);
+		int sees = trace<false,Bounded>(wave, s, mask, origin, delta, invNorm, -1, Sun ? &disc[j].samples : nullptr);
 		bool follow = sees != Retry && p.recurse && __any_sync(mask, sees);
 		if (keepPacket<false>(wave, follow))
 		{
 			Vec sky = p.skyOrigin[lane];
 			Vec end = add(mul(mul(delta,invNorm),s.length),sky);
-			int skySees = trace(wave, s, mask, sky, sub(end,sky), invNorm);
+			int skySees = trace<false,Bounded>(wave, s, mask, sky, sub(end,sky), invNorm);
 			sees = skySees == Retry ? Retry : (sees & skySees);
 		}
 		unsigned bits = __ballot_sync(mask, sees != 0);
@@ -498,6 +549,12 @@ struct Context
 	SRWLOCK lock = SRWLOCK_INIT;
 	Request *head = nullptr, *tail = nullptr;
 	bool failed = false;
+	// Dispatch only the measured specializations. The bound permits
+	// removing the overflow check and stopping fully blocked segments.
+	// Whole-point projection and full-record loads do not require that
+	// proof but are bundled here to leave other kernels unchanged. Only
+	// segments read one additional triangle ahead within the same leaf.
+	bool shortTree = false;
 	bool vertices = false;
 	bool direct = false; // borrows Data, owns lanes and optional disc table
 	const Solar *disc = nullptr;
@@ -539,7 +596,7 @@ struct Context
 			return false;
 		tables.order.init(!origins && !vertices ? s.directions : nullptr);
 		int budget = s.nNodes;
-		data.bounded = origins && fitsStack(s, 0, 0, budget);
+		shortTree = !vertices && s.nodes && fitsStack(s, 0, 0, budget);
 		data.mins=s.mins;
 		data.maxs=s.maxs;
 		data.length=s.length;
@@ -657,13 +714,21 @@ struct Context
 			const int *order;
 			if (!lane.order.prepare(points, packets, count, lane.stream, order))
 				return false;
-			segments<<<(count*4+127)/128,128,0,lane.stream>>>(data,points,packets,count,lane.out,order);
+			int blocks = (count*4+127)/128;
+			if (shortTree)
+				segments<true><<<blocks,128,0,lane.stream>>>(data,points,packets,count,lane.out,order);
+			else
+				segments<false><<<blocks,128,0,lane.stream>>>(data,points,packets,count,lane.out,order);
 		}
 		else
 		{
 			int stride = (count+7)&~7;
-			visibility<false><<<(Directions*stride*4+127)/128,128,0,lane.stream>>>(data,
-				reinterpret_cast<const Probe *>(lane.in),count,stride,lane.out,nullptr);
+			auto probes = reinterpret_cast<const Probe *>(lane.in);
+			int blocks = (Directions*stride*4+127)/128;
+			if (shortTree)
+				visibility<false,true><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,nullptr);
+			else
+				visibility<false,false><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,nullptr);
 		}
 		return cudaGetLastError()==cudaSuccess
 		    && cudaMemcpyAsync(lane.hostOut,lane.out,count*outSize,cudaMemcpyDeviceToHost,lane.stream)==cudaSuccess

@@ -552,13 +552,22 @@ static int AmbientPointCount(int leafID)
 	return sampleCount;
 }
 
+static void AmbientPoints(int iThread, int leafID, int sampleCount, Vector *points)
+{
+	CUtlVector<dplane_t> leafPlanes;
+	CLeafSampler sampler(iThread);
+	GetLeafBoundaryPlanes(leafPlanes,leafID);
+	// Sampling uses a per-leaf generator. Neither color accumulation nor
+	// pruning consumes random numbers. Preserve the input and output order.
+	for (int i=0; i<sampleCount; ++i)
+		sampler.GenerateLeafSamplePosition(leafID,leafPlanes,points[i]);
+}
+
+#include "../hammer_cuda/leaf_lead.inc"
+
 void ComputeAmbientForLeaf( int iThread, int leafID, CUtlVector<ambientsample_t> &list,
 	leafgpu::Batch *scratch = NULL )
 {
-	CUtlVector<dplane_t> leafPlanes;
-	CLeafSampler sampler( iThread );
-
-	GetLeafBoundaryPlanes( leafPlanes, leafID );
 	list.RemoveAll();
 	int sampleCount = AmbientPointCount(leafID);
 	if ( !sampleCount )
@@ -567,11 +576,8 @@ void ComputeAmbientForLeaf( int iThread, int leafID, CUtlVector<ambientsample_t>
 		// NOTE: We copy the nearest non-solid leaf sample pointers into this leaf at the end
 		return;
 	}
-	// Sampling uses a per-leaf generator. Neither color accumulation nor
-	// pruning consumes random numbers. Preserve the input and output order.
 	Vector points[leafgpu::MaxSamples];
-	for (int i=0; i<sampleCount; ++i)
-		sampler.GenerateLeafSamplePosition(leafID,leafPlanes,points[i]);
+	AmbientPoints(iThread,leafID,sampleCount,points);
 	bool check=false;
 #ifdef _WIN64
 	if (leafPass.context)
@@ -761,7 +767,7 @@ void ComputePerLeafAmbientLighting()
 #ifdef _WIN64
 		if (g_bHDR && !g_cudaLeaf)
 			LeafCache::Discard("disabled");
-		if (g_cudaLeaf && !BeginLeafPass(g_checkLeaf))
+		if (g_cudaLeaf && !FinishLead() && !BeginLeafPass(g_checkLeaf))
 		{
 			if (g_checkLeaf)
 				Error("CUDA leaf check unavailable.\n");

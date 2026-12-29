@@ -287,6 +287,12 @@ static int CompressAndCrosscheckClusterVis( int clusternum )
 CalcPortalVis
 ==================
 */
+// Private to the uncached local driver. Portal rows alone can be
+// computed from the PRT. They are speculative until the SAME VBSP has
+// succeeded, the driver has compared the PRT, and we have read the BSP.
+static bool g_earlyPortals = false;
+static void ReadWorld( const char *mapFile );
+
 void CalcPortalVis (void)
 {
 	int		i;
@@ -313,6 +319,8 @@ void CalcPortalVis (void)
 	{
 		if ( !TryFlow() )
 		{
+			if ( g_earlyPortals )
+				Error( "Early PRT: GPU solve unavailable; run ordinary VVIS instead." );
 			if ( g_cudaFlowMode == FlowCheck )
 				Error( "Cannot verify PortalFlow: GPU result unavailable." );
 			RunThreadsOnIndividual (g_numportals*2, true, PortalFlow);
@@ -335,7 +343,42 @@ void CalcVisTrace (void)
 CalcVis
 ==================
 */
-void CalcVis (void)
+static void BeginVisMap()
+{
+	vismap = vismap_p = dvisdata;
+	dvis->numclusters = portalclusters;
+	vismap_p = (byte *)&dvis->bitofs[portalclusters];
+
+	vismap_end = vismap + MAX_MAP_VISIBILITY;
+}
+
+static void FinishEarlyRead( const char *mapFile )
+{
+	// The parent sends one byte only after a successful, isolated VBSP.
+	// EOF, a timeout or an unexpected byte must not write anything.
+	HANDLE pipe = GetStdHandle( STD_INPUT_HANDLE );
+	DWORD start = GetTickCount();
+	DWORD pending = 0;
+	while ( PeekNamedPipe( pipe, NULL, 0, NULL, &pending, NULL ) && !pending )
+	{
+		if ( GetTickCount() - start >= 300000 )
+			Error( "Early PRT: timed out waiting for VBSP." );
+		Sleep( 10 );
+	}
+	char ready = 0;
+	DWORD got = 0;
+	if ( !pending || !ReadFile( pipe, &ready, 1, &got, NULL ) || got != 1 || ready != 'B' )
+		Error( "Early PRT: VBSP did not confirm the input." );
+
+	ReadWorld( mapFile );
+	if ( g_bUseRadius || visdatasize )
+		Error( "Early PRT: radius or existing VIS; discarding rows." );
+	// LoadBSPFile owns dvisdata, including the header used by the merge.
+	BeginVisMap();
+	Msg( "Early PRT: confirmed a fresh BSP without a visibility radius.\n" );
+}
+
+void CalcVis (const char *mapFile)
 {
 	int		i;
 
@@ -353,6 +396,8 @@ void CalcVis (void)
 	SortPortals ();
 
 	CalcPortalVis ();
+	if ( g_earlyPortals )
+		FinishEarlyRead( mapFile );
 
 	//
 	// assemble the leaf vis lists by oring the portal lists
@@ -497,11 +542,7 @@ void LoadPortals (char *name)
 	originalvismapsize = portalclusters*leafbytes;
 	uncompressedvis = (byte*)malloc(originalvismapsize);
 
-	vismap = vismap_p = dvisdata;
-	dvis->numclusters = portalclusters;
-	vismap_p = (byte *)&dvis->bitofs[portalclusters];
 
-	vismap_end = vismap + MAX_MAP_VISIBILITY;
 		
 	for (i=0, p=portals ; i<g_numportals ; i++)
 	{
@@ -930,6 +971,10 @@ int ParseCommandLine( int argc, char **argv )
 		}
 #ifdef _WIN64
 		// Checking wins over forced CUDA, which wins over automatic selection.
+		else if ( !Q_stricmp( argv[i], "-early_prt" ) )
+		{
+			g_earlyPortals = true;
+		}
 		else if ( !Q_stricmp( argv[i], "-viscache" ) )
 		{
 			if ( i + 2 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-' )
@@ -1066,6 +1111,7 @@ void PrintUsage( int argc, char **argv )
 		"\n"
 		"  -v (or -verbose): Turn on verbose output.\n"
 #ifdef _WIN64
+		"  -early_prt      : Internal VBSP driver only (requires its input pipe).\n"
 		"  -cuda_auto      : Select CPU or CUDA from the number of portal candidates.\n"
 		"  -viscache <dir> : Reuse Full VIS rows with -cuda_auto (existing private absolute directory).\n"
 		"  -cuda           : Experimental CUDA PortalFlow (full VIS only).\n"
@@ -1128,6 +1174,31 @@ void PrintUsage( int argc, char **argv )
 }
 
 
+static void ReadWorld( const char *mapFile )
+{
+	Msg ("reading %s\n", mapFile);
+	LoadBSPFile (mapFile);
+	if (numnodes == 0 || numfaces == 0)
+		Error ("Empty map");
+	ParseEntities ();
+
+	// Check the VMF for a vis radius
+	if (!g_bUseRadius)
+	{
+		float flRadius = DetermineVisRadius( );
+		if (flRadius > 0.0f)
+		{
+			g_bUseRadius = true;
+			g_VisRadius = flRadius * flRadius;
+		}
+	}
+
+	if ( g_bUseRadius )
+	{
+		MarkLeavesAsRadial();
+	}
+}
+
 int RunVVis( int argc, char **argv )
 {
 	char	portalfile[1024];
@@ -1138,6 +1209,7 @@ int RunVVis( int argc, char **argv )
 
 	Msg( "Valve Software - vvis.exe (%s)\n", __DATE__ );
 	g_cudaFlowMode = FlowCPU;
+	g_earlyPortals = false;
 	g_bUseRadius = false;
 	g_bRadiusBounds = false;
 #ifdef _WIN64
@@ -1149,6 +1221,18 @@ int RunVVis( int argc, char **argv )
 	LoadCmdLineFromFile( argc, argv, source, "vvis" );
 	int i = ParseCommandLine( argc, argv );
 #ifdef _WIN64
+	if ( g_earlyPortals )
+	{
+		if ( g_cudaFlowMode != FlowAuto || fastvis || g_TraceClusterStart >= 0 ||
+			g_bUseRadius || inbase[0] || g_flowCacheDir )
+			Error( "Early PRT requires local uncached -cuda_auto full VIS without a radius override." );
+#ifdef MPI
+		if ( g_bUseMPI )
+			Error( "Early PRT does not support VMPI." );
+#endif
+		if ( GetFileType( GetStdHandle( STD_INPUT_HANDLE ) ) != FILE_TYPE_PIPE )
+			Error( "Early PRT requires a VBSP confirmation pipe." );
+	}
 	if ( g_flowCacheDir && ( g_cudaFlowMode != FlowAuto || fastvis || g_TraceClusterStart >= 0 ) )
 		Warning( "PortalFlow cache: ignored outside automatic full VIS.\n" );
 #endif
@@ -1199,27 +1283,8 @@ int RunVVis( int argc, char **argv )
 
 	ThreadSetDefault ();
 
-	Msg ("reading %s\n", mapFile);
-	LoadBSPFile (mapFile);
-	if (numnodes == 0 || numfaces == 0)
-		Error ("Empty map");
-	ParseEntities ();
-
-	// Check the VMF for a vis radius
-	if (!g_bUseRadius)
-	{
-		float flRadius = DetermineVisRadius( );
-		if (flRadius > 0.0f)
-		{
-			g_bUseRadius = true;
-			g_VisRadius = flRadius * flRadius;
-		}
-	}
-
-	if ( g_bUseRadius )
-	{
-		MarkLeavesAsRadial();
-	}
+	if ( !g_earlyPortals )
+		ReadWorld( mapFile );
 
 	if ( inbase[0] == 0 )
 	{
@@ -1234,12 +1299,14 @@ int RunVVis( int argc, char **argv )
 
 	Msg ("reading %s\n", portalfile);
 	LoadPortals (portalfile);
+	if ( !g_earlyPortals )
+		BeginVisMap();
 	PrepareRadiusBounds( g_bRadiusBounds );
 
 	// don't write out results when simply doing a trace
 	if ( g_TraceClusterStart < 0 )
 	{
-		CalcVis ();
+		CalcVis (mapFile);
 		CalcPAS ();
 
 		// We need a mapping from cluster to leaves, since the PVS

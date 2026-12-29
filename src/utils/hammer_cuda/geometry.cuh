@@ -149,8 +149,6 @@ DEV bool separate(Poly a, Poly b, Poly &w, bool flip, V *tmp)
 		V normal = cross(sub(pick(a.v, next), start), sub(through, start));
 		float len = dot(normal, normal);
 		bool ok = i < a.n && positive(len);
-		if (!__any_sync(ALL, ok))
-			continue;
 		// A qualifying length squared exceeds 0.01, so no positive
 		// subnormals reach this correctly rounded reciprocal square root.
 		normal = mul(normal, __frsqrt_rn(ok ? len : 1.f));
@@ -159,6 +157,7 @@ DEV bool separate(Poly a, Poly b, Poly &w, bool flip, V *tmp)
 		// Keep the first off-plane vertex in the original order, including
 		// the closing edge (n-1, 0), which skips one endpoint at each end.
 		bool found = false;
+		#pragma unroll 2
 		for (int k = 0; k < a.n - 2; ++k)
 		{
 			int index = next == 0 ? k + 1 : (k < i ? k : k + 2);
@@ -169,9 +168,14 @@ DEV bool separate(Poly a, Poly b, Poly &w, bool flip, V *tmp)
 					p = invert(p);
 				found = true;
 			}
+			// Once an edge has its first off-plane vertex its orientation
+			// is final. Keep even invalid lanes in all warp collectives.
+			if (!__any_sync(ALL, ok && !found))
+				break;
 		}
 		ok &= found;
 		bool ahead = false;
+		#pragma unroll 2
 		for (int k = 0; k < b.n - 1; ++k)
 		{
 			int index = k < j ? k : k + 1;

@@ -1,6 +1,7 @@
 // Exercise the same headers, SDK ray tracer and Win64 pass buffers as VRAD.
 // No map, CUDA hardware, or game installation is needed.
 #include "vrad.h"
+#include "transfer_pages.h"
 #include "../hammer_cuda/rt_reuse.inc"
 #include "../hammer_cuda/sky_reuse.inc"
 #include "../hammer_cuda/leaf.h"
@@ -349,6 +350,43 @@ static void LeafCases()
 		in.hits[i].surface = {i,0.5f,float(i),-float(i)};
 		in.hits[i].flags = i&7;
 	}
+	// A full prediction is not a published LDR snapshot. Revalidate
+	// inputs, then require each leaf to match or be recomputed.
+	g_bHDR = false;
+	sharing = true;
+	// Simulate a pending transfer table too large for any current machine.
+	// A normal shading pass must still be able to start afterwards.
+	leafCache.Begin(scene,~size_t(0));
+	REQUIRE(!leafCache.slot && !ambientBuffer.data);
+	leafCache.Begin(scene);
+	REQUIRE(leafCache.slot);
+	leafCache.Store(1,points,2,in);
+	REQUIRE(!leafCache.Matches(scene));
+	leafCache.Store(0,points,1,other);
+	REQUIRE(!leafCache.Load(1,points,2,&out));
+	offsets[Directions-1].y = 1;
+	REQUIRE(!leafCache.Matches(scene));
+	offsets[Directions-1].y = 0;
+	pointCount = 3;
+	REQUIRE(!leafCache.Matches(scene));
+	pointCount = 2;
+	REQUIRE(leafCache.Matches(scene));
+	leafCache.StartShading();
+	REQUIRE(leafCache.Load(0,points,1,&out));
+	points[1].point.x = 13;
+	REQUIRE(!leafCache.Load(1,points,2,&out));
+	leafCache.Store(1,points,2,other);
+	REQUIRE(leafCache.leadRays==Directions && leafCache.snapshotRays==3*Directions);
+	leafCache.Finish(true);
+	REQUIRE(!leafCache.prepared && ambientBuffer.data);
+	g_bHDR = true;
+	leafCache.Begin(scene);
+	REQUIRE(leafCache.Load(1,points,2,&out));
+	REQUIRE(out.hits[0].surface.face==9876);
+	points[1].point.x = 12;
+	REQUIRE(!leafCache.Load(1,points,2,&out));
+	leafCache.Finish(true);
+
 	for (int test=0; test<11; ++test)
 	{
 		g_bHDR = false;
@@ -413,9 +451,111 @@ static void LeafCases()
 	sharing = allowAmbient = true;
 }
 
+static void TransferCases()
+{
+	const size_t transfer = 512u << 20, ambient = 300u << 20;
+	const size_t threshold = 5 * transfer;
+	REQUIRE(TransferFits(transfer,threshold));
+	REQUIRE(!TransferFits(transfer,threshold-1));
+	REQUIRE(!TransferFits(transfer,threshold+ambient-1,ambient));
+	REQUIRE(TransferFits(transfer,threshold+ambient,ambient));
+	REQUIRE(!TransferFits(transfer,ambient-1,ambient));
+	PassBuffer b;
+	TransferPages p;
+	const size_t budget = 2 * TransferPages::Chunk;
+	REQUIRE(!p.Begin(b,16,4,0));
+	REQUIRE(!p.Begin(b,17,4,budget));
+	REQUIRE(p.Begin(b,16,4,budget));
+	REQUIRE(!p.Begin(b,16,4,budget));
+	CPatch src[4] = {}, dest[4] = {};
+	transfer_t *late = p.Claim(3,2), *early = p.Claim(1,1);
+	REQUIRE(late && early == late+2 && p.Owns(late) && p.Owns(early));
+	late[0] = {2,0.25f}; late[1] = {0,0.375f}; early[0] = {3,0.0625f};
+	src[3].transfers = late;
+	src[3].numtransfers = 2;
+	src[1].transfers = early;
+	src[1].numtransfers = 1;
+	REQUIRE(!p.Finish(src,3,3) && !p.Finish(src,4,4));
+	src[1].transfers = late;
+	REQUIRE(!p.Finish(src,4,3));
+	src[1].transfers = early;
+	const int *order = p.Finish(src,4,3);
+	REQUIRE(order && order[0] == 3 && order[1] == 1 && order[2] == 0 && order[3] == 2);
+	int total = -1, peak = -1;
+	auto attach = [&]() { return TransferLayout::Attach(b,16,dest,4,total,peak); };
+	REQUIRE(!attach()); // still unpublished
+	b.bytes = p.next;
+	REQUIRE(p.Grow(budget)); // Back even the malformed, oversized test row.
+	p.End();
+	REQUIRE(b.data && !p.owner);
+	--b.bytes;
+	REQUIRE(!attach());
+	++b.bytes;
+	TransferLayout d(b.data,16,4);
+	*d.tag = 0;
+	REQUIRE(!attach()); // legacy count
+	*d.tag = TransferLayout::Version;
+	d.order[1] = 3;
+	REQUIRE(!attach());
+	d.order[1] = 4;
+	REQUIRE(!attach());
+	d.order[1] = 1;
+	d.order[3] = 0;
+	REQUIRE(!attach()); // duplicate empty receiver
+	d.order[3] = 2;
+	// Keep the total unchanged. The final size check alone must not
+	// be the reason either malformed directory is rejected.
+	d.counts[0] = 4;
+	d.counts[1] = -1;
+	REQUIRE(!attach());
+	d.counts[0] = 2;
+	d.counts[1] = MAX_PATCHES+1;
+	const size_t before = b.bytes;
+	b.bytes += size_t(MAX_PATCHES) * sizeof(transfer_t);
+	REQUIRE(b.bytes <= budget && !attach());
+	b.bytes = before;
+	d.counts[1] = 1;
+	dest[3].numtransfers = 1;
+	REQUIRE(!attach());
+	dest[3].numtransfers = 0;
+	for (const CPatch &row : dest)
+		REQUIRE(!row.transfers && !row.numtransfers);
+	REQUIRE(total == -1 && peak == -1);
+	REQUIRE(attach() == order && total == 3 && peak == 2);
+	REQUIRE(!dest[0].transfers && !dest[2].transfers);
+	REQUIRE(dest[3].transfers == late && dest[3].numtransfers == 2);
+	REQUIRE(dest[1].transfers == early && dest[1].numtransfers == 1);
+	REQUIRE(late[0].patch == 2 && late[1].transfer == 0.375f && early[0].patch == 3);
+	b.Clear();
+
+	struct Bad { int id, count; };
+	Bad invalid[] = {{-1,1},{4,1},{0,0},{0,-1},{0,MAX_PATCHES+1}};
+	for (const Bad &bad : invalid)
+	{
+		REQUIRE(p.Begin(b,16,4,budget));
+		REQUIRE(!p.Claim(bad.id,bad.count) && p.full);
+		p.End();
+	}
+	REQUIRE(p.Begin(b,16,1,budget));
+	REQUIRE(p.Claim(0,1) && !p.Claim(0,1));
+	p.End();
+	REQUIRE(p.Begin(b,16,4,budget));
+	transfer_t *wide = p.Claim(0,MAX_PATCHES);
+	REQUIRE(wide && p.committed == budget);
+	wide[0] = {1,0.5f};
+	REQUIRE(!p.Claim(1,MAX_PATCHES));
+	transfer_t ordinary = {};
+	REQUIRE(!p.Claim(2,1) && !p.Owns(&ordinary));
+	REQUIRE(p.Owns(wide) && wide[0].transfer == 0.5f);
+	REQUIRE(!p.Finish(src,4,MAX_PATCHES));
+	p.End();
+	REQUIRE(!b.data && !p.owner && !b.bytes);
+}
+
 int main()
 {
 	MathLib_Init(2.2f,2.2f,0,2);
+	TransferCases();
 	SplitCases();
 	LeafCases();
 	Trees();

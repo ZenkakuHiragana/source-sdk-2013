@@ -10,10 +10,30 @@ struct FaceSkyBatch
 		SkyTerm *term;
 		AmbientInput input;
 	};
-	Group groups[sky::Chunk];
+	// One TraceSkyV2 request. DirectBatch still stages at most
+	// 4*sky::Chunk direct rows, independent of the receiver capacity.
+	enum { Wide = sky::MaxBatch };
+	static_assert(Wide >= int(sky::Chunk), "local face batch must fit");
+	Group groups[Wide];
 	SkyTerm *entries;
-	sky::Probe probes[sky::Chunk];
-	byte masks[sky::Chunk * sky::Directions];
+	sky::Probe probes[Wide];
+	byte localMasks[sky::Chunk * sky::Directions];
+	byte *masks;
+
+	void ChooseBuffer(int thread, int groupsOnFace)
+	{
+		masks=localMasks;
+		if (!skyGPU.context || skyGPU.check || directGPU.local || directGPU.sun ||
+			groupsOnFace<=sky::Chunk || thread<0 || thread>MAX_TOOL_THREADS)
+			return;
+		byte *&rows=skyGPU.wideMasks[thread];
+		if (!rows)
+			rows=static_cast<byte *>(malloc(Wide*sky::Directions));
+		if (rows)
+			masks=rows;
+	}
+
+	int Limit() const { return masks==localMasks ? int(sky::Chunk) : int(Wide); }
 	int count, numProbes, next;
 
 	void Prepare(Group &group, const SSE_SampleInfo_t &info, int numSamples, SkyTerm *entry)
@@ -105,7 +125,7 @@ struct FaceSkyBatch
 		Group &group = groups[count++];
 		group.start = start;
 		Prepare(group, info, numSamples, entries ? entries + start / 4 : NULL);
-		if (count < sky::Chunk && !last)
+		if (count < Limit() && !last)
 			return;
 		Prefetch(info,NULL);
 		Trace();
@@ -131,7 +151,7 @@ struct FaceSkyBatch
 		if (next == count)
 		{
 			next = count = numProbes = 0;
-			for (int j = i; j < info.m_pFaceLight->numsamples && count < sky::Chunk; ++j)
+			for (int j = i; j < info.m_pFaceLight->numsamples && count < Limit(); ++j)
 			{
 				// The caller just marked the first selected sample.
 				if (j != i && !NeedsSupersample(processed, gradient, j))

@@ -1,5 +1,6 @@
 // Included by vismat.cpp after the patch and displacement enumerators.
 #include "scene_key.h"
+#include "transfer_pages.h"
 
 extern int total_transfer, max_transfer;
 extern qboolean IsSky(dface_t *face);
@@ -59,134 +60,141 @@ struct TransferKey : SceneKey
 };
 }
 
-void SaveTransferTable()
+namespace
+{
+TransferPages pages;
+const int *receiverOrder = NULL; // set between worker joins, read-only during bounces
+}
+
+const int *TransferReceiverOrder()
+{
+	return receiverOrder;
+}
+
+void BeginTransferRows()
 {
 	BothPass *both = CurrentPair();
-	PassBuffer *pair = both ? &both->transfers : NULL;
-	if (!pair || !pass.complete || total_transfer<=0)
+	if (!both || !pass.context)
 		return;
-	pair->Clear();
+
 	RayGeometry geometry;
 	if (!geometry.scene.nodes)
+	{
+		Msg("Transfer reuse skipped: cannot flatten scene.\n");
 		return;
+	}
 	TransferKey size;
 	size.Inputs(geometry.scene);
-	const int rows = g_Patches.Count();
-	// Limit the persistent geometry key as before. Only the row payload
-	// may extend beyond it; the cache never gets more than 1/5 of
-	// remaining physical or commit headroom even on a large machine.
-	const size_t tableLimit = 4ull*1024*1024*1024;
-	const size_t header = size.used+rows*sizeof(int);
-	const size_t bytes = header+total_transfer*sizeof(transfer_t);
 	MEMORYSTATUSEX mem = {sizeof(mem)};
-	if (!size.ok || bytes>tableLimit || !GlobalMemoryStatusEx(&mem) ||
-		bytes>mem.ullAvailPhys/5 || bytes>mem.ullAvailPageFile/5)
+	if (!size.ok || !GlobalMemoryStatusEx(&mem) ||
+		!pages.Begin(both->transfers,size.used,g_Patches.Count(),min(mem.ullAvailPhys,mem.ullAvailPageFile)/6))
+	{
+		Msg("Transfer reuse skipped: cannot reserve rows or scene key.\n");
+		return;
+	}
+	TransferKey key(pages.owner->data,pages.keyBytes);
+	key.Inputs(geometry.scene);
+	if (!key.ok || key.used != pages.keyBytes)
+	{
+		Msg("Transfer reuse skipped: scene key changed during setup.\n");
+		pages.End();
+	}
+}
+
+transfer_t *ClaimTransferRow(int id, int count)
+{
+	return pages.Claim(id,count);
+}
+
+// Return the bytes that a speculative ambient pass must protect.
+size_t FinishTransferRows()
+{
+	if (!pages.owner)
+		return 0;
+	if (pass.complete)
+		receiverOrder = pages.Finish(g_Patches.Base(),g_Patches.Count(),total_transfer);
+	if (!receiverOrder)
+	{
+		const char *reason = pages.full ? "row reservation exhausted" :
+			!pass.complete ? "incomplete transfer pass" :
+			total_transfer <= 0 ? "empty transfer table" : "invalid row directory";
+		Msg("Transfer reuse skipped: %s (%d packed rows).\n",reason,pages.issued);
+		return 0;
+	}
+	Msg("Transfer receiver order: %d patches.\n",g_Patches.Count());
+	return pages.committed;
+}
+
+void SaveTransferTable()
+{
+	if (!pages.owner || !receiverOrder)
+		return;
+
+	MEMORYSTATUSEX mem = {sizeof(mem)};
+	if (!GlobalMemoryStatusEx(&mem) || !TransferFits(pages.committed,
+		min(mem.ullAvailPhys,mem.ullAvailPageFile)))
 	{
 		Msg("Transfer reuse skipped: memory budget.\n");
 		return;
 	}
-
-	pair->data = VirtualAlloc(NULL,bytes,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);
-	if (!pair->data)
-		return;
-	pair->bytes = bytes;
-	TransferKey key(pair->data,size.used);
-	key.Inputs(geometry.scene);
-	if (!key.ok || key.used!=size.used)
+	// Recheck all inputs at the original save point, after the LDR bounces.
+	RayGeometry geometry;
+	TransferKey key(pages.owner->data,pages.keyBytes,true);
+	if (geometry.scene.nodes)
+		key.Inputs(geometry.scene);
+	if (!geometry.scene.nodes || !key.ok || key.used != pages.keyBytes)
 	{
-		pair->Clear();
+		Msg("Transfer reuse skipped: changed or unavailable LDR scene.\n");
 		return;
 	}
-	int *counts = reinterpret_cast<int *>(key.data+key.used);
-	byte *next = key.data+header;
-	size_t remaining = total_transfer;
-	for (int i=0; i<rows; ++i)
-	{
-		CPatch &p = g_Patches[i];
-		const int count = p.numtransfers;
-		counts[i] = count;
-		if (!count)
-			continue;
-		if (count<0 || size_t(count)>remaining || !p.transfers)
-		{
-			pair->Clear();
-			return;
-		}
-		size_t n = count*sizeof(transfer_t);
-		memcpy(next,p.transfers,n);
-		next += n;
-		remaining -= count;
-		// The DLL is unloaded between passes, so no CRT pointer may
-		// escape it. Return each row as we populate the launcher's pages.
-		// ReleaseTransferRows will handle any unconsumed suffix.
-		free(p.transfers);
-		p.transfers = NULL;
-	}
-	if (remaining)
-	{
-		pair->Clear();
-		return;
-	}
-	Msg("Transfer reuse saved: %d entries, %.1f MiB.\n",total_transfer,bytes/1048576.0);
+	pages.owner->bytes = pages.next;
+	Msg("Transfer reuse saved: %d entries, %.1f MiB.\n",total_transfer,pages.next/1048576.0);
+	Msg("Transfer rows in place: %d rows, %llu payload bytes.\n",pages.issued,
+		static_cast<unsigned long long>(total_transfer) * sizeof(transfer_t));
 }
 
 bool RestoreTransferTable()
 {
 	BothPass *both = CurrentPair();
 	PassBuffer *pair = both ? &both->transfers : NULL;
-	if (!pair || !pair->data)
+	if (!pair || !pair->data || !pair->bytes)
 		return false;
+
 	RayGeometry geometry;
 	TransferKey key(pair->data,pair->bytes,true);
 	if (geometry.scene.nodes)
 		key.Inputs(geometry.scene);
-	const int rows = g_Patches.Count();
-	if (!geometry.scene.nodes || !key.ok || key.used+rows*sizeof(int)>pair->bytes)
+	if (!geometry.scene.nodes || !key.ok)
 	{
 		Msg("Transfer reuse skipped: different inputs.\n");
 		pair->Clear();
 		return false;
 	}
-
-	// Validate all row lengths before publishing even one pointer.
-	const int *counts = reinterpret_cast<const int *>(key.data+key.used);
-	transfer_t *table = reinterpret_cast<transfer_t *>(key.data+key.used+rows*sizeof(int));
-	size_t entries = 0;
-	int largest = 0;
-	for (int i=0; i<rows; ++i)
+	const int n = g_Patches.Count();
+	receiverOrder = TransferLayout::Attach(*pair,key.used,g_Patches.Base(),n,total_transfer,max_transfer);
+	if (!receiverOrder)
 	{
-		if (counts[i]<0 || counts[i]>MAX_PATCHES || g_Patches[i].numtransfers)
-			return false;
-		entries += counts[i];
-		largest = max(largest,counts[i]);
-	}
-	if (key.used+rows*sizeof(int)+entries*sizeof(transfer_t)!=pair->bytes)
+		Msg("Transfer reuse skipped: cannot attach row directory.\n");
+		pair->Clear();
 		return false;
-	for (int i=0; i<rows; ++i)
-	{
-		CPatch &p = g_Patches[i];
-		p.numtransfers = counts[i];
-		p.transfers = counts[i] ? table : NULL;
-		table += counts[i];
 	}
-	total_transfer = int(entries);
-	max_transfer = largest;
-	Msg("Transfer reuse matched: %d entries, %d patches.\n",total_transfer,rows);
+	Msg("Transfer reuse matched: %d entries, %d patches.\n",total_transfer,n);
 	return true;
 }
 
-// Only local builds use this path. MakeScales uses calloc; the reused
-// rows instead point into the launcher's single VirtualAlloc allocation.
-// radial.cpp still needs numtransfers after BounceLight, but not the rows.
+// Only local builds use this path. Partial LDR tables can mix arena and
+// calloc rows. radial.cpp still needs numtransfers after BounceLight.
 void ReleaseTransferRows(bool restored)
 {
+	receiverOrder = NULL;
 	for (int i=0; i<g_Patches.Count(); ++i)
 	{
 		CPatch &p = g_Patches[i];
-		if (!restored && p.numtransfers)
+		if (!restored && p.numtransfers && !pages.Owns(p.transfers))
 			free(p.transfers);
 		p.transfers = NULL;
 	}
+	pages.End();
 	if (restored)
 		CurrentPair()->transfers.Clear();
 }

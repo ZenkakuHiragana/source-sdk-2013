@@ -31,7 +31,38 @@ void pw(winding_t *w)
 		printf ("(%5.1f, %5.1f, %5.1f)\n",w->p[i][0], w->p[i][1],w->p[i][2]);
 }
 
-winding_t *winding_pool[MAX_POINTS_ON_WINDING+4];
+winding_t *winding_pool[WINDING_POOL_SIZE];
+
+#if defined(VRAD) && defined(_WIN64)
+static thread_local winding_t **s_faceWindings;
+
+CFaceWindingScope::CFaceWindingScope( bool enable )
+{
+	if ( enable && !s_faceWindings )
+	{
+		memset( m_heads, 0, sizeof( m_heads ) );
+		s_faceWindings = m_heads;
+	}
+}
+
+CFaceWindingScope::~CFaceWindingScope()
+{
+	if ( s_faceWindings != m_heads )
+		return;
+	s_faceWindings = NULL;
+	ThreadLock();
+	for ( int i = 0; i < ARRAYSIZE( m_heads ); ++i )
+	{
+		while ( winding_t *w = m_heads[i] )
+		{
+			m_heads[i] = w->next;
+			w->next = winding_pool[i];
+			winding_pool[i] = w;
+		}
+	}
+	ThreadUnlock();
+}
+#endif
 
 /*
 =============
@@ -42,6 +73,9 @@ winding_t *AllocWinding (int points)
 {
 	winding_t	*w;
 
+	if ( points < 0 || points >= WINDING_POOL_SIZE )
+		Error( "AllocWinding: invalid capacity %d", points );
+
 	if (numthreads == 1)
 	{
 		c_winding_allocs++;
@@ -50,18 +84,28 @@ winding_t *AllocWinding (int points)
 		if (c_active_windings > c_peak_windings)
 			c_peak_windings = c_active_windings;
 	}
-	ThreadLock();
-	if (winding_pool[points])
+#if defined(VRAD) && defined(_WIN64)
+	if ( s_faceWindings && s_faceWindings[points] )
 	{
-		w = winding_pool[points];
-		winding_pool[points] = w->next;
+		w = s_faceWindings[points];
+		s_faceWindings[points] = w->next;
 	}
 	else
+#endif
 	{
-		w = (winding_t *)malloc(sizeof(*w));
-		w->p = (Vector *)calloc( points, sizeof(Vector) );
+		ThreadLock();
+		if (winding_pool[points])
+		{
+			w = winding_pool[points];
+			winding_pool[points] = w->next;
+		}
+		else
+		{
+			w = (winding_t *)malloc(sizeof(*w));
+			w->p = (Vector *)calloc( points, sizeof(Vector) );
+		}
+		ThreadUnlock();
 	}
-	ThreadUnlock();
 	w->numpoints = 0; // None are occupied yet even though allocated.
 	w->maxpoints = points;
 	w->next = NULL;
@@ -73,6 +117,15 @@ void FreeWinding (winding_t *w)
 	if (w->numpoints == 0xdeaddead)
 		Error ("FreeWinding: freed a freed winding");
 	
+#if defined(VRAD) && defined(_WIN64)
+	if ( s_faceWindings )
+	{
+		w->numpoints = 0xdeaddead;
+		w->next = s_faceWindings[w->maxpoints];
+		s_faceWindings[w->maxpoints] = w;
+		return;
+	}
+#endif
 	ThreadLock();
 	w->numpoints = 0xdeaddead; // flag as freed
 	w->next = winding_pool[w->maxpoints];

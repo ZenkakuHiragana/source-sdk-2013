@@ -1,5 +1,5 @@
 // Independent SDK packet decisions inside a warp: arrivals at different
-// depths, Retry, recursion and exits. See README.md for the build command.
+// depths, Retry, recursion, exits, leaf bounds and tied hits. See README.md for the build command.
 #include "module.h"
 #include "sky.h"
 #include <cstdio>
@@ -11,7 +11,7 @@ namespace
 {
 using namespace sky;
 
-bool Segments(HMODULE dll, const Scene &scene, Destroy destroy)
+bool Segments(HMODULE dll, const Scene &scene, Destroy destroy, unsigned char deepRayExpected)
 {
 	auto create = reinterpret_cast<CreateSegments>(GetProcAddress(dll, "CreateSegmentsV1"));
 	auto trace = reinterpret_cast<TraceSegments>(GetProcAddress(dll, "TraceSegmentsV1"));
@@ -25,7 +25,7 @@ bool Segments(HMODULE dll, const Scene &scene, Destroy destroy)
 						  {25.5f, 0, 0}, {28, 0, 0},   {38, 0, 0}, {40, 0, 0}, {28, 1.e-25f, 0}};
 	const SegmentPacket cases[] = {{0, {6, 6, 6, 6}}, {1, {6, 6, 6, 6}}, {2, {3, 4, 6, 4}}, {2, {3, 4, 4, 3}},
 								   {5, {6, 6, 6, 6}}, {7, {8, 8, 8, 8}}, {6, {9, 6, 6, 6}}, {2, {6, 3, 6, 3}}};
-	const unsigned char answers[] = {Retry, 0, 1, 15, 15, 15, Retry, 10};
+	const unsigned char answers[] = {deepRayExpected, 0, 1, 15, 15, 15, Retry, 10};
 	void *ctx = create(&scene, points, int(sizeof(points) / sizeof(*points)));
 	if (!ctx)
 		return false;
@@ -142,7 +142,7 @@ bool SplitBlockers(HMODULE dll, Scene scene, Destroy destroy)
 	return destroy(ctx,&stats) && ok && stats.packets == 4;
 }
 
-bool Direct(HMODULE dll, void *parent, Destroy destroy)
+bool Direct(HMODULE dll, void *parent, Destroy destroy, unsigned char deepRayExpected)
 {
 	auto create = reinterpret_cast<CreateDirect>(GetProcAddress(dll,"CreateDirectV1"));
 	auto local = reinterpret_cast<TraceFace>(GetProcAddress(dll,"TraceFaceRaysV1"));
@@ -168,8 +168,8 @@ bool Direct(HMODULE dll, void *parent, Destroy destroy)
 	}
 	// Cases 3 and 4: mixed direction signs and zero-length local
 	// segments retry. Sun rays instead recurse or see the open sky.
-	const int faceBits[] = {Retry,0,10,Retry,Retry};
-	const int sunBits[] = {Retry,0,10,0,15};
+	const int faceBits[] = {deepRayExpected,0,10,Retry,Retry};
+	const int sunBits[] = {deepRayExpected,0,10,0,15};
 	void *a = create(parent,nullptr);
 	void *b = create(parent,offsets);
 	unsigned char out[33*Disc+1];
@@ -194,18 +194,118 @@ bool Direct(HMODULE dll, void *parent, Destroy destroy)
 	return ok;
 }
 
-bool Ambient(HMODULE dll, const Scene &scene, Destroy destroy)
+// One leaf, starting at a nonzero index. For count==0 the offset is
+// exactly one past the allocation. The other cases put the only blocker
+// first, last, or in the middle of repeated misses.
+bool LeafOrder(HMODULE dll, Scene scene, Destroy destroy)
+{
+	auto create = reinterpret_cast<CreateSegments>(GetProcAddress(dll, "CreateSegmentsV1"));
+	auto trace = reinterpret_cast<TraceSegments>(GetProcAddress(dll, "TraceSegmentsV1"));
+	auto createSky = reinterpret_cast<Create>(GetProcAddress(dll, "CreateSkyV1"));
+	auto traceSky = reinterpret_cast<Trace>(GetProcAddress(dll, "TraceSkyV2"));
+	if (!create || !trace || !createSky || !traceSky)
+		return false;
+
+	Node leaf = {};
+	leaf.children = (1 << 2) | 3;
+	const Triangle planes[] = {
+		{{1,0,0}, 4.f, 7, {0.25f,0,0.25f,0,0.25f,0.25f}, 1,2,0,0},
+		{{1,0,0},-1.f, 6, {0.25f,0,0.25f,0,0.25f,0.25f}, 1,2,0,0},
+		{{1,0,0}, 4.f, 8, {0.25f,0,0.25f,0,0.25f,0.25f}, 1,2,0,0}
+	};
+	scene.nNodes = 1;
+	scene.nodes = &leaf;
+	scene.nTriangles = 3;
+	scene.triangles = planes;
+	const Vec points[] = {{0,0,0}, {2,0,0}, {4,0,0}, {8,0,0}};
+	const SegmentPacket packet = {0, {1,3,2,3}};
+	for (int count : {0,1,2,3,17,65})
+	{
+		leaf.count = count;
+		scene.nIndices = count + 1;
+		for (int where : {-1,0,count/2,count-1})
+		{
+			if (where >= count)
+				continue;
+			std::vector<int> indices(count+1,1);
+			indices[0] = 0; // Reading before this leaf gives a false hit.
+			if (where >= 0)
+				indices[1+where] = 0;
+			scene.indices = indices.data();
+			void *ctx = create(&scene,points,4);
+			if (!ctx)
+			{
+				std::fprintf(stderr,"CreateSegmentsV1 failed for count=%d hit=%d.\n",count,where);
+				return false;
+			}
+			unsigned char out[] = {0xff,0xfe};
+			bool ok = trace(ctx,&packet,1,out) && out[0] == (where < 0 ? 15 : 5) && out[1] == 0xfe;
+			Stats stats = {};
+			if (!destroy(ctx,&stats) || !ok || stats.packets != 1)
+			{
+				std::fprintf(stderr,"Leaf count=%d hit=%d mask=%u.\n",count,where,out[0]);
+				return false;
+			}
+		}
+	}
+
+	// Equal distances retain the first hit: sky first admits all four
+	// lanes; swapping only the index order puts the wall first instead.
+	leaf.count = 3;
+	int order[] = {1,2,1,0};
+	scene.indices = order;
+	scene.nIndices = 4;
+	Probe probe = {};
+	for (auto &n : probe.normal)
+		n.x = 1;
+	for (int first : {2,0})
+	{
+		order[1] = first;
+		order[3] = 2-first;
+		void *ctx = createSky(&scene);
+		if (!ctx)
+		{
+			std::fprintf(stderr,"CreateSkyV1 failed for first=%d.\n",first);
+			return false;
+		}
+		unsigned char out[Directions+1];
+		std::memset(out,0xff,sizeof(out));
+		bool ok = traceSky(ctx,&probe,1,out) != 0;
+		if (!ok)
+			std::fprintf(stderr,"TraceSkyV2 failed for first=%d.\n", first);
+		for (int i=0; i<=Directions && ok; ++i)
+		{
+			const int want = i==Directions ? 0xff : ((i&1) ? int(Skipped) : (first==2 ? 15 : 0));
+			if (out[i] != want)
+			{
+				std::fprintf(stderr,"Sky tie first=%d offset=%d expected=%d got=%d.\n",first,i,want,int(out[i]));
+				ok = false;
+			}
+		}
+		Stats stats = {};
+		if (!destroy(ctx,&stats) || stats.packets != 1)
+		{
+			std::fprintf(stderr,"Sky teardown/count failed for first=%d.\n",first);
+			return false;
+		}
+		if (!ok)
+			return false;
+	}
+	return true;
+}
+
+bool Ambient(HMODULE dll, const Scene &scene, Destroy destroy, unsigned char deepRayExpected)
 {
 	auto create = reinterpret_cast<Create>(GetProcAddress(dll, "CreateSkyV1"));
 	auto trace = reinterpret_cast<Trace>(GetProcAddress(dll, "TraceSkyV2"));
 	if (!create || !trace)
 		return false;
 
-	const unsigned char answers[] = {Retry, 0, 15, 15, 0, Retry, 10, Skipped};
+	const unsigned char answers[] = {deepRayExpected, 0, 15, 15, 0, deepRayExpected, 10, Skipped};
 	void *ctx = create(&scene);
 	if (!ctx)
 		return false;
-	bool ok = Direct(dll,ctx,destroy);
+	bool ok = Direct(dll,ctx,destroy,deepRayExpected);
 	if (!ok)
 	{
 		Stats stats = {};
@@ -275,16 +375,39 @@ int main()
 	for (int j = 0; j < sky::Directions; ++j)
 		dirs[j].x = (j & 1) ? 1.f : -1.f;
 	sky::Scene scene = {{-2, -2, -2}, {36, 2, 2}, 32, 0.001f, 8, dirs, 51, 1, 1, nodes, &index, &triangle};
-	bool ok = destroy && Segments(dll, scene, destroy) && SplitBlockers(dll, scene, destroy)
-		&& LargeSegments(dll, scene, destroy) && Ambient(dll, scene, destroy);
+	bool ok = destroy && Segments(dll, scene, destroy, sky::Retry) && SplitBlockers(dll, scene, destroy)
+		&& LargeSegments(dll, scene, destroy) && Ambient(dll, scene, destroy, sky::Retry);
+
+	if (!ok)
+	{
+		std::fprintf(stderr, "Depth 25 or segment control test failed.\n");
+		FreeLibrary(dll);
+		return 1;
+	}
+
+	// Replace the last split with a leaf. The same ray from x=0.5 now
+	// uses exactly 24 pending entries and must see the blocker, even
+	// when that ray is only taken during a sky recursion.
+	nodes[47].children = 3;
+	nodes[47].count = 0;
+	scene.nNodes = 49;
+	ok = Segments(dll, scene, destroy, 0) && Ambient(dll, scene, destroy, 0);
+	if (!ok)
+	{
+		std::fprintf(stderr, "Depth 24 packet test failed.\n");
+		FreeLibrary(dll);
+		return 1;
+	}
+	ok = LeafOrder(dll,scene,destroy);
 	FreeLibrary(dll);
 	if (!ok)
 	{
-		std::fprintf(stderr, "Mixed-depth packet test failed.\n");
+		std::fprintf(stderr,"Leaf order test failed.\n");
 		return 1;
 	}
+	std::puts("Leaf order passed: lengths 0,1,2,3,17,65 and equal-distance sky/wall.");
 	std::puts("Split blockers passed: 4 packets.");
 	std::puts("Large segment masks passed: 163840 packets.");
-	std::puts("Mixed-depth packets passed: 2145 segments, 375 sky, 561 local and 561 sun packets.");
+	std::puts("Depth 24 and 25 passed: 2145 segments, 375 sky, 561 local and 561 sun packets per tree.");
 	return 0;
 }

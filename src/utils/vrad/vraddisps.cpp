@@ -1957,6 +1957,15 @@ bool CVRadDispMgr::BuildDispSamples( lightinfo_t *pLightInfo, facelight_t *pFace
 	samples.SetCount( SINGLEMAP );
 	sample_t *pSamples = samples.Base();
 
+	// Displacement subsamples use UV offsets, not point-in-winding
+	// tests. Only the area survives, unless dumping the geometry.
+	bool retain = true;
+#ifdef _WIN64
+	retain = !UseLocalSampleWindings() || !ValidDispFace( pLightInfo->face );
+#endif
+	Vector corners[4];
+	winding_t cell = { 4, corners, 4, NULL };
+
 	CUtlVector<Vector> worldPoints;
 	worldPoints.SetCount( SINGLEMAP );
 	Vector *pWorldPoints = worldPoints.Base();
@@ -1976,8 +1985,7 @@ bool CVRadDispMgr::BuildDispSamples( lightinfo_t *pLightInfo, facelight_t *pFace
 	{
 		for( ndxU = 0; ndxU < width; ndxU++ )
 		{
-			// build the winding
-			winding_t *pWinding = AllocWinding( 4 );
+			winding_t *pWinding = retain ? AllocWinding( 4 ) : &cell;
 			if( pWinding )
 			{
 				pWinding->numpoints = 4;
@@ -1990,7 +1998,7 @@ bool CVRadDispMgr::BuildDispSamples( lightinfo_t *pLightInfo, facelight_t *pFace
 				float area = WindingArea( pWinding );
 				
 				int ndxSample = ( ndxV * width ) + ndxU;
-				pSamples[ndxSample].w = pWinding;
+				pSamples[ndxSample].w = retain ? pWinding : NULL;
 				pSamples[ndxSample].area = area;
 			}
 			else

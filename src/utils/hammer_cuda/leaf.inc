@@ -29,7 +29,8 @@ leafgpu::Vec LeafVec(const Vector &v)
 	return {v.x,v.y,v.z};
 }
 
-bool UploadLeaves(leafgpu::Create create, bool vertices)
+// Passing no creator rebuilds only the key for an existing LDR context.
+bool PrepareLeafScene(leafgpu::Create create, bool vertices, size_t transferCommit = 0)
 {
 	using namespace leafgpu;
 	static_assert(Directions==NUMVERTEXNORMALS && MAX_MAP_LEAFS<=65536, "leaf layout");
@@ -146,13 +147,15 @@ bool UploadLeaves(leafgpu::Create create, bool vertices)
 	Scene scene={nodes.Base(),leaves.Base(),faces.Base(),indices.Base(),edges.Base(),offsets,boxes.Base(),
 		trees.Base(),bounds.Base(),triangles.Base(),nodes.Count(),leaves.Count(),faces.Count(),
 		indices.Count(),edges.Count(),boxes.Count(),trees.Count(),bounds.Count(),triangles.Count()};
+	if (!create)
+		return leafCache.Matches(scene);
 	leafPass.context=create(&scene);
 	if (leafPass.context && !vertices)
-		leafCache.Begin(scene);
+		leafCache.Begin(scene,transferCommit);
 	return leafPass.context!=NULL;
 }
 
-bool BeginLeafPass(bool check, bool vertices=false)
+bool BeginLeafPass(bool check, bool vertices=false, size_t transferCommit=0)
 {
 	leafPass.check=check;
 	leafPass.failed=0;
@@ -163,7 +166,17 @@ bool BeginLeafPass(bool check, bool vertices=false)
 	auto create=reinterpret_cast<leafgpu::Create>(GetProcAddress(leafPass.module,"CreateLeafV5"));
 	leafPass.trace=reinterpret_cast<leafgpu::Trace>(GetProcAddress(leafPass.module,vertices ? "TraceVertexBspV3" : "TraceLeafV5"));
 	leafPass.destroy=reinterpret_cast<leafgpu::Destroy>(GetProcAddress(leafPass.module,"DestroyLeafV5"));
-	return create && leafPass.trace && leafPass.destroy && UploadLeaves(create,vertices);
+	return create && leafPass.trace && leafPass.destroy && PrepareLeafScene(create,vertices,transferCommit);
+}
+
+void FreeLeafPass()
+{
+	if (leafPass.context)
+		leafPass.destroy(leafPass.context);
+	leafPass.context=NULL;
+	if (leafPass.module)
+		FreeLibrary(leafPass.module);
+	leafPass.module=NULL;
 }
 
 void EndLeafPass(const char *stage="leaf")
@@ -171,8 +184,7 @@ void EndLeafPass(const char *stage="leaf")
 	if (leafPass.context)
 	{
 		leafCache.Finish(!leafPass.failed && !leafPass.retries);
-		leafPass.destroy(leafPass.context);
-		leafPass.context=NULL;
+
 		if (leafPass.check && (leafPass.failed || leafPass.retries || !leafPass.rays))
 			Error("CUDA %s check incomplete (failure, CPU retries or no rays).\n",stage);
 		if (leafPass.rewalks)
@@ -183,9 +195,7 @@ void EndLeafPass(const char *stage="leaf")
 			Msg("CUDA %s %s: %lld rays, %lld with displacement visits, %lld CPU retries.\n",stage,
 				leafPass.check ? "verified" : "complete",leafPass.rays,leafPass.dispRays,leafPass.retries);
 	}
-	if (leafPass.module)
-		FreeLibrary(leafPass.module);
-	leafPass.module=NULL;
+	FreeLeafPass();
 }
 
 // Results are direction-major. Only expose them after a complete

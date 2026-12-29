@@ -57,7 +57,7 @@ DEV bool bit(const U *row, int i)
 {
 	return row[i / 32] & (1u << (i & 31));
 }
-__global__ void init(Map m, Wave first, int begin)
+__global__ void init(Map m, Wave first, int begin, U ready)
 {
 	int i = blockIdx.x;
 	int root = m.sorted[begin + i];
@@ -68,7 +68,7 @@ __global__ void init(Map m, Wave first, int begin)
 		first.nodes[i].trail = -1;
 	}
 	for (int j = threadIdx.x; j < m.words; j += blockDim.x)
-		first.might[i * m.words + j] = m.flood[root * m.words + j];
+		first.might[i * m.words + j] = (ready & (1u << i)) ? 0 : m.flood[root * m.words + j];
 }
 // Only compare shapes from the same root and entry portal. For n > FIXED
 // both shapes refer to that original polygon, not to the inline vertices.
@@ -289,6 +289,12 @@ DEV void traceJob(Map m, Queue q, Wave in, Wave out, Job job, V *tmp)
 	const U *incoming = in.might + job.node * m.words;
 	const U *test = m.flood + id * m.words;
 	U *vis = q.vis + row * m.words;
+	// Clipping reads only immutable input and warp-local scratch. A
+	// rejected exit needs no visibility scan. For a survivor, a later
+	// read of the monotone visible set can only drop redundant work.
+	Poly source, target;
+	if (!clip(m, root, s.prev, id, s.src, s.pass, source, target, tmp))
+		return;
 	// A positive from expand may be stale, but only adds work.
 	if (!more)
 	{
@@ -306,9 +312,6 @@ DEV void traceJob(Map m, Queue q, Wave in, Wave out, Job job, V *tmp)
 		if (pick(done, 0))
 			return;
 	}
-	Poly source, target;
-	if (!clip(m, root, s.prev, id, s.src, s.pass, source, target, tmp))
-		return;
 	U ticket = more && q.scouts ? scoutSlot(target) : 0;
 	int next = -1;
 	if (lane() == 0)
@@ -500,7 +503,10 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	for (int i = 0; i < n; ++i)
 		if (m.portals[i].count < 3 || m.portals[i].count > 31)
 			return -2;
-	const int width = std::min(n, 32);
+	// One bit per speculative root, including proofs held across retries.
+	constexpr int readyBits = sizeof(U) * 8;
+	static_assert(readyBits == 32, "ready mask requires 32-bit unsigned");
+	const int width = std::min(n, readyBits);
 	size_t freeBytes, totalBytes;
 	GPU(cudaMemGetInfo(&freeBytes, &totalBytes));
 	// Two frontiers plus transient transitions and proof paths. Leave half of
@@ -562,6 +568,10 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	const int tile = std::max(1, cap / 32);
 	int begin = 0, batch = width;
 	int printAt = 0;
+	// Bit i means the CPU has already proved rank begin+i. Never tighten
+	// its GPU mask before its predecessors commit: an earlier root must
+	// still see later portals' original flood masks. At most 32 roots.
+	U ready = 0;
 	while (begin < n)
 	{
 		if (progress && begin >= printAt)
@@ -592,7 +602,7 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 			state.prior = -1;
 			state.take = batch;
 			GPU(cudaMemcpy(cursor.p, &state, sizeof(state), cudaMemcpyHostToDevice));
-			init<<<batch, BLOCK>>>(d, base, begin);
+			init<<<batch, BLOCK>>>(d, base, begin, ready);
 			GPU(cudaGetLastError());
 			do
 			{
@@ -654,17 +664,42 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 		if (c.links)
 			DOWNLOAD(history.data(), links.p, c.links * sizeof(Link));
 		int accepted = 0;
-		for (; accepted < batch; ++accepted)
+		const U saved = ready;
+		for (int i = 0; i < batch; ++i)
 		{
-			int root = m.sorted[begin + accepted];
-			const U *row = results.data() + w * accepted;
-			if (!prove(m, vis, begin, begin + accepted, row, proofs.data() + accepted * n, history))
-				break;
-			std::copy_n(row, w, vis + w * root);
+			const int root = m.sorted[begin + i];
+			U *confirmed = vis + w * root;
+			U *row = results.data() + w * i;
+			const U bit = 1u << i;
+			if (saved & bit)
+				std::copy_n(confirmed, w, row);
+			else if (prove(m, vis, begin, begin + i, row, proofs.data() + i * n, history))
+			{
+				std::copy_n(row, w, confirmed);
+				ready |= bit;
+			}
+			else
+			{
+				// A missing predecessor must never certify another row.
+				// prove() requires at least the target bit of every such
+				// dependency, so an empty row fails closed, even on retries.
+				std::fill_n(confirmed, w, 0u);
+				continue;
+			}
+			if (accepted == i)
+				++accepted;
 		}
 		// The first root of every batch has no speculative dependencies.
 		if (!accepted)
 			return -5;
+		if (saved & (~0u >> (readyBits - accepted)))
+		{
+			// The GPU never computed held rows in this attempt. Restore
+			// the merged prefix only, in rank order, before publication.
+			GPU(cudaMemcpy2D(output.p, pitch * sizeof(U), results.data(), w * sizeof(U),
+							 w * sizeof(U), accepted, cudaMemcpyHostToDevice));
+		}
+		ready = accepted == readyBits ? 0 : ready >> accepted;
 		commitRows<<<accepted,BLOCK>>>(d, flood.p, output.p, begin);
 		GPU(cudaGetLastError());
 		begin += accepted;

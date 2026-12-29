@@ -4,7 +4,7 @@
 // not four unrelated rays: kd-tree traversal and sky recursion are packet-wide.
 namespace sky
 {
-enum { Directions = 162 * 16, Chunk = 32, Retry = 16, Skipped = 32 };
+enum { Directions = 162 * 16, Chunk = 32, MaxBatch = 128, Retry = 16, Skipped = 32 };
 
 struct Vec { float x, y, z; };
 struct Probe

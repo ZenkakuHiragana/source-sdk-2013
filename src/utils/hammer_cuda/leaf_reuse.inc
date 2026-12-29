@@ -30,12 +30,15 @@ struct LeafKey : SceneKey
 
 struct LeafCache
 {
+	bool prepared = false;
+	volatile LONG64 leadRays = 0;
 	PassBuffer *slot = nullptr;
 	int *starts = nullptr;
 	leafgpu::Vec *points = nullptr;
 	leafgpu::Impact *surfaces = nullptr;
 	byte *flags = nullptr;
 	volatile LONG64 snapshotRays = 0;
+	LONG64 expectedRays = 0;
 
 	// A separate export avoids changing the launcher's BothPass V2
 	// layout. An older launcher can still share trees and sky samples.
@@ -56,7 +59,7 @@ struct LeafCache
 		}
 	}
 
-	void Begin(const leafgpu::Scene &s)
+	void Begin(const leafgpu::Scene &s, size_t transferCommit = 0)
 	{
 		PassBuffer *b = Buffer();
 		if (!b || (g_bHDR && !b->data))
@@ -95,6 +98,15 @@ struct LeafCache
 			if (!count || bytes>1024ull*1024*1024 || !GlobalMemoryStatusEx(&mem)
 				|| bytes>mem.ullAvailPhys/5 || bytes>mem.ullAvailPageFile/5)
 				return Discard("memory budget");
+			if (transferCommit)
+			{
+				SYSTEM_INFO sys;
+				GetSystemInfo(&sys);
+				const size_t page = sys.dwPageSize;
+				const size_t extra = (bytes + page - 1) / page * page;
+				if (!TransferFits(transferCommit,min(mem.ullAvailPhys,mem.ullAvailPageFile),extra))
+					return Discard("preserving transfer budget");
+			}
 			b->data = VirtualAlloc(NULL,bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
 			if (!b->data)
 				return Discard("allocation failed");
@@ -117,12 +129,39 @@ struct LeafCache
 		surfaces = reinterpret_cast<leafgpu::Impact *>(points+count);
 		flags = reinterpret_cast<byte *>(surfaces+rays);
 		slot = b;
+		expectedRays = LONG64(rays);
 		snapshotRays = 0;
+	}
+
+	bool Complete() const
+	{
+		// Check the original allocation, not the current map's leaf count.
+		return slot && snapshotRays == expectedRays;
+	}
+
+	// Rebuild the exact scene key before accepting any earlier hits.
+	// No partial results: workers were joined, and each leaf had one owner.
+	bool Matches(const leafgpu::Scene &s) const
+	{
+		if (!slot || !slot->data || slot!=Buffer() || g_bHDR || !AllowLeafPair() ||
+			s.leafCount!=numleafs || numleafs<=0 || numleafs>MAX_MAP_LEAFS)
+			return false;
+		LeafKey key(slot->data,slot->bytes,true);
+		key.Inputs(s);
+		return key.ok && key.data+key.used==reinterpret_cast<byte *>(starts) && Complete();
+	}
+
+	void StartShading()
+	{
+		// Each actual LDR leaf now either matches the prediction or
+		// overwrites its own slice. Finish still requires full coverage.
+		snapshotRays = 0;
+		prepared = true;
 	}
 
 	bool Load(int leaf, const leafgpu::Sample *in, int n, leafgpu::Batch *out)
 	{
-		if (!slot || !g_bHDR || !out)
+		if (!slot || (!g_bHDR && !prepared) || !out)
 			return false;
 		int start = starts[leaf];
 		if (starts[leaf+1]-start!=n)
@@ -137,6 +176,8 @@ struct LeafCache
 			out->hits[i].flags = flags[at+i];
 		}
 		InterlockedAdd64(&snapshotRays,n*leafgpu::Directions);
+		if (prepared)
+			InterlockedAdd64(&leadRays,n*leafgpu::Directions);
 		return true;
 	}
 
@@ -162,7 +203,11 @@ struct LeafCache
 	{
 		if (!slot)
 			return;
-		if (!g_bHDR && (!valid || snapshotRays!=LONGLONG(starts[numleafs])*leafgpu::Directions))
+		if (prepared)
+			Msg("Leaf lead: matched %lld rays.\n",leadRays);
+		leadRays = 0;
+		prepared = false;
+		if (!g_bHDR && (!valid || !Complete()))
 			Discard("incomplete LDR trace");
 		else
 			Msg("Ambient reuse %s: %lld rays, %.1f MiB.\n",g_bHDR?"matched":"saved",snapshotRays,slot->bytes/1048576.0);

@@ -11,6 +11,10 @@
 #endif
 
 
+#ifdef _WIN64
+// Local LDR only. ComputePerLeafAmbientLighting joins before consuming.
+void StartLeafLead(size_t transferCommit);
+#endif
 void ComputePerLeafAmbientLighting();
 
 

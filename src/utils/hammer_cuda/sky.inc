@@ -15,6 +15,10 @@ struct FinalSky
 	bool check;
 	volatile LONG failed, retried, checked;
 	Vector normals[sky::Directions];
+	// RunThreadsOnIndividual assigns a unique index to each live
+	// worker. These rows are borrowed only until that worker finishes
+	// a face; EndFinalSky runs after all workers have joined.
+	byte *wideMasks[MAX_TOOL_THREADS+1];
 };
 FinalSky skyGPU = {};
 #include "direct_pass.inc"
@@ -166,6 +170,11 @@ void EndFinalSky()
 		sky::Stats stats = {};
 		bool verifyDirect=directGPU.check;
 		directGPU.End();
+		for (byte *&masks : skyGPU.wideMasks)
+		{
+			free(masks);
+			masks=NULL;
+		}
 		bool ok = skyGPU.destroy(skyGPU.context,&stats) && !skyGPU.failed;
 		if (verifyDirect && (!ok || skyGPU.retried))
 			Error("CUDA direct check incomplete: sky queue interrupted.\n");
