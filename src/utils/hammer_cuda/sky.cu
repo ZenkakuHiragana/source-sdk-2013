@@ -292,6 +292,7 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 			return 1;
 	}
 	Vec slabInv = {};
+	// Only primary sky and segments on bounded trees receive boxes.
 	if constexpr (Bounded && !Vertex)
 		slabInv = {slabInverse(dir.x), slabInverse(dir.y), slabInverse(dir.z)};
 	Pending stack[Depth];
@@ -392,8 +393,12 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 				// Primary sky only. An earlier sky hit can replace a wall
 				// (and vice versa). Keep every lane in both votes, even
 				// after a hit. invalid() already checked the direction.
-				bool safe = fabsf(start.x) <= 32768 && fabsf(start.y) <= 32768 &&
-				            fabsf(start.z) <= 32768 && length <= 131072;
+				bool safe = fabsf(start.x) <= SegmentBox::MaxOrigin &&
+				            fabsf(start.y) <= SegmentBox::MaxOrigin &&
+				            fabsf(start.z) <= SegmentBox::MaxOrigin &&
+				            length <= SegmentBox::MaxLength;
+				// A packet that finds work stays active but stops
+				// seeking. Only a skipped branch can require another pop.
 				bool seeking = active;
 				do
 				{
@@ -753,7 +758,10 @@ struct Context
 	// No geometry or cache format changes. Limit both storage and work.
 	bool prepareBounds(const Scene &s, const Vec *origins, int count)
 	{
-		if (!shortTree || !(origins ? SegmentBox::eligible(s,origins,count) : SegmentBox::fits(s)))
+		if (!shortTree)
+			return true;
+		bool eligible = origins ? SegmentBox::eligible(s,origins,count) : SegmentBox::fits(s);
+		if (!eligible)
 			return true;
 		static_assert(sizeof(SegmentBox) == 2*sizeof(float4) &&
 		              offsetof(SegmentBox,hi) == sizeof(float4), "segment box layout");

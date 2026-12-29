@@ -536,15 +536,23 @@ an interrupted batch is recomputed there as well. Remove just
   in the original order. Sun, point and spot lights, transfer construction,
   leaf ambient lighting and static props are not accelerated by this option.
 
-  Only the first ambient trace can skip a pending subtree
-  using the triangle bounds described below. Two checks apply:
-  no ray can get a closer hit before its endpoint, and at
-  least one ray would keep the packet moving through that
-  subtree. A wall hit can still lose to a nearer sky hit.
-  A packet with an origin outside ±32768 on any axis or a
-  ray longer than 131072 uses the ordinary walk. So do
-  trees that exceed the stack or index budget. Sky and
-  transfer contexts each own their optional index.
+  Only the first ambient trace uses a triangle index to
+  skip pending subtrees. The index covers whole triangles,
+  including parts outside a leaf. A nearer sky hit can
+  replace a wall hit. The GPU skips a subtree only if no
+  ray can get a closer hit before its endpoint and at
+  least one ray keeps the packet moving through it.
+
+  This shortcut requires a tree that fits the stack.
+  Each ray needs an origin within ±32768 on every axis
+  and a length of at most 131072. Each sky context owns
+  a separate index: up to 32 MiB on the GPU and up to
+  64 MiB on the host during setup.
+  An oversized index or insufficient index
+  memory leaves the ordinary GPU walk in place. An
+  upload or synchronization error instead triggers CPU
+  fallback or stops a strict check. The batch log does
+  not count skipped branches.
 - **VRAD, `-cuda_transfers`**: visibility between patches during
   BuildVisLeafs. The GPU uses finite ray segments, not sky visibility.
   The host preserves the SDK's eight sign buckets and four-ray groups,
@@ -564,9 +572,10 @@ an interrupted batch is recomputed there as well. Remove just
   index covers whole triangles, including parts outside a
   leaf. Blocked rays still vote in every visited branch.
 
-  GPU: 32 bytes per node (up to 32 MiB). During setup the
-  host needs the same amount plus 32 bytes per triangle
-  (up to 64 MiB total). Oversized trees or index lists,
+  Each transfer context has its own index: 32 bytes per
+  node on the GPU (up to 32 MiB). During setup the host
+  needs the same amount plus 32 bytes per triangle (up
+  to 64 MiB per context). Oversized trees or index lists,
   endpoints outside ±32768 on any axis and insufficient
   index memory leave the ordinary GPU walk in place.
   If index upload or synchronization fails, VRAD warns
@@ -712,10 +721,12 @@ A second tree checks a packet that needs blockers in different leaves.
 In `PendingSegments`, a short ray hits a plane past its end.
 A longer ray, already blocked, leads the group to a leaf
 containing a closer triangle that blocks the short ray.
-In `PendingSky`, a nonempty leaf stops the packet even when
-none of its triangles can improve an earlier hit. An empty
-leaf must not stop it. Two more cases check resumption and
-a nearer sky hit that replaces a wall in only two lanes.
+
+In its own tree, `PendingSky` checks that a nonempty
+leaf stops the packet even when none of its triangles can
+improve an earlier hit. An empty leaf must not stop it.
+Two more cases check resumption and a nearer sky hit
+that replaces a wall in only two lanes.
 These tests check masks, not the number of branches skipped.
 A shallow tree also tests all 16 transfer masks in mixed directions
 at 32,767, 32,768, 32,769 and 65,536 packets. This verifies the returned

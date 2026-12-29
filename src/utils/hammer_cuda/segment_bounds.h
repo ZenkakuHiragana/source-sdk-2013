@@ -17,6 +17,10 @@ struct SegmentBox
 {
 	float lo[4], hi[4];
 
+	// Domain of the point and slab error bounds below.
+	static constexpr float MaxOrigin = 32768.f;
+	static constexpr float MaxLength = 131072.f;
+
 	// Shared per scene. Ambient origins arrive later in probe batches;
 	// unlike transfer endpoints they must be checked on the device.
 	static bool fits(const Scene &s)
@@ -35,7 +39,7 @@ struct SegmentBox
 		for (int j = 0; j < count; ++j)
 		{
 			Vec p = points[j];
-			if (!(fabsf(p.x) <= 32768 && fabsf(p.y) <= 32768 && fabsf(p.z) <= 32768))
+			if (!(fabsf(p.x) <= MaxOrigin && fabsf(p.y) <= MaxOrigin && fabsf(p.z) <= MaxOrigin))
 				return false;
 		}
 		return true;

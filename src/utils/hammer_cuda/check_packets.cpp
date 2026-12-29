@@ -174,6 +174,20 @@ bool ProjectionBounds()
 		return false;
 	scene.nIndices = 1;
 
+	// Check the shared budget before using the single-element arrays.
+	Scene limits = scene;
+	limits.nNodes = limits.nTriangles = 1 << 20;
+	limits.nIndices = 1 << 22;
+	if (!SegmentBox::fits(limits))
+		return false;
+	++limits.nTriangles;
+	if (SegmentBox::fits(limits))
+		return false;
+	limits = scene;
+	limits.nNodes = 0;
+	if (SegmentBox::fits(limits))
+		return false;
+
 	// The optional index refuses excessive scratch before reading
 	// any triangle from the single-element input.
 	scene.nTriangles = (1 << 20) + 1;
