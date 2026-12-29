@@ -26,8 +26,9 @@ Do not pass early flags or launch individual compilers in parallel yourself.
 
 ## CLI
 
-    vbuild.exe -game "D:\games\GarrysMod\garrysmod" -dryrun -json "D:\maps\test.vmf"
+    vbuild.exe -game D:\GMod\garrysmod -dryrun -json D:\a.vmf
 
+Replace the example paths. Quote paths that contain spaces.
 Remove -dryrun to build. The plan uses a placeholder job path.
 Use -help for paths and overrides. Full VIS (-radius_bounds) and Final
 -both -gmod_lights -disp_extra with -cuda_auto are fixed. No static prop
@@ -104,7 +105,9 @@ The driver checks completion logs and required lumps, not artistic correctness.
 
 For a repeatable test, supply a small deterministic map to:
 
-    python check_vbuild.py PATH_TO_EXE GAME_DIR PATH_TO_VMF [--radgame PROFILE_DIR]
+    python check_vbuild.py VBUILD_EXE GAME_DIR MAP_VMF
+
+You can append `--radgame PROFILE_DIR` for a different VRAD mount.
 
 The test works on a private copy. It compares automatic, serial,
 probe and cache builds byte for byte. Small CPU maps exercise the

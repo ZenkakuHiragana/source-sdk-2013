@@ -828,15 +828,21 @@ cl /nologo /O2 /std:c++17 /EHsc /MD check_flow.cpp ^
 "%BIN%\check_flow.exe"
 ```
 
-Expect `PortalFlow fork: both orders matched.` and exit code
-0. Two routes through one window compete for a scout ticket.
+Look for exit code 0 and the final line:
+`PortalFlow fork: both orders matched.`
+Two routes through one window compete for a scout ticket.
 The test checks that the solver restarts within the same
 batch and the first root sees both routes' exits but not the
 third exit, in either order.
 The test also spreads these exits across 8,194 directed portals
-and checks every row in both orders. Add `--large` to check the
-last band of a 65,534-portal map. Allow over 1 GiB of free host
-memory and at least 2 GiB of free device memory for that test.
+and prints this line for each order:
+
+    Wide fork: all 8194 rows matched.
+
+Add `--large` to also test the last band with 65,534 portals.
+For this optional test, budget well over 1 GiB of host memory
+and 2 GiB of free device memory. These are planning estimates,
+not measured peaks.
 
 ## How VVIS advances the search
 
