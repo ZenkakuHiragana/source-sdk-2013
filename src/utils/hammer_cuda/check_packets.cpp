@@ -3,6 +3,7 @@
 #include "module.h"
 #include "sky.h"
 #include "sky_ceiling.h"
+#include "segment_bounds.h"
 #include <limits>
 #include <cstdio>
 #include <cstring>
@@ -141,6 +142,100 @@ bool SplitBlockers(HMODULE dll, Scene scene, Destroy destroy)
 	bool ok = trace(ctx,cases,4,masks) && std::memcmp(masks,want,sizeof(want)) == 0;
 	if (!ok)
 		std::fprintf(stderr, "Split blocker mismatch: %u %u %u %u.\n",masks[0],masks[1],masks[2],masks[3]);
+	return destroy(ctx,&stats) && ok && stats.packets == 4;
+}
+
+bool ProjectionBounds()
+{
+	Node node = {};
+	node.children = 3;
+	node.count = 1;
+	int index = 0;
+	Triangle t = {};
+	SegmentBox box = {};
+	Scene scene = {};
+	scene.nNodes = scene.nIndices = scene.nTriangles = 1;
+	scene.nodes = &node;
+	scene.indices = &index;
+	scene.triangles = &t;
+	// The optional index refuses excessive scratch before reading
+	// any triangle from the single-element input.
+	scene.nTriangles = (1 << 20) + 1;
+	if (SegmentBox::build(scene,&box))
+		return false;
+	scene.nTriangles = 1;
+
+	// Invert the ZX projection. The accepted point (3,1,2)
+	// lies on .5*x + .25*y + z = 3.75.
+	t = {{.5f,.25f,1.f},3.75f,8,{.125f,0,.125f,0,.125f,0},2,0,0,0};
+	if (!SegmentBox::build(scene,&box))
+		return false;
+	const float point[] = {3,1,2};
+	for (int k = 0; k < 3; ++k)
+		if (!(box.lo[k] <= point[k] && point[k] <= box.hi[k]))
+			return false;
+
+	// Singular projected edges can still accept points. They must not
+	// be treated as an empty box, even when the two edges coincide.
+	t.edge[3] = t.edge[0];
+	t.edge[4] = t.edge[1];
+	return SegmentBox::build(scene,&box) && box.hi[0] >= 32768 && box.lo[0] <= -32768;
+}
+
+// The long diagonal is blocked at x=2, but only its vote visits
+// the last leaf. That leaf lists a triangle *before* its split.
+// Lane 1 needs this triangle even though it already hit x=7 beyond
+// its endpoint. Two intervening empty branches can be skipped.
+bool PendingSegments(HMODULE dll, Destroy destroy)
+{
+	auto create = reinterpret_cast<CreateSegments>(GetProcAddress(dll, "CreateSegmentsV1"));
+	auto trace = reinterpret_cast<TraceSegments>(GetProcAddress(dll, "TraceSegmentsV1"));
+	if (!create || !trace)
+		return false;
+
+	Node nodes[7] = {};
+	for (int i = 0; i < 3; ++i)
+	{
+		Node &node = nodes[i ? i*2-1 : 0];
+		node.children = (2*i+1) << 2;
+		node.split = float(30-10*i);
+		nodes[2*i+2].children = 3;
+	}
+	nodes[5].children = 3;
+	nodes[5].count = 2;
+	nodes[2].children = (2 << 2) | 3;
+	nodes[2].count = 1;
+	Triangle planes[] = {
+		{{1,0,0},2.f,6,{.5f,0,-.75f,0,.125f,.25f},1,2,0,0},
+		{{1,0,0},7.f,7,{.125f,0,.25f,0,.125f,.25f},1,2,0,0},
+		{{1,0,0},4.f,8,{.125f,0,.25f,0,.125f,.25f},1,2,0,0}
+	};
+	int indices[] = {0,1,2};
+	Scene scene = {{-1,-1,-1},{50,50,1},0,0,0,nullptr,7,3,3,nodes,indices,planes};
+	SegmentBox boxes[7] = {};
+	if (!ProjectionBounds())
+	{
+		std::fprintf(stderr,"Segment projection or allocation bound failed.\n");
+		return false;
+	}
+	if (!SegmentBox::build(scene,boxes) || boxes[2].lo[0] > 4 || boxes[2].hi[0] < 4 ||
+	    boxes[2].hi[0] >= 30 || boxes[4].lo[0] <= boxes[4].hi[0])
+	{
+		std::fprintf(stderr,"Pending segment bounds failed.\n");
+		return false;
+	}
+
+	const Vec points[] = {{0,0,0},{40,40,0},{6,0,0},{4,0,0},{3,0,0}};
+	const SegmentPacket cases[] = {{0,{1,2,3,4}}, {0,{2,2,3,4}}, {0,{1,1,1,1}}, {0,{2,1,4,2}}};
+	const unsigned char want[] = {12,15,0,4};
+	unsigned char masks[4] = {};
+	void *ctx = create(&scene,points,5);
+	if (!ctx)
+		return false;
+	bool ok = trace(ctx,cases,4,masks) && std::memcmp(masks,want,sizeof(want)) == 0;
+	if (!ok)
+		std::fprintf(stderr,"Pending segment mismatch: %u %u %u %u.\n",masks[0],masks[1],masks[2],masks[3]);
+	Stats stats = {};
 	return destroy(ctx,&stats) && ok && stats.packets == 4;
 }
 
@@ -575,11 +670,12 @@ int main()
 	if (!ok)
 		std::fprintf(stderr,"Leaf order test failed.\n");
 	else
-		ok = ParkedSky(api) && Ceiling(api);
+		ok = ParkedSky(api) && Ceiling(api) && PendingSegments(dll,api.destroy);
 	FreeLibrary(dll);
 	if (!ok)
 		return 1;
 	std::puts("Leaf order passed: lengths 0,1,2,3,17,65 and equal-distance sky/wall.");
+	std::puts("Pending segments passed: blocked neighbor, overhang and endpoint.");
 	std::puts("Split blockers passed: 4 packets.");
 	std::puts("Large segment masks passed: 163840 packets.");
 	std::puts("Depth 24 and 25 passed: 2145 segments, 375 sky, 561 local and 561 sun packets per tree.");

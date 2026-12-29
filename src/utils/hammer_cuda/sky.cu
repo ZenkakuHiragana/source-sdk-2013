@@ -1,4 +1,5 @@
 #include "sky.h"
+#include "segment_bounds.h"
 #include "sky_ceiling.h"
 #include "sse_rcp.cuh"
 #include <cuda_runtime.h>
@@ -241,9 +242,33 @@ __device__ inline bool throughCeiling(const Data &s, Vec start, Vec dir, Vec inv
 	return insideTriangle(a.first,a.second,p.x,p.y) || insideTriangle(d.first,d.second,p.x,p.y);
 }
 
+// The SDK split reciprocal is part of the traversal contract. For
+// the optional box rejection use a separate, correctly rounded inverse.
+// Substituting 1e-8 for an exact zero moves that coordinate < .002.
+// The rounded point differs from the exact ray by < .04 per axis.
+// On an axis with a hit, the slab times must straddle its t: three
+// rounded operations (subtract, reciprocal, multiply) shift a boundary
+// at t by < 4*2^-24 * 2 * 131072 = .0625 spatial units. The box has
+// more than one unit of slack. Farther boundaries are monotonic.
+__device__ inline float slabInverse(float d)
+{
+	return __frcp_rn(d == 0 ? 1.e-8f : d);
+}
+
+__device__ inline bool mayBlock(const float4 *bounds, int node, Vec start, Vec inv, float length)
+{
+	float4 a = __ldg(bounds + 2*node);
+	float4 b = __ldg(bounds + 2*node+1);
+	float x = (a.x-start.x)*inv.x, y = (a.y-start.y)*inv.y, z = (a.z-start.z)*inv.z;
+	float r = (b.x-start.x)*inv.x, t = (b.y-start.y)*inv.y, u = (b.z-start.z)*inv.z;
+	float enter = fmaxf(fmaxf(fminf(x,r), fminf(y,t)), fmaxf(0.f, fminf(z,u)));
+	float exit = fminf(fminf(fmaxf(x,r), fmaxf(y,t)), fminf(length, fmaxf(z,u)));
+	return a.x <= b.x && enter <= exit;
+}
+
 template<bool Vertex=false, bool Segment=false, bool Bounded=false, bool Ceiling=false>
 __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec start, Vec dir,
-                           float length, int signs, int allowFlags, int skip=-1)
+                           float length, int signs, int allowFlags, int skip=-1, const float4 *bounds=nullptr)
 {
 	Vec inv = {reciprocal(dir.x,s.math), reciprocal(dir.y,s.math), reciprocal(dir.z,s.math)};
 	float lo = 0, hi = length;
@@ -266,6 +291,9 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 		if (!keepPacket<false>(wave, __any_sync(mask,!clear)))
 			return 1;
 	}
+	Vec slabInv = {};
+	if constexpr (Segment && Bounded)
+		slabInv = {slabInverse(dir.x), slabInverse(dir.y), slabInverse(dir.z)};
 	Pending stack[Depth];
 	int top = 0, current = 0, hit = -1;
 	float closest = 1.e23f;
@@ -368,6 +396,34 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 				return Retry;
 			break;
 		}
+		if constexpr (Segment && Bounded)
+		{
+			if (bounds)
+			{
+				// Every pending hi is <= length. While a lane is open
+				// it always votes to continue, even after an out-of-range
+				// hit. A blocked lane cannot become open again. Therefore
+				// a subtree unable to block any open lane cannot affect
+				// either the result or termination. Do not trim lo/hi:
+				// even blocked lanes still vote inside every kept subtree.
+				bool found = false;
+				do
+				{
+					if (!found && top)
+					{
+						Pending p = stack[--top];
+						current = p.index;
+						lo = p.lo;
+						hi = p.hi;
+					}
+					bool possible = mayBlock(bounds,current,start,slabInv,length);
+					found = voted<Vertex>(wave, mask, possible && !(closest < length));
+				} while (__any_sync(wave, !found && top));
+				if (!keepPacket<Vertex>(wave, found))
+					break;
+				continue;
+			}
+		}
 		Pending p = stack[--top];
 		current = p.index;
 		lo = p.lo;
@@ -438,7 +494,7 @@ __global__ void vertexVisibility(Data s, const VertexRay *rays, int count, unsig
 // particular, hitting a sky triangle does *not* pass a transfer ray.
 template<bool Bounded>
 __global__ void segments(Data s, const Vec *points, const SegmentPacket *packets,
-                         int count, unsigned char *output, const int *order)
+                         int count, unsigned char *output, const int *order, const float4 *bounds)
 {
 	int i = blockIdx.x*blockDim.x + threadIdx.x;
 	int j = i >> 2;
@@ -465,7 +521,7 @@ __global__ void segments(Data s, const Vec *points, const SegmentPacket *packets
 		Vec dir = mul(delta,reciprocal(length,s.math));
 		bool invalidDir = invalid(dir.x) || invalid(dir.y) || invalid(dir.z);
 		if (keepPacket<false>(wave, !__any_sync(mask, invalidDir)))
-			result = walk<false,true,Bounded>(s,wave,mask,start,dir,length,signs,0);
+			result = walk<false,true,Bounded>(s,wave,mask,start,dir,length,signs,0,-1,bounds);
 	}
 	unsigned bits = __ballot_sync(mask,result != 0);
 	if ((i & 3)==0)
@@ -640,6 +696,7 @@ struct Context
 	bool direct = false; // borrows Data, owns lanes and optional disc table
 	const Solar *disc = nullptr;
 	const Vec *points = nullptr;
+	float4 *bounds = nullptr;
 	// A lane can combine several calls. The public per-request limits
 	// are unchanged and a submission never splits an SSE packet.
 	int capacity = 2 * MaxBatch, inSize = sizeof(Probe), outSize = Directions;
@@ -655,6 +712,41 @@ struct Context
 			return false;
 		dst = p;
 		return cudaMemcpy(p,src,size_t(count)*sizeof(T),cudaMemcpyHostToDevice)==cudaSuccess;
+	}
+	// Optional, only after all mandatory allocations have succeeded.
+	// No geometry or cache format changes. Limit both storage and work.
+	bool prepareBounds(const Scene &s, const Vec *origins, int count)
+	{
+		if (!shortTree || !origins || s.nNodes > (1<<20) || s.nIndices > (1<<22))
+			return true;
+		for (int j = 0; j < count; ++j)
+		{
+			Vec p = origins[j];
+			if (!(fabsf(p.x) <= 32768 && fabsf(p.y) <= 32768 && fabsf(p.z) <= 32768))
+				return true;
+		}
+		// Any pair then has length below sqrt(3)*65536 + 1 < 131072.
+		static_assert(sizeof(SegmentBox) == 2*sizeof(float4) &&
+		              offsetof(SegmentBox,hi) == sizeof(float4), "segment box layout");
+		auto *boxes = new(std::nothrow) SegmentBox[s.nNodes]();
+		if (!boxes)
+			return true;
+		bool ok = true;
+		if (SegmentBox::build(s,boxes))
+		{
+			size_t bytes = size_t(s.nNodes) * sizeof(SegmentBox);
+			cudaError_t rc = cudaMalloc(&bounds,bytes);
+			if (rc == cudaErrorMemoryAllocation)
+			{
+				cudaGetLastError();
+				bounds = nullptr;
+			}
+			else
+				ok = rc == cudaSuccess && cudaMemcpy(bounds,boxes,bytes,cudaMemcpyHostToDevice) == cudaSuccess
+				     && cudaStreamSynchronize(nullptr) == cudaSuccess;
+		}
+		delete[] boxes;
+		return ok;
 	}
 	bool init(const Scene &s, const Vec *origins = nullptr, int count = 0)
 	{
@@ -694,7 +786,7 @@ struct Context
 		// whole scene before any nonblocking stream can read it.
 		if (cudaStreamSynchronize(nullptr) != cudaSuccess)
 			return false;
-		return initLanes();
+		return initLanes() && prepareBounds(s,origins,count);
 	}
 	bool borrow(const Data &scene, const Vec *delta)
 	{
@@ -767,6 +859,7 @@ struct Context
 			lane.release();
 		if (disc) cudaFree((void *)disc);
 		if (direct) return;
+		if (bounds) cudaFree(bounds);
 		if (points) cudaFree((void *)points);
 		if (data.nodes) cudaFree((void *)data.nodes);
 		if (data.triangles) cudaFree((void *)data.triangles);
@@ -798,9 +891,9 @@ struct Context
 				return false;
 			int blocks = (count*4+127)/128;
 			if (shortTree)
-				segments<true><<<blocks,128,0,lane.stream>>>(data,points,packets,count,lane.out,order);
+				segments<true><<<blocks,128,0,lane.stream>>>(data,points,packets,count,lane.out,order,bounds);
 			else
-				segments<false><<<blocks,128,0,lane.stream>>>(data,points,packets,count,lane.out,order);
+				segments<false><<<blocks,128,0,lane.stream>>>(data,points,packets,count,lane.out,order,bounds);
 		}
 		else
 		{

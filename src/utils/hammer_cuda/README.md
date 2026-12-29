@@ -549,6 +549,17 @@ an interrupted batch is recomputed there as well. Remove just
 
   On trees that fit the traversal stack, a packet can stop once
   all four rays have opaque hits strictly before their endpoints.
+  Before visiting a pending branch, VRAD can skip it if no
+  remaining ray can hit a triangle there before its endpoint.
+  Bounds cover entire triangles, not just their part inside
+  the leaf. Blocked rays still vote in every visited branch.
+
+  The index needs 32 bytes per node on the GPU. Setup uses
+  32 bytes per node and per triangle on the host. Limits:
+  32 MiB on the GPU and 64 MiB on the host. VRAD keeps the
+  ordinary walk if the tree or its index lists are too large,
+  any endpoint is outside ±32768 on any axis, or the extra
+  memory cannot be allocated.
 
   Regardless of tree depth, each stream can sort batches of at least
   32,768 packets. The GPU sorts indices by mean direction. Only the
@@ -684,6 +695,8 @@ a hit in a leaf visited only by a neighboring ray, early exits and sky
 recursion. It checks both direct queues, mixed signs, zero length,
 variable sun offsets, partial warps and the output limit.
 A second tree checks a packet that needs blockers in different leaves.
+The pending-branch test needs a blocked ray's vote to expose a triangle
+outside its leaf, after another ray hit a plane beyond its endpoint.
 A shallow tree also tests all 16 transfer masks in mixed directions
 at 32,767, 32,768, 32,769 and 65,536 packets. This verifies the returned
 masks in either order, not the availability of sort scratch.
