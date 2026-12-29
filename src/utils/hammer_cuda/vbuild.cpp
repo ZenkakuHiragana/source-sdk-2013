@@ -133,12 +133,13 @@ struct Stage
     double seconds = 0;
     int code = -1;
     std::vector<Text> warnings;
+    Text cache;
 };
 
 struct Report
 {
     bool json = false, verbose = false, dry = false;
-    Text fallback, output, error;
+    Text fallback, output, error, probe = "off";
     std::vector<std::unique_ptr<Stage>> stages;
     Clock::time_point start = Clock::now();
 
@@ -166,7 +167,8 @@ struct Report
         std::ostringstream o;
         o << "{\"exit\":" << rc << ",\"dryrun\":" << (dry?"true":"false")
           << ",\"seconds\":" << std::fixed << std::setprecision(6) << Seconds(start)
-          << ",\"output\":" << Json(output) << ",\"fallback\":" << Json(fallback)
+          << ",\"output\":" << Json(output)
+          << ",\"probe\":" << Json(probe) << ",\"fallback\":" << Json(fallback)
           << ",\"error\":" << Json(error) << ",\"stages\":[";
         bool first = true;
         for (auto &s : stages) {
@@ -175,7 +177,9 @@ struct Report
             o << "{\"name\":" << Json(s->name) << ",\"mode\":" << Json(s->mode)
               << ",\"exit\":" << s->code << ",\"seconds\":" << s->seconds << ",\"argv\":[";
             for (size_t i=0;i<s->args.size();++i) o << (i?",":"") << Json(Utf8(s->args[i]));
-            o << "],\"warnings\":[";
+            o << ']';
+            if (!s->cache.empty()) o << ",\"viscache\":" << Json(s->cache);
+            o << ",\"warnings\":[";
             for (size_t i=0;i<s->warnings.size();++i) o << (i?",":"") << Json(s->warnings[i]);
             o << "]}";
         }
@@ -209,7 +213,7 @@ struct Running
         while (!child.done()) {
             if (!report.json && Seconds(start) >= next) {
                 std::cerr << "[" << stage.name << "] waiting (" << int(Seconds(start)) << " s)\n";
-                next += 10;
+                next = Seconds(start) + 10;
             }
             Sleep(15);
         }
@@ -224,6 +228,8 @@ struct Running
             Text lower = Lower(line);
             if (lower.find(" elapsed") != Text::npos) ++completed;
             bool warning = lower.find("warning") != Text::npos || lower.find("error") != Text::npos ||
+                           lower.find("incomplete bsp material") != Text::npos ||
+                           (lower.find("material ") != Text::npos && lower.find("not found") != Text::npos) ||
                            lower.find("missing material") != Text::npos || lower.find("unable to load model") != Text::npos;
             if (warning) stage.warnings.push_back(Diagnostic(line));
             if (warning || report.verbose) std::cerr << "[" << stage.name << "] " << line << "\n";
@@ -235,13 +241,83 @@ struct Running
             throw std::runtime_error(stage.name + " failed (exit " + std::to_string(stage.code) + "): " + Diagnostic(tail));
         }
         if (!report.json) std::cerr << stage.name << " finished in " << stage.seconds << " s\n";
+        if (stage.name == "VVIS" && !stage.cache.empty()) {
+            if (data.find("PortalFlow cache: hit, reused ") != Text::npos) stage.cache = "hit";
+            else if (data.find("PortalFlow cache: miss;") != Text::npos) stage.cache = "miss";
+            if (!report.json) std::cerr << "[VVIS] cache: " << stage.cache << "\n";
+        }
         return data;
     }
 };
 
+// The low-DX pass can produce a useful PRT before costly cubemap assignments.
+// It is NEVER a source of BSP data. The original VBSP owns the commit decision.
+Command ProbeCommand(const Command &normal, const Path &dir)
+{
+    Command args = normal;
+    args.back() = (dir / Path(args.back()).filename()).wstring();
+    args.insert(args.begin()+1, {L"-dxlevel", L"60"});
+    return args;
+}
+
+Path FirstPortals(Running &geometry, const Path &prt, const Path &probeDir,
+                  const Path &vmf, bool probe, Text &snapshot)
+{
+    Report &report = geometry.report;
+    std::unique_ptr<Running> helper;
+    const Path hint = probeDir / prt.filename();
+    auto skip = [&](const char *why) {
+        helper.reset();
+        report.probe = "skipped";
+        std::cerr << "[probe] Using normal PRT: " << why << "\n";
+    };
+    if (probe) {
+        try {
+            files::create_directory(probeDir);
+            files::create_hard_link(vmf, probeDir / vmf.filename());
+            Stage &stage = report.add("PRT","probe",ProbeCommand(geometry.stage.args,probeDir));
+            helper = std::make_unique<Running>(stage,report,probeDir,false);
+        } catch (const std::exception &e) {
+            skip(e.what());
+        }
+    }
+    for (;;) {
+        snapshot = Portals(prt);
+        if (!snapshot.empty()) {
+            if (helper) skip("normal VBSP won the race");
+            return prt;
+        }
+        if (geometry.child.done()) {
+            snapshot = Portals(prt);
+            if (snapshot.empty()) { geometry.finish(); throw std::runtime_error("Missing PRT"); }
+            if (helper) skip("normal VBSP finished first");
+            return prt;
+        }
+        if (helper) {
+            try {
+                snapshot = Portals(hint);
+                if (!snapshot.empty()) {
+                    report.probe = "pending";
+                    if (!report.json) std::cerr << "[probe] PRT ready; awaiting normal VBSP confirmation\n";
+                    // Stop the private helper (including any children) before
+                    // rechecking its PRT. Its final BSP is never needed.
+                    helper.reset();
+                    if (Read(hint)==snapshot) return hint;
+                    skip("probe changed");
+                } else if (helper->child.done()) {
+                    skip("no probe PRT");
+                }
+            } catch (const std::exception &e) {
+                skip(e.what());
+            }
+        }
+        Sleep(20);
+    }
+}
+
 void Build(const Options &opt, Report &report, const Path &root, bool parallel)
 {
-    const Path geom = root/"geometry", vis = root/"visibility", rad = root/"lighting";
+    Path geom = root/"geometry", vis = root/"visibility", rad = root/"lighting";
     const auto base = opt.map.stem().wstring();
     Path source = geom/(base+L".bsp"), target = vis/source.filename();
     Path prt = geom/(base+L".prt"), copy = vis/prt.filename();
@@ -249,15 +325,29 @@ void Build(const Options &opt, Report &report, const Path &root, bool parallel)
     Command vb{opt.vbsp.wstring(),L"-game",opt.game.wstring(),(geom/base).wstring()};
     Command vi{(opt.bin/"vvis.exe").wstring(),L"-cuda_auto",L"-radius_bounds"};
     Command vr{(opt.bin/"vrad.exe").wstring(),L"-both",L"-final",L"-gmod_lights",L"-cuda_auto",L"-disp_extra"};
+    // The VVIS cache belongs to the ordinary solver. Do not read or
+    // publish it with speculative geometry or unconfirmed radius flags.
+    const bool cached = !opt.visCache.empty();
+    if (cached) vi.insert(vi.end(),{L"-viscache",opt.visCache.wstring()});
     if (parallel) {
-        vi.push_back(L"-early_prt");
+        if (!cached) vi.push_back(L"-early_prt");
         vr.insert(vr.end(),{L"-early_vis",std::wstring(tag.begin(),tag.end())});
     }
     vi.insert(vi.end(),{L"-game",opt.game.wstring(),((parallel?vis:geom)/base).wstring()});
     vr.insert(vr.end(),{L"-game",opt.radGame.wstring(),(geom/base).wstring()});
+    auto visStage = [&]() -> Stage & {
+        Stage &stage = report.add("VVIS",mode,vi);
+        if (cached) stage.cache = report.dry ? "planned" : "unused";
+        return stage;
+    };
     Stage &a = report.add("VBSP",mode,vb);
+    const Path probeDir = root/"probe";
     if (report.dry) {
-        report.add("VVIS",mode,vi);
+        if (opt.probePrt) {
+            report.probe = "planned";
+            report.add("PRT","probe",ProbeCommand(vb,probeDir));
+        }
+        visStage();
         report.add("VRAD",mode,vr);
         return;
     }
@@ -271,33 +361,62 @@ void Build(const Options &opt, Report &report, const Path &root, bool parallel)
     if (!parallel) {
         geometry.finish();
         Require(!Portals(prt).empty() && !LumpSize(Read(source),4), "Expected fresh BSP and PRT");
-        Running visibility(report.add("VVIS",mode,vi),report,vis,false);
+        Running visibility(visStage(),report,vis,false);
         visibility.finish();
         Require(LumpSize(Read(source),4)>0, "No visibility output");
         Running lighting(report.add("VRAD",mode,vr),report,rad,false);
         lighting.finish(2);
     } else {
         Text snapshot;
-        while ((snapshot = Portals(prt)).empty()) {
-            if (geometry.child.done()) {
-                snapshot = Portals(prt);
-                if (snapshot.empty()) { geometry.finish(); throw std::runtime_error("Missing PRT"); }
-                break;
-            }
-            Sleep(20);
+        Path chosen = prt;
+        if (cached) {
+            geometry.finish();
+            snapshot = Portals(prt);
+            Require(!snapshot.empty(), "Missing normal PRT");
+        } else {
+            chosen = FirstPortals(geometry,prt,probeDir,geom/opt.map.filename(),opt.probePrt,snapshot);
         }
-        files::copy_file(prt,copy);
-        Running visibility(report.add("VVIS",mode,vi),report,vis,true);
-        geometry.finish();
+        files::copy_file(chosen,copy);
+        Require(Read(copy)==snapshot, "Private PRT copy differs");
+        auto startVis = [&] {
+            return std::make_unique<Running>(visStage(),report,vis,!cached);
+        };
+        std::unique_ptr<Running> visibility;
+        if (!cached) {
+            visibility = startVis();
+            geometry.finish();
+        }
+        if (chosen!=prt) {
+            if (Read(prt)!=snapshot) {
+                // No B has been sent. Discard every byte of the speculative
+                // solve and start again in another empty directory.
+                visibility.reset();
+                report.probe = "rejected";
+                std::cerr << "[probe] Different PRT; restarting VVIS from normal VBSP\n";
+                vis = root/"confirmed";
+                files::create_directory(vis);
+                copy = vis/prt.filename();
+                target = vis/source.filename();
+                vi.back() = (vis/base).wstring();
+                snapshot = Portals(prt);
+                Require(!snapshot.empty(), "Missing normal PRT");
+                files::copy_file(prt,copy);
+                visibility = startVis();
+            } else {
+                report.probe = "matched";
+                if (!report.json) std::cerr << "[probe] Normal PRT matched\n";
+            }
+        }
         Require(Read(prt)==snapshot && Read(copy)==snapshot, "PRT changed during VBSP");
         Text raw = Read(source);
         Require(!LumpSize(raw,4), "Expected geometry without VIS");
         files::copy_file(source,target);
         Require(Read(target)==raw,"BSP copy differs");
-        visibility.child.send("B");
+        if (cached) visibility = startVis();
+        else visibility->child.send("B");
         Running lighting(report.add("VRAD",mode,vr),report,rad,true);
-        Text confirmation = visibility.finish();
-        Require(confirmation.find("Early PRT: confirmed")!=Text::npos, "VVIS did not confirm geometry");
+        Text confirmation = visibility->finish();
+        Require(cached || confirmation.find("Early PRT: confirmed")!=Text::npos, "VVIS did not confirm geometry");
         Require(Read(source)==raw, "VRAD geometry changed before handoff");
         Text visible = Read(target);
         lighting.child.send(EarlyMessage(tag,raw,visible));
@@ -320,6 +439,7 @@ void Execute(const Options &opt, Report &report)
         Require(files::is_regular_file(p), "Missing input: " + Utf8(p.wstring()));
     for (auto redirect : {"vrad.redirect","vvis.redirect"})
         Require(!files::exists(opt.bin/redirect), "Unexpected tool redirect");
+    Require(opt.visCache.empty() || files::is_directory(opt.visCache), "Missing private -viscache directory");
     const auto stem = opt.map.stem().wstring();
     Require(!stem.empty() && stem.find(L'.') == std::wstring::npos && stem.size()<120,
             "Use a short map name without extra dots");

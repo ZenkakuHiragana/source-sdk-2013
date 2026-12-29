@@ -42,13 +42,55 @@ heuristic warning lines. A nonempty fallback reports why overlap was
 discarded; earlier failed stages stay in the array. Total time includes
 staging and publication, not a reference-map comparison.
 
+## Choosing how VVIS starts
+
+With no extra flags, VVIS starts on the portal list (PRT) from normal
+VBSP. It needs neither a second VBSP nor a cache. Rebuilding the matching
+CUDA DLL enables [sparse scans for wide maps](README.md#how-vvis-advances-the-search)
+in all three modes. Use at most one of these optional flags:
+
+- **Long wait for portals:** add `-probeprt`. A second disposable VBSP
+  runs with `-dxlevel 60` in a private directory. It can start VVIS
+  earlier if cubemap preparation is expensive. It costs extra CPU and
+  I/O, so try it against the default on the same map. Its BSP is never
+  used. If the helper loses or fails to provide a usable PRT, the
+  normal PRT is used. If the helper wins, the driver compares its PRT
+  byte for byte with the final normal PRT before releasing VVIS.
+  A difference discards the speculative VVIS and starts a new one
+  in another directory. This can waste an entire VVIS solve. Normal
+  VBSP must succeed. Not for `-serial`.
+- **Repeated builds with the same visibility inputs:** add
+  `-viscache "D:\private\map1"`. Create this trusted local directory
+  first. Use a different directory per map. VVIS now waits for the
+  finished BSP, so a miss can cost more than the default. VRAD still
+  starts alongside VVIS unless you also specify `-serial`. VVIS checks
+  its solver inputs and binaries and the saved rows before reuse.
+  On a hit it skips only PortalFlow, not the rest of VIS or lighting.
+  It can replace the single file `vvis-flow-v1.bin` (up to 128 MiB
+  of rows plus a header), even if a later stage fails. Never share
+  the folder with untrusted writers: checksums detect accidental
+  damage, not deliberate changes. Do not replace binaries during
+  a build. Remove the flag for a cold run.
+
+### Reading the JSON result
+
+`probe` describes the overlap attempt: `off`, `planned`, `skipped`,
+`pending` (awaiting confirmation), `matched` or `rejected`. A rejected
+probe does not mean the build failed. A stopped helper or abandoned
+VVIS has stage exit -1. Check the overall exit and fallback too.
+
+With a requested cache, check `viscache` on the completed VVIS stage:
+`hit`, `miss` or `unused` (no confirmed lookup, including a CPU run or
+unavailable cache). A dry run reports `planned`. Check the warnings:
+a miss does not guarantee a successful write.
+
 ## Scope and failure behavior
 
 Use trusted self-contained maps and tool paths. Use simple short map names
 without embedded dots. Paths must fit legacy ANSI tools. Instance references
 are not supported; even a textual func_instance match rejects a VMF.
 Only the VMF and optional matching .rad travel into the private job.
-Only the BSP is published. No incremental builds, pointfile or PRT export.
+Only the BSP is published beside the map. No pointfile or PRT export.
 Use ordinary tools for leak diagnostics. Missing assets can still be warnings;
 inspect the log and check your mounts.
 
@@ -64,5 +106,13 @@ For a repeatable test, supply a small deterministic map to:
 
     python check_vbuild.py PATH_TO_EXE GAME_DIR PATH_TO_VMF [--radgame PROFILE_DIR]
 
-The test works on a private copy and compares the two builds byte for byte.
+The test works on a private copy. It compares automatic, serial,
+probe and cache builds byte for byte. Small CPU maps exercise the
+uncached path even with a cache directory. For hit and corruption
+checks using an auto-CUDA fixture, see `check_map.py --viscache`.
 Large maps can contain nondeterministic padding; do not use them for this test.
+
+To test speculative PRT rejection without game content, run
+`python check_probe.py PATH_TO_EXE` from this directory in the same
+x64 MSVC prompt. The test compiles its own fake children. They force
+matching portals, different portals and a failed normal VBSP.

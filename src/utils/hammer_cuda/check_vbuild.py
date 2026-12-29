@@ -43,6 +43,16 @@ def main():
 
         require(run("-dryrun")["dryrun"], "no plan")
         run("-not-an-option", status=2)
+        run("-probeprt", "-serial", "-dryrun", status=2)
+        run("-probeprt", "-viscache", root, "-dryrun", status=2)
+        run("-viscache", root / "absent", "-dryrun", status=1)
+        plan = run("-probeprt", "-dryrun")
+        require(plan["probe"] == "planned" and plan["stages"][1]["name"] == "PRT", plan)
+        plan = run("-viscache", root, "-dryrun")
+        vis = plan["stages"][1]
+        require(vis["viscache"] == "planned" and "-early_prt" not in vis["argv"]
+                and "-viscache" in vis["argv"], plan)
+        require(set(root.iterdir()) == expected, "dry run left files behind")
         lock = bsp.with_suffix(".bsp.vbuild-lock")
         lock.touch()
         run(status=1)
@@ -55,6 +65,15 @@ def main():
         require(before.startswith(b"VBSP"), "expected BSP")
         require(len(run("-serial", "-verbose")["stages"]) == 3, "bad serial stages")
         require(bsp.read_bytes() == before, "use a deterministic small fixture; BSP bytes differ")
+        probe = run("-probeprt")
+        require(probe["probe"] in ("matched", "skipped", "rejected"), probe)
+        require(bsp.read_bytes() == before, "probe changed output")
+        with tempfile.TemporaryDirectory(dir=root) as cache:
+            for state in ("miss", "hit"):
+                row = run("-viscache", cache)
+                vis = [s for s in row["stages"] if s["name"] == "VVIS"][-1]
+                require(vis["viscache"] in (state, "unused"), vis)
+                require(bsp.read_bytes() == before, "cache changed output")
         vmf.write_bytes(b"broken")
         run("-serial", status=1)
         require(bsp.read_bytes() == before and set(root.iterdir()) == expected, "unsafe failure")

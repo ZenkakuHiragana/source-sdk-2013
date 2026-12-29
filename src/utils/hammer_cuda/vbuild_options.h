@@ -14,8 +14,8 @@
 
 struct Options
 {
-	bool json = false, verbose = false, serial = false, dryrun = false, help = false;
-	std::filesystem::path map, game, radGame, vbsp, bin;
+	bool json = false, verbose = false, serial = false, probePrt = false, dryrun = false, help = false;
+	std::filesystem::path map, game, radGame, vbsp, bin, visCache;
 };
 
 inline std::string Utf8( const std::wstring &text )
@@ -87,6 +87,9 @@ inline std::string Usage()
 		"  -bin <dir>        Directory containing the CUDA tools. Default: vbuild.exe's directory.\n"
 		"  -json             Print machine-readable JSON output.\n"
 		"  -verbose          Print detailed progress.\n"
+		"  -viscache <dir>   Reuse Full VIS rows in a trusted private directory.\n"
+		"                   Waits for geometry; incompatible with -probeprt.\n"
+		"  -probeprt         Race a disposable PRT against normal VBSP (extra CPU).\n"
 		"  -serial           Do not overlap build stages.\n"
 		"  -dryrun           Validate and print the plan without running anything.\n"
 		"  -help             Show this help.\n"
@@ -186,6 +189,10 @@ inline Options Parse( int argc, wchar_t **argv )
 			options.json = true;
 		else if ( Is( arg, L"-verbose" ) )
 			options.verbose = true;
+		else if ( Is( arg, L"-viscache" ) )
+			options.visCache = value( i, "-viscache" );
+		else if ( Is( arg, L"-probeprt" ) )
+			options.probePrt = true;
 		else if ( Is( arg, L"-serial" ) )
 			options.serial = true;
 		else if ( Is( arg, L"-dryrun" ) )
@@ -216,6 +223,10 @@ inline Options Parse( int argc, wchar_t **argv )
 	if ( options.help )
 		return options;
 
+	if ( options.probePrt && !options.visCache.empty() )
+		throw std::runtime_error( "-probeprt and -viscache are mutually exclusive" );
+	if ( options.probePrt && options.serial )
+		throw std::runtime_error( "-probeprt and -serial are mutually exclusive" );
 	if ( !haveMap )
 		throw std::runtime_error( "missing map (.vmf)" );
 	if ( options.game.empty() )
@@ -234,6 +245,14 @@ inline Options Parse( int argc, wchar_t **argv )
 		: Absolute( options.vbsp, "-vbsp" );
 	options.bin = options.bin.empty() ? Tidy( ModuleDirectory() ) : Absolute( options.bin, "-bin" );
 
+	if ( !options.visCache.empty() )
+	{
+		options.visCache = Absolute( options.visCache, "-viscache" );
+		CheckAnsi( options.visCache, "-viscache" );
+		const auto &path = options.visCache.native();
+		if ( path.size() > MAX_PATH - 48 || path.size() < 3 || path[1] != L':' )
+			throw std::runtime_error( "Use a short local drive path for -viscache" );
+	}
 	CheckAnsi( options.map, "map" );
 	CheckAnsi( options.game, "-game" );
 	CheckAnsi( options.radGame, "-radgame" );
