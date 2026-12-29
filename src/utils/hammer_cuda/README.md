@@ -55,6 +55,10 @@ flag never selects a game, changes quality, or enables the experimental
 
 ### Optional repeat builds (VVIS only)
 
+This section describes direct vvis.exe use. The newer
+[vbuild driver](VBUILD.md#choosing-how-vvis-starts) instead requests
+a per-map cache by default. Use its -nocache option for a fresh run.
+
 When iterating on lighting, add `-viscache "D:\private\vis"` to
 `-cuda_auto` on VVIS. Specify an existing, trusted, writable local
 directory with an absolute drive path. Reserve `vvis-flow-v1.bin` in it
@@ -968,8 +972,9 @@ the ray tree and patches while Full VVIS finishes.
 Ordinary VRAD and the Part 1 runner do not use it.
 
 Use matching tools on trusted local inputs.
-Do not use `vrad.redirect`, other writers, caches,
-incremental lighting or diagnostic modes.
+For an uncached reference run do not use `vrad.redirect`, other writers,
+caches, incremental lighting or diagnostic modes. For the newer driver,
+see [vbuild](VBUILD.md) for the separate VVIS cache policy.
 Set the same game search paths as in a serial run.
 Keep loose assets out of the private job directories.
 

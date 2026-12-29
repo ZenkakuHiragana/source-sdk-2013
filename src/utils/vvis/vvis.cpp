@@ -280,6 +280,7 @@ static int CompressAndCrosscheckClusterVis( int clusternum )
 }
 
 
+static void FinishEarlyRead( const char *mapFile );
 #include "../hammer_cuda/vvis_cuda.inc"
 
 /*
@@ -287,13 +288,13 @@ static int CompressAndCrosscheckClusterVis( int clusternum )
 CalcPortalVis
 ==================
 */
-// Private to the uncached local driver. Portal rows alone can be
+// Private to the local driver. Portal rows alone can be
 // computed from the PRT. They are speculative until the SAME VBSP has
 // succeeded, the driver has compared the PRT, and we have read the BSP.
 static bool g_earlyPortals = false;
 static void ReadWorld( const char *mapFile );
 
-void CalcPortalVis (void)
+void CalcPortalVis (const char *earlyMap)
 {
 	int		i;
 
@@ -317,7 +318,7 @@ void CalcPortalVis (void)
 	else 
 #endif
 	{
-		if ( !TryFlow() )
+		if ( !TryFlow( earlyMap ) )
 		{
 			if ( g_earlyPortals )
 				Error( "Early PRT: GPU solve unavailable; run ordinary VVIS instead." );
@@ -395,9 +396,7 @@ void CalcVis (const char *mapFile)
 
 	SortPortals ();
 
-	CalcPortalVis ();
-	if ( g_earlyPortals )
-		FinishEarlyRead( mapFile );
+	CalcPortalVis (g_earlyPortals ? mapFile : NULL);
 
 	//
 	// assemble the leaf vis lists by oring the portal lists
@@ -975,11 +974,12 @@ int ParseCommandLine( int argc, char **argv )
 		{
 			g_earlyPortals = true;
 		}
-		else if ( !Q_stricmp( argv[i], "-viscache" ) )
+		else if ( !Q_stricmp( argv[i], "-viscache" ) || !Q_stricmp( argv[i], "-viscachefile" ) )
 		{
-			if ( i + 2 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-' )
-				Error( "-viscache requires a private directory before the map." );
-			g_flowCacheDir = argv[++i];
+			if ( g_flowCachePath || i + 2 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-' )
+				Error( "Expected one visibility cache location before the map." );
+			g_flowSidecar = !Q_stricmp( argv[i], "-viscachefile" );
+			g_flowCachePath = argv[++i];
 		}
 		else if ( !Q_stricmp( argv[i], "-cuda_auto" ) )
 		{
@@ -1213,7 +1213,8 @@ int RunVVis( int argc, char **argv )
 	g_bUseRadius = false;
 	g_bRadiusBounds = false;
 #ifdef _WIN64
-	g_flowCacheDir = NULL;
+	g_flowCachePath = NULL;
+	g_flowSidecar = false;
 #endif
 
 	verbose = false;
@@ -1224,8 +1225,8 @@ int RunVVis( int argc, char **argv )
 	if ( g_earlyPortals )
 	{
 		if ( g_cudaFlowMode != FlowAuto || fastvis || g_TraceClusterStart >= 0 ||
-			g_bUseRadius || inbase[0] || g_flowCacheDir )
-			Error( "Early PRT requires local uncached -cuda_auto full VIS without a radius override." );
+			g_bUseRadius || inbase[0] || ( g_flowCachePath && !g_flowSidecar ) )
+			Error( "Early PRT requires local -cuda_auto full VIS without -viscache or a radius override." );
 #ifdef MPI
 		if ( g_bUseMPI )
 			Error( "Early PRT does not support VMPI." );
@@ -1233,7 +1234,7 @@ int RunVVis( int argc, char **argv )
 		if ( GetFileType( GetStdHandle( STD_INPUT_HANDLE ) ) != FILE_TYPE_PIPE )
 			Error( "Early PRT requires a VBSP confirmation pipe." );
 	}
-	if ( g_flowCacheDir && ( g_cudaFlowMode != FlowAuto || fastvis || g_TraceClusterStart >= 0 ) )
+	if ( g_flowCachePath && ( g_cudaFlowMode != FlowAuto || fastvis || g_TraceClusterStart >= 0 ) )
 		Warning( "PortalFlow cache: ignored outside automatic full VIS.\n" );
 #endif
 	if ( g_cudaFlowMode == FlowCheck && ( fastvis || g_TraceClusterStart >= 0 ) )

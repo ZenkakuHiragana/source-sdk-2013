@@ -332,19 +332,25 @@ void Build(const Options &opt, Report &report, const Path &root, bool parallel)
     Command vb{opt.vbsp.wstring(),L"-game",opt.game.wstring(),(geom/base).wstring()};
     Command vi{(opt.bin/"vvis.exe").wstring(),L"-cuda_auto",L"-radius_bounds"};
     Command vr{(opt.bin/"vrad.exe").wstring(),L"-both",L"-final",L"-gmod_lights",L"-cuda_auto",L"-disp_extra"};
-    // The VVIS cache belongs to the ordinary solver. Do not read or
-    // publish it with speculative geometry or unconfirmed radius flags.
-    const bool cached = !opt.visCache.empty();
-    if (cached) vi.insert(vi.end(),{L"-viscache",opt.visCache.wstring()});
+    // Explicit directory mode keeps its old synchronization contract.
+    // Automatic sidecars may start early; VVIS waits for B before saving.
+    const bool waitForBsp = !opt.visCache.empty();
+    const bool adjacent = !waitForBsp && !opt.noCache && !opt.probePrt;
+    if (waitForBsp) vi.insert(vi.end(),{L"-viscache",opt.visCache.wstring()});
+    if (adjacent) {
+        Path cache = opt.map;
+        cache.replace_extension(L".vviscache");
+        vi.insert(vi.end(),{L"-viscachefile",cache.wstring()});
+    }
     if (parallel) {
-        if (!cached) vi.push_back(L"-early_prt");
+        if (!waitForBsp) vi.push_back(L"-early_prt");
         vr.insert(vr.end(),{L"-early_vis",std::wstring(tag.begin(),tag.end())});
     }
     vi.insert(vi.end(),{L"-game",opt.game.wstring(),((parallel?vis:geom)/base).wstring()});
     vr.insert(vr.end(),{L"-game",opt.radGame.wstring(),(geom/base).wstring()});
     auto visStage = [&]() -> Stage & {
         Stage &stage = report.add("VVIS",mode,vi);
-        if (cached) stage.cache = report.dry ? "planned" : "unused";
+        if (waitForBsp || adjacent) stage.cache = report.dry ? "planned" : "unused";
         return stage;
     };
     Stage &a = report.add("VBSP",mode,vb);
@@ -376,7 +382,7 @@ void Build(const Options &opt, Report &report, const Path &root, bool parallel)
     } else {
         Text snapshot;
         Path chosen = prt;
-        if (cached) {
+        if (waitForBsp) {
             geometry.finish();
             snapshot = Portals(prt);
             Require(!snapshot.empty(), "Missing normal PRT");
@@ -386,10 +392,10 @@ void Build(const Options &opt, Report &report, const Path &root, bool parallel)
         files::copy_file(chosen,copy);
         Require(Read(copy)==snapshot, "Private PRT copy differs");
         auto startVis = [&] {
-            return std::make_unique<Running>(visStage(),report,vis,!cached);
+            return std::make_unique<Running>(visStage(),report,vis,!waitForBsp);
         };
         std::unique_ptr<Running> visibility;
-        if (!cached) {
+        if (!waitForBsp) {
             visibility = startVis();
             geometry.finish();
         }
@@ -419,11 +425,11 @@ void Build(const Options &opt, Report &report, const Path &root, bool parallel)
         Require(!LumpSize(raw,4), "Expected geometry without VIS");
         files::copy_file(source,target);
         Require(Read(target)==raw,"BSP copy differs");
-        if (cached) visibility = startVis();
+        if (waitForBsp) visibility = startVis();
         else visibility->child.send("B");
         Running lighting(report.add("VRAD",mode,vr),report,rad,true);
         Text confirmation = visibility->finish();
-        Require(cached || confirmation.find("Early PRT: confirmed")!=Text::npos, "VVIS did not confirm geometry");
+        Require(waitForBsp || confirmation.find("Early PRT: confirmed")!=Text::npos, "VVIS did not confirm geometry");
         Require(Read(source)==raw, "VRAD geometry changed before handoff");
         Text visible = Read(target);
         lighting.child.send(EarlyMessage(tag,raw,visible));

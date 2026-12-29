@@ -13,7 +13,8 @@ static CudaFlowMode g_cudaFlowMode = FlowCPU;
 #ifdef _WIN64
 #include "flow_cache.h"
 
-static const char *g_flowCacheDir = NULL;
+static const char *g_flowCachePath = NULL;
+static bool g_flowSidecar = false;
 
 // CPU workers independently recompute each row from the proposed *earlier*
 // rows, never from the proposed row being tested. Row zero has no inputs;
@@ -68,7 +69,7 @@ static bool AutoSelectCuda(int n)
 	return useGPU;
 }
 
-static bool TryFlow()
+static bool TryFlow(const char *earlyMap)
 {
 	using namespace portal_flow;
 
@@ -137,10 +138,11 @@ static bool TryFlow()
 			 order.Base(),
 			 flood.Base()};
 	FlowCache cache;
-	const bool requested = g_cudaFlowMode == FlowAuto && g_flowCacheDir;
-	const bool prepared = requested && cache.Prepare(g_flowCacheDir, module, m, vertices.Count());
+	const bool requested = g_cudaFlowMode == FlowAuto && g_flowCachePath;
+	const bool prepared = requested && cache.Prepare(g_flowCachePath, g_flowSidecar, module, m, vertices.Count());
 	if (requested && !prepared)
-		Warning("PortalFlow cache: unavailable; check the directory and size limit.\n");
+		Warning("PortalFlow cache: unavailable; check the local %s, tools and size limit.\n",
+				g_flowSidecar ? "sidecar path" : "directory");
 	const bool hit = prepared && cache.Load(vis.Base());
 	if (prepared && !hit)
 	{
@@ -167,6 +169,11 @@ static bool TryFlow()
 		memcpy(portals[i].portalvis, vis.Base() + i * portallongs, portalbytes);
 		portals[i].status = stat_done;
 	}
+	// Neither a hit nor a solve authorizes publication. The driver must
+	// first confirm this PRT and we must reject radius / prior VIS.
+	const double seconds = Plat_FloatTime() - t;
+	if (earlyMap)
+		FinishEarlyRead(earlyMap);
 	if (hit)
 	{
 		Msg("PortalFlow cache: hit, reused %d rows (no GPU solve).\n", n);
@@ -175,15 +182,15 @@ static bool TryFlow()
 	{
 		Msg("CUDA PortalFlow: %.4fs, batches %d, capacity retries %d, proof retries %d, peak %d, jobs %lld, "
 			"states %lld\n",
-			Plat_FloatTime() - t, stats.batches, stats.overflow, stats.replay, stats.largest, stats.jobs,
+			seconds, stats.batches, stats.overflow, stats.replay, stats.largest, stats.jobs,
 			stats.work);
 		if (prepared && !cache.Save(vis.Base()))
-			Warning("PortalFlow cache: could not publish rows; keeping the computed result.\n");
+			Warning("PortalFlow cache: could not publish rows; %s; keeping the computed result.\n", cache.Failure());
 	}
 	return true;
 }
 #else
-static bool TryFlow()
+static bool TryFlow(const char *)
 {
 	return false;
 }

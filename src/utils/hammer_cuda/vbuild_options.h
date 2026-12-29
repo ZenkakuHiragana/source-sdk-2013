@@ -15,6 +15,7 @@
 struct Options
 {
 	bool json = false, verbose = false, serial = false, probePrt = false, dryrun = false, help = false;
+	bool noCache = false;
 	std::filesystem::path map, game, radGame, vbsp, bin, visCache;
 };
 
@@ -87,9 +88,10 @@ inline std::string Usage()
 		"  -bin <dir>        Directory containing the CUDA tools. Default: vbuild.exe's directory.\n"
 		"  -json             Print machine-readable JSON output.\n"
 		"  -verbose          Print detailed progress.\n"
+		"  -nocache          Skip automatic <map>.vviscache beside the VMF.\n"
 		"  -viscache <dir>   Reuse Full VIS rows in a trusted private directory.\n"
 		"                   Waits for geometry; incompatible with -probeprt.\n"
-		"  -probeprt         Race a disposable PRT against normal VBSP (extra CPU).\n"
+		"  -probeprt         Race a disposable PRT (extra CPU; no cache).\n"
 		"  -serial           Do not overlap build stages.\n"
 		"  -dryrun           Validate and print the plan without running anything.\n"
 		"  -help             Show this help.\n"
@@ -189,8 +191,14 @@ inline Options Parse( int argc, wchar_t **argv )
 			options.json = true;
 		else if ( Is( arg, L"-verbose" ) )
 			options.verbose = true;
+		else if ( Is( arg, L"-nocache" ) )
+			options.noCache = true;
 		else if ( Is( arg, L"-viscache" ) )
+		{
 			options.visCache = value( i, "-viscache" );
+			if ( options.visCache.empty() )
+				throw std::runtime_error( "missing -viscache directory" );
+		}
 		else if ( Is( arg, L"-probeprt" ) )
 			options.probePrt = true;
 		else if ( Is( arg, L"-serial" ) )
@@ -223,6 +231,8 @@ inline Options Parse( int argc, wchar_t **argv )
 	if ( options.help )
 		return options;
 
+	if ( options.noCache && !options.visCache.empty() )
+		throw std::runtime_error( "-nocache and -viscache are mutually exclusive" );
 	if ( options.probePrt && !options.visCache.empty() )
 		throw std::runtime_error( "-probeprt and -viscache are mutually exclusive" );
 	if ( options.probePrt && options.serial )

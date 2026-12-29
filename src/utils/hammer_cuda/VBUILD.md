@@ -8,7 +8,9 @@ From the SDK root in an x64 Native Tools prompt:
 
 The driver itself needs neither Python nor CUDA headers. It does not build
 or install the child tools. For a first check use a disposable copy of a VMF.
-A successful run replaces the BSP beside it.
+A successful run replaces the BSP beside it. By default vbuild can also
+write a visibility cache beside the VMF. Add `-nocache` to avoid that file.
+Upgrade vbuild and vvis_dll.dll together; the automatic mode needs both.
 
 ## Hammer
 
@@ -45,33 +47,65 @@ staging and publication, not a reference-map comparison.
 
 ## Choosing how VVIS starts
 
-With no extra flags, VVIS starts on the portal list (PRT) from normal
-VBSP. It needs neither a second VBSP nor a cache. Rebuilding the matching
-CUDA DLL enables [sparse scans for wide maps](README.md#how-vvis-advances-the-search)
-in all three modes. Use at most one of these optional flags:
+With no extra flags, one normal VBSP produces the portal list (PRT).
+As soon as the PRT is ready, VVIS can start the full visibility calculation
+or reuse earlier PortalFlow rows. VRAD still recomputes lighting.
 
+For `yard.vmf`, vbuild selects `yard.vviscache` in the same directory.
+A GPU solve can save up to 128 MiB of rows plus a small header. A hit
+does not rewrite the file. Delete it when idle to start over. Do not commit
+or distribute it; cloud sync may copy it and a different Windows account
+may replace it after a miss. Reserve that name for vbuild. Use trusted
+local inputs, short drive paths and one writer. The protection on the
+header uses Windows DPAPI for the current user. The rows are not encrypted.
+The tool checks the complete solver input, both DLLs and saved rows.
+An incompatible or damaged entry is not a substitute for a fresh solve.
+
+Before a hit or new rows can pass the early-PRT barrier, the driver
+checks the final PRT and VVIS checks the fresh BSP (no prior VIS or
+positive visibility radius). Even a hit may spend seconds waiting for
+VBSP. VVIS rebuilds PVS, PAS, fog and water data for the new map.
+A cache write can survive a later lighting or publication failure.
+VVIS opens the adjacent file exclusively for writing. Untagged,
+hard-linked and reparse-point files are not overwritten. A failed write
+can discard a previous entry but does not invalidate the current solve.
+A forced exit during row writes normally removes the partial sidecar.
+If storage or sync software blocks updates, check the warning, or use
+the private directory mode. CPU selection, unsupported paths or a large
+table can leave the cache unused. Keep `*.vviscache` out of version
+control in the map project too.
+
+In the plan, `-viscachefile` is a private vbuild-to-VVIS parameter.
+Do not pass it yourself. Direct vvis.exe still defaults to no cache.
+
+To change this behavior:
+
+- **Fresh solve, no cache reads or writes:** use `-nocache`. VVIS can still
+  start when the normal PRT is ready, unless you select `-serial`.
+  Do not combine `-nocache` with `-viscache`.
 - **Long wait for portals:** add `-probeprt`. A second disposable VBSP
   runs with `-dxlevel 60` in a private directory. It can start VVIS
-  earlier if cubemap preparation is expensive. It costs extra CPU and
-  I/O, so try it against the default on the same map. Its BSP is never
-  used. If the helper loses or fails to provide a usable PRT, the
-  normal PRT is used. If the helper wins, the driver compares its PRT
+  earlier if cubemap preparation is expensive. This disables caching.
+  It costs extra CPU and I/O, so compare against the default on the
+  same map. Its BSP is never used. If the helper loses or fails to supply
+  a usable PRT, the normal PRT is used. The driver compares its PRT
   byte for byte with the final normal PRT before releasing VVIS.
   A difference discards the speculative VVIS and starts a new one
   in another directory. This can waste an entire VVIS solve. Normal
   VBSP must succeed. Not for `-serial`.
 - **Repeated builds with the same visibility inputs:** add
   `-viscache "D:\private\map1"`. Create this trusted local directory
-  first. Use a different directory per map. VVIS now waits for the
-  finished BSP, so a miss can cost more than the default. VRAD still
-  starts alongside VVIS unless you also specify `-serial`. VVIS checks
+  first. This replaces the adjacent cache; do not use it with `-probeprt`.
+  Reserve a directory per map. VVIS waits for the finished BSP, so
+  a miss may take longer. VRAD still starts alongside VVIS unless
+  you also specify `-serial`. VVIS checks
   its solver inputs and binaries and the saved rows before reuse.
   On a hit it skips only PortalFlow, not the rest of VIS or lighting.
   It can replace the single file `vvis-flow-v1.bin` (up to 128 MiB
   of rows plus a header), even if a later stage fails. Never share
   the folder with untrusted writers: checksums detect accidental
   damage, not deliberate changes. Do not replace binaries during
-  a build. Remove the flag for a cold run.
+  a build. Both cache modes invalidate old results on a DLL change.
 
 ### Reading the JSON result
 
@@ -80,7 +114,7 @@ in all three modes. Use at most one of these optional flags:
 probe does not mean the build failed. A stopped helper or abandoned
 VVIS has stage exit -1. Check the overall exit and fallback too.
 
-With a requested cache, check `viscache` on the completed VVIS stage:
+When a cache is planned (including the default), check `viscache` on the completed VVIS stage:
 `hit`, `miss` or `unused` (no confirmed lookup, including a CPU run or
 unavailable cache). A dry run reports `planned`. Check the warnings:
 a miss does not guarantee a successful write. If VVIS reports
@@ -92,8 +126,7 @@ the cache was not updated. Look in VVIS warnings or on stderr.
 Use trusted self-contained maps and tool paths. Use simple short map names
 without embedded dots. Paths must fit legacy ANSI tools. Instance references
 are not supported; even a textual func_instance match rejects a VMF.
-Only the VMF and optional matching .rad travel into the private job.
-Only the BSP is published beside the map. No pointfile or PRT export.
+The driver stages the VMF and a matching .rad if present. No pointfile or PRT export.
 Use ordinary tools for leak diagnostics. Missing assets can still be warnings;
 inspect the log and check your mounts.
 
@@ -115,7 +148,7 @@ You can append `--radgame PROFILE_DIR` for a different VRAD mount.
 The test works on a private copy. It compares automatic, serial,
 probe and cache builds byte for byte. Small CPU maps exercise the
 uncached path even with a cache directory. For hit and corruption
-checks using an auto-CUDA fixture, see `check_map.py --viscache`.
+checks for an explicit directory on an auto-CUDA fixture, see `check_map.py --viscache`.
 Large maps can contain nondeterministic padding; do not use them for this test.
 
 To test speculative PRT rejection without game content, run
@@ -124,3 +157,12 @@ x64 MSVC prompt. The test compiles its own fake children. They force
 matching portals, different portals and a failed normal VBSP.
 A separate case checks that a cache write warning is reported
 but the preceding miss is not a warning.
+
+For sidecar, corruption and early rejection
+tests use a small, radius-free map that selects CUDA automatically:
+
+    python check_sidecar.py BIN GAME FRESH_BSP PRT EXPECTED_VIS_BSP
+
+Use absolute paths. Supply the PRT from that fresh VBSP build and the
+BSP obtained after running ordinary Full VVIS with -cuda_auto and
+-radius_bounds on a copy. The test runs several solves in temp folders.

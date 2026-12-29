@@ -41,13 +41,22 @@ def main():
             require(doc["exit"] == result.returncode == status, doc)
             return doc
 
-        require(run("-dryrun")["dryrun"], "no plan")
+        sidecar = vmf.with_suffix(".vviscache")
+        plan = run("-dryrun")
+        vis = plan["stages"][1]
+        require(plan["dryrun"] and vis["viscache"] == "planned" and "-early_prt" in vis["argv"]
+                and vis["argv"][vis["argv"].index("-viscachefile") + 1] == str(sidecar), plan)
+        cold = run("-dryrun", "-nocache")["stages"][1]
+        require("-early_prt" in cold["argv"] and "-viscachefile" not in cold["argv"]
+                and "viscache" not in cold, cold)
+        run("-nocache", "-viscache", root, "-dryrun", status=2)
         run("-not-an-option", status=2)
         run("-probeprt", "-serial", "-dryrun", status=2)
         run("-probeprt", "-viscache", root, "-dryrun", status=2)
         run("-viscache", root / "absent", "-dryrun", status=1)
         plan = run("-probeprt", "-dryrun")
         require(plan["probe"] == "planned" and plan["stages"][1]["name"] == "PRT", plan)
+        require("-viscachefile" not in plan["stages"][2]["argv"], "probe used a sidecar")
         plan = run("-viscache", root, "-dryrun")
         vis = plan["stages"][1]
         require(vis["viscache"] == "planned" and "-early_prt" not in vis["argv"]
@@ -61,9 +70,15 @@ def main():
         require(bsp.read_bytes() == b"original", "overwrote old BSP")
         auto = run("-both", "-final", "-cuda_auto")
         require([s["name"] for s in auto["stages"][-3:]] == ["VBSP", "VVIS", "VRAD"], auto)
+        miss = auto["stages"][-2]["viscache"]
+        require(miss in ("miss", "unused") and sidecar.exists() == (miss == "miss"), auto)
+        if sidecar.exists():
+            expected.add(sidecar)
         before = bsp.read_bytes()
         require(before.startswith(b"VBSP"), "expected BSP")
-        require(len(run("-serial", "-verbose")["stages"]) == 3, "bad serial stages")
+        serial = run("-serial", "-verbose")["stages"]
+        require(len(serial) == 3 and serial[1]["viscache"] == ("hit" if miss == "miss" else "unused"),
+                serial)
         require(bsp.read_bytes() == before, "use a deterministic small fixture; BSP bytes differ")
         probe = run("-probeprt")
         require(probe["probe"] in ("matched", "skipped", "rejected"), probe)
@@ -72,12 +87,14 @@ def main():
             for state in ("miss", "hit"):
                 row = run("-viscache", cache)
                 vis = [s for s in row["stages"] if s["name"] == "VVIS"][-1]
-                require(vis["viscache"] in (state, "unused"), vis)
+                expected_state = state if miss == "miss" else "unused"
+                require(vis["viscache"] == expected_state, vis)
+                require((Path(cache) / "vvis-flow-v1.bin").exists() == (expected_state != "unused"), vis)
                 require(bsp.read_bytes() == before, "cache changed output")
         vmf.write_bytes(b"broken")
         run("-serial", status=1)
         require(bsp.read_bytes() == before and set(root.iterdir()) == expected, "unsafe failure")
-        print("PASS", len(before), "bytes, fallback:", bool(auto["fallback"]))
+        print("PASS", len(before), "bytes, fallback:", bool(auto["fallback"]), "cache:", miss)
 
 
 if __name__ == "__main__":
