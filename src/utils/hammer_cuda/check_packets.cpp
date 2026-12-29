@@ -2,6 +2,8 @@
 // depths, Retry, recursion, exits, leaf bounds and tied hits. See README.md for the build command.
 #include "module.h"
 #include "sky.h"
+#include "sky_ceiling.h"
+#include <limits>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
@@ -410,6 +412,14 @@ bool Ceiling(const SkyAPI &api)
 		s.nTriangles = 2 + wall;
 		s.nIndices = 3 + wall;
 		nodes[2].count = 2 + wall;
+		// Output alone cannot tell a correct fallback from a working
+		// shortcut. Check the host certificate as a separate invariant.
+		SkyCeiling table = {};
+		if (table.build(s) != (wall == 0))
+		{
+			std::fprintf(stderr, "Unexpected ceiling certificate (wall=%d).\n", wall);
+			return false;
+		}
 		void *ctx = api.create(&s);
 		if (!ctx)
 		{
@@ -436,6 +446,18 @@ bool Ceiling(const SkyAPI &api)
 				return false;
 			}
 		}
+	}
+	// A subnormal split may compare equal to zero on the host.
+	// Reject the certificate rather than assuming a leaf order.
+	s.nTriangles = 2;
+	s.nIndices = 3;
+	nodes[2].count = 2;
+	nodes[0].split = std::numeric_limits<float>::denorm_min();
+	SkyCeiling unsafe = {};
+	if (unsafe.build(s))
+	{
+		std::fprintf(stderr, "Subnormal ceiling split accepted.\n");
+		return false;
 	}
 	return true;
 }
