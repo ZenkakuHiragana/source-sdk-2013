@@ -17,6 +17,23 @@ struct SegmentBox
 {
 	float lo[4], hi[4];
 
+	// The segment kernel also rejects |dir| > 2 via invalid().
+	// With both ends in this cube, even the longest diagonal
+	// sqrt(3)*65536 + 1 is below the proof limit of 131072.
+	static bool eligible(const Scene &s, const Vec *points, int count)
+	{
+		if (!points || count <= 0 || s.nNodes > MaxBoxes || s.nIndices > (1<<22) ||
+		    s.nTriangles > MaxBoxes)
+			return false;
+		for (int j = 0; j < count; ++j)
+		{
+			Vec p = points[j];
+			if (!(fabsf(p.x) <= 32768 && fabsf(p.y) <= 32768 && fabsf(p.z) <= 32768))
+				return false;
+		}
+		return true;
+	}
+
 	// Requires the same bounded tree as fitsStack. The extra budget
 	// limits repeated references, including those in overlapping lists.
 	static bool build(const Scene &s, SegmentBox *boxes)
@@ -24,7 +41,7 @@ struct SegmentBox
 		// A triangle can appear in many leaves. Invert its edges only
 		// once, then discard this scratch space before GPU upload.
 		int budget = s.nIndices;
-		if (s.nTriangles <= 0 || s.nTriangles > (1<<20))
+		if (s.nTriangles <= 0 || s.nTriangles > MaxBoxes)
 			return false;
 		std::unique_ptr<SegmentBox[]> cache(new(std::nothrow) SegmentBox[s.nTriangles]);
 		if (!cache)
@@ -35,7 +52,13 @@ struct SegmentBox
 	}
 
 private:
+	// Up to 32 MiB each for nodes and temporary triangles.
+	static constexpr int MaxBoxes = 1 << 20;
 	static constexpr float Extent = 524288.f;
+	static SegmentBox empty()
+	{
+		return {{Extent,Extent,Extent}, {-Extent,-Extent,-Extent}};
+	}
 	static SegmentBox all()
 	{
 		return {{-Extent,-Extent,-Extent}, {Extent,Extent,Extent}};
@@ -81,7 +104,7 @@ private:
 			if (!ordinary(a) || fabsf(a) > 2)
 				return all();
 		if (n[0] == 0 && n[1] == 0 && n[2] == 0)
-			return {}; // The denominator test always fails.
+			return empty(); // The denominator test always fails.
 		int x = t.c0, y = t.c1, z = 3-x-y;
 		if (x > 2 || y > 2 || x == y || fabsf(n[z]) < .25f ||
 		    !ordinary(t.dist) || fabsf(t.dist) > 131072)
@@ -143,7 +166,7 @@ private:
 		if (first < 0 || n.count < 0 || first > s.nIndices || n.count > s.nIndices-first || n.count > budget)
 			return false;
 		budget -= n.count;
-		box = {{Extent,Extent,Extent}, {-Extent,-Extent,-Extent}};
+		box = empty();
 		for (int j = 0; j < n.count; ++j)
 		{
 			int id = s.indices[first+j];

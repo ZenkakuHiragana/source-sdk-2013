@@ -717,15 +717,8 @@ struct Context
 	// No geometry or cache format changes. Limit both storage and work.
 	bool prepareBounds(const Scene &s, const Vec *origins, int count)
 	{
-		if (!shortTree || !origins || s.nNodes > (1<<20) || s.nIndices > (1<<22))
+		if (!shortTree || !SegmentBox::eligible(s,origins,count))
 			return true;
-		for (int j = 0; j < count; ++j)
-		{
-			Vec p = origins[j];
-			if (!(fabsf(p.x) <= 32768 && fabsf(p.y) <= 32768 && fabsf(p.z) <= 32768))
-				return true;
-		}
-		// Any pair then has length below sqrt(3)*65536 + 1 < 131072.
 		static_assert(sizeof(SegmentBox) == 2*sizeof(float4) &&
 		              offsetof(SegmentBox,hi) == sizeof(float4), "segment box layout");
 		auto *boxes = new(std::nothrow) SegmentBox[s.nNodes]();

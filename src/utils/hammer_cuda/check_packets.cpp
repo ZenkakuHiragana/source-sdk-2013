@@ -158,6 +158,22 @@ bool ProjectionBounds()
 	scene.nodes = &node;
 	scene.indices = &index;
 	scene.triangles = &t;
+	Vec points[] = {{0,0,0},{32768,-32768,0}};
+	if (!SegmentBox::eligible(scene,points,2))
+		return false;
+	points[1].z = -32769;
+	if (SegmentBox::eligible(scene,points,2))
+		return false;
+	points[1].z = 0;
+	scene.nNodes = (1 << 20) + 1;
+	if (SegmentBox::eligible(scene,points,2))
+		return false;
+	scene.nNodes = 1;
+	scene.nIndices = (1 << 22) + 1;
+	if (SegmentBox::eligible(scene,points,2))
+		return false;
+	scene.nIndices = 1;
+
 	// The optional index refuses excessive scratch before reading
 	// any triangle from the single-element input.
 	scene.nTriangles = (1 << 20) + 1;
@@ -175,11 +191,63 @@ bool ProjectionBounds()
 		if (!(box.lo[k] <= point[k] && point[k] <= box.hi[k]))
 			return false;
 
+	// Neither the cached triangle id nor the leaf range may
+	// escape the input. Two legal lists can exceed the total budget.
+	index = 1;
+	if (SegmentBox::build(scene,&box))
+		return false;
+	index = 0;
+	node.count = 2;
+	if (SegmentBox::build(scene,&box))
+		return false;
+	node.count = 1;
+	Node nodes[] = {{1<<2},node,node};
+	scene.nodes = nodes;
+	scene.nNodes = 3;
+	SegmentBox boxes[3] = {};
+	if (SegmentBox::build(scene,boxes))
+		return false;
+	scene.nodes = &node;
+	scene.nNodes = 1;
+
+	Triangle good = t;
+	t.normal = {};
+	if (!SegmentBox::build(scene,&box))
+		return false;
+	for (int k = 0; k < 3; ++k)
+		if (!(box.lo[k] > box.hi[k]))
+			return false;
+	t = good;
+	auto full = [&]() {
+		if (!SegmentBox::build(scene,&box))
+			return false;
+		for (int k = 0; k < 3; ++k)
+			if (!(box.lo[k] <= -524288 && box.hi[k] >= 524288))
+				return false;
+		return true;
+	};
+	for (float invalid : {std::numeric_limits<float>::denorm_min(),
+	                      std::numeric_limits<float>::infinity(), 1.e-9f, 1.e6f})
+	{
+		t.edge[0] = invalid;
+		if (!full())
+			return false;
+	}
+	t = good;
+	t.c0 = 3;
+	if (!full())
+		return false;
+	t = good;
+	t.normal.y = 3;
+	if (!full())
+		return false;
+	t = good;
+
 	// Singular projected edges can still accept points. They must not
 	// be treated as an empty box, even when the two edges coincide.
 	t.edge[3] = t.edge[0];
 	t.edge[4] = t.edge[1];
-	return SegmentBox::build(scene,&box) && box.hi[0] >= 32768 && box.lo[0] <= -32768;
+	return full();
 }
 
 // The long diagonal is blocked at x=2, but only its vote visits
@@ -213,11 +281,6 @@ bool PendingSegments(HMODULE dll, Destroy destroy)
 	int indices[] = {0,1,2};
 	Scene scene = {{-1,-1,-1},{50,50,1},0,0,0,nullptr,7,3,3,nodes,indices,planes};
 	SegmentBox boxes[7] = {};
-	if (!ProjectionBounds())
-	{
-		std::fprintf(stderr,"Segment projection or allocation bound failed.\n");
-		return false;
-	}
 	if (!SegmentBox::build(scene,boxes) || boxes[2].lo[0] > 4 || boxes[2].hi[0] < 4 ||
 	    boxes[2].hi[0] >= 30 || boxes[4].lo[0] <= boxes[4].hi[0])
 	{
@@ -227,6 +290,8 @@ bool PendingSegments(HMODULE dll, Destroy destroy)
 
 	const Vec points[] = {{0,0,0},{40,40,0},{6,0,0},{4,0,0},{3,0,0}};
 	const SegmentPacket cases[] = {{0,{1,2,3,4}}, {0,{2,2,3,4}}, {0,{1,1,1,1}}, {0,{2,1,4,2}}};
+	// Lane 0 is bit 0. With the diagonal, only endpoints at
+	// x=3 or exactly x=4 remain open. Without it all four pass.
 	const unsigned char want[] = {12,15,0,4};
 	unsigned char masks[4] = {};
 	void *ctx = create(&scene,points,5);
@@ -234,7 +299,8 @@ bool PendingSegments(HMODULE dll, Destroy destroy)
 		return false;
 	bool ok = trace(ctx,cases,4,masks) && std::memcmp(masks,want,sizeof(want)) == 0;
 	if (!ok)
-		std::fprintf(stderr,"Pending segment mismatch: %u %u %u %u.\n",masks[0],masks[1],masks[2],masks[3]);
+		std::fprintf(stderr,"Pending masks: expected 12 15 0 4, got %u %u %u %u.\n",
+		             masks[0],masks[1],masks[2],masks[3]);
 	Stats stats = {};
 	return destroy(ctx,&stats) && ok && stats.packets == 4;
 }
@@ -609,6 +675,12 @@ bool Ambient(HMODULE dll, const Scene &scene, const SkyAPI &api, unsigned char d
 
 int main()
 {
+	if (!ProjectionBounds())
+	{
+		std::fprintf(stderr,"Segment projection or allocation bound failed.\n");
+		return 1;
+	}
+	std::puts("Segment bounds passed: projection, fallback and budgets.");
 	HMODULE dll = hammer_cuda::LoadCompanion();
 	if (!dll)
 		return 1;

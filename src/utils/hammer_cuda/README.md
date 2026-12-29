@@ -549,17 +549,21 @@ an interrupted batch is recomputed there as well. Remove just
 
   On trees that fit the traversal stack, a packet can stop once
   all four rays have opaque hits strictly before their endpoints.
-  Before visiting a pending branch, VRAD can skip it if no
-  remaining ray can hit a triangle there before its endpoint.
-  Bounds cover entire triangles, not just their part inside
-  the leaf. Blocked rays still vote in every visited branch.
+  On those same trees, VRAD can skip a branch saved on the
+  stack if it cannot block any ray that is still open. The
+  index covers whole triangles, including parts outside a
+  leaf. Blocked rays still vote in every visited branch.
 
-  The index needs 32 bytes per node on the GPU. Setup uses
-  32 bytes per node and per triangle on the host. Limits:
-  32 MiB on the GPU and 64 MiB on the host. VRAD keeps the
-  ordinary walk if the tree or its index lists are too large,
-  any endpoint is outside ±32768 on any axis, or the extra
-  memory cannot be allocated.
+  GPU: 32 bytes per node (up to 32 MiB). During setup the
+  host needs the same amount plus 32 bytes per triangle
+  (up to 64 MiB total). Oversized trees or index lists,
+  endpoints outside ±32768 on any axis and insufficient
+  index memory leave the ordinary GPU walk in place.
+  If index upload or synchronization fails, VRAD warns
+  and uses the CPU. Strict transfer verification fails.
+
+  `CUDA transfers complete:` reports rays, packets and
+  batches. It does not report which branches were skipped.
 
   Regardless of tree depth, each stream can sort batches of at least
   32,768 packets. The GPU sorts indices by mean direction. Only the
@@ -689,14 +693,16 @@ cl /nologo /std:c++17 /O2 /EHsc check_segments.cpp /Fo"%BIN%\check_segments.obj"
 "%BIN%\check_segments.exe"
 ```
 
-Use the same prompt and BIN to test mixed-depth packets. This synthetic
+Use the same prompt and BIN to run `check_packets.exe`. This synthetic
 tree combines 24 successful stack pushes, overflow on the next push,
 a hit in a leaf visited only by a neighboring ray, early exits and sky
 recursion. It checks both direct queues, mixed signs, zero length,
 variable sun offsets, partial warps and the output limit.
 A second tree checks a packet that needs blockers in different leaves.
-The pending-branch test needs a blocked ray's vote to expose a triangle
-outside its leaf, after another ray hit a plane beyond its endpoint.
+In `PendingSegments`, a short ray hits a plane past its end.
+A longer ray, already blocked, leads the group to a leaf
+containing a closer triangle that blocks the short ray.
+The test checks masks, not the number of branches skipped.
 A shallow tree also tests all 16 transfer masks in mixed directions
 at 32,767, 32,768, 32,769 and 65,536 packets. This verifies the returned
 masks in either order, not the availability of sort scratch.
