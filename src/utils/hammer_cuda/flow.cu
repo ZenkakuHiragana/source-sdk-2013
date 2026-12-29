@@ -70,7 +70,9 @@ struct Wave
 using Stamp = unsigned long long;
 // Each scout ticket is a soft limit on the preliminary walk ONLY.
 // Rejecting even one duplicate ticket forces a complete traversal.
-constexpr int SCOUT_WORDS = 4;
+// On wide tables spend more tickets per aperture. Give
+// distinct windows more chances before paying for exhaustive retries.
+__host__ __device__ constexpr int scoutWords(bool wide) { return wide ? 16 : 4; }
 // Allow scouts only when the active-state budget can hold at least
 // this many paths per directed portal. Tickets are not memory reservations.
 constexpr int MIN_SCOUT_PATHS = 12;
@@ -159,30 +161,32 @@ DEV U windowKey(const State &s)
 	return h;
 }
 
-// Scouting only. Bin corners in 64-unit cells to give different
+// Scouting only. Use finer cells on wide maps to give different
 // openings priority over many nearly identical paths. Bound even
 // non-finite coordinates before converting to a signed integer.
-DEV U scoutCell(float x)
+DEV U scoutCell(float x, bool wide)
 {
-	return U(__float2int_rn(fmaxf(-32768.f, fminf(x * (1.f / 64), 32768.f))));
+	return U(__float2int_rn(fmaxf(-32768.f, fminf(x * (wide ? 1.f / 8 : 1.f / 64), 32768.f))));
 }
 
 // Two bits per cell. Union ignores vertex order and repeated cells.
 // Neither the grid nor the ticket decides visibility. A collision
 // defers work to the exhaustive pass with original, unsnapped vertices.
-DEV U scoutSlot(Poly pass)
+DEV U scoutSlot(Poly pass, bool wide)
 {
 	U cells = 0;
 	if (lane() < pass.n)
 	{
-		U x = scoutCell(pass.v.x), y = scoutCell(pass.v.y), z = scoutCell(pass.v.z);
+		U x = scoutCell(pass.v.x, wide);
+		U y = scoutCell(pass.v.y, wide);
+		U z = scoutCell(pass.v.z, wide);
 		U h = x * 0x9e3779b9u + y * 0x85ebca6bu + z * 0xc2b2ae35u;
 		h = (h ^ (h >> 16)) * 0x85ebca6bu;
 		cells = (1u << (h >> 27)) | (1u << (h & 31));
 	}
 	for (int stride = 1; stride < 32; stride *= 2)
 		cells |= __shfl_xor_sync(ALL, cells, stride);
-	return __umulhi((cells ^ (cells >> 16)) * 0x9e3779b9u, U(32 * SCOUT_WORDS));
+	return __umulhi((cells ^ (cells >> 16)) * 0x9e3779b9u, U(32 * scoutWords(wide)));
 }
 
 // A hint must name a state in this tile, or the immediately preceding
@@ -376,7 +380,7 @@ DEV void traceJob(Map m, Queue q, Wave in, Wave out, Job job, V *tmp)
 		if (pick(done, 0))
 			return;
 	}
-	U ticket = more && q.scouts ? scoutSlot(target) : 0;
+	U ticket = more && q.scouts ? scoutSlot(target, Wide) : 0;
 	int next = -1;
 	if (lane() == 0)
 	{
@@ -390,7 +394,7 @@ DEV void traceJob(Map m, Queue q, Wave in, Wave out, Job job, V *tmp)
 		if (more && q.scouts)
 		{
 			// Only one scout per (row, entry, aperture ticket).
-			U *word = q.scouts + (row * m.n + id) * SCOUT_WORDS + ticket / 32;
+			U *word = q.scouts + (row * m.n + id) * scoutWords(Wide) + ticket / 32;
 			U bit = 1u << (ticket & 31);
 			queue = !(atomicOr(word, bit) & bit);
 			if (!queue)
@@ -593,7 +597,7 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	const bool wide = w > DENSE_WORDS;
 	// A map beyond the maximum scout budget cannot use tickets.
 	constexpr int maxStates = 262144;
-	const int scoutSize = n <= maxStates / MIN_SCOUT_PATHS ? SCOUT_WORDS : 0;
+	const int scoutSize = n <= maxStates / MIN_SCOUT_PATHS ? scoutWords(wide) : 0;
 	// One polygon per warp; the bit mask uses one spare lane.
 	for (int i = 0; i < n; ++i)
 		if (m.portals[i].count < 3 || m.portals[i].count > 31)

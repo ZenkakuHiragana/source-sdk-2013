@@ -891,9 +891,11 @@ produced a candidate for it.
 ## Failure handling
 
 When the queue holds at least 12 states per directed portal,
-VVIS can scout before the full search. It uses 128 tickets
-per source and entry. To select a ticket, it groups the
-clipped aperture's corners into 64-unit grid cells. Repeated
+VVIS can scout before the full search. It groups the clipped
+aperture's corners into grid cells to select a ticket. Short
+rows use 128 tickets per source and entry with 64-unit cells.
+Above 8,192 directed portals the solver uses 512 tickets with
+8-unit cells to prioritize more distinct openings. Repeated
 corners in one cell count only once. The grid favors
 different openings over near-duplicates. It never changes a
 vertex used for clipping. A ticket is not a proof. Only a
