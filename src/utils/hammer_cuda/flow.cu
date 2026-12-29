@@ -9,8 +9,43 @@
 namespace portal_flow
 {
 constexpr int BLOCK = 128, WARPS = BLOCK / 32;
+// A warp visits one 128-byte band at a time. MAX_PORTALS in vis.h
+// counts both orientations. At most 64 bands cover all 65536 bits.
+using Bands = unsigned long long;
+constexpr int BAND_BITS = 32 * 32;
+constexpr int BAND_COUNT = 8 * sizeof(Bands);
+
+// For short rows the straight scan was at least as fast as tracking
+// nonempty bands. Select the traversal once per map, never per lane.
+constexpr int DENSE_WORDS = 8 * 32;
+static_assert(BAND_COUNT * BAND_BITS >= 65536, "Not enough bands for MAX_PORTALS");
+
+template <bool Wide> struct RowScan
+{
+	Bands bands;
+	int word, words;
+
+	DEV RowScan(Bands present, int pitch) : bands(present), word(lane()), words(pitch) {}
+	DEV bool more() const { return Wide ? bands != 0 : word < words; }
+	DEV int take()
+	{
+		if constexpr (Wide)
+		{
+			int j = (__ffsll(bands) - 1) * 32 + lane();
+			bands &= bands - 1;
+			return j;
+		}
+		int j = word;
+		word += 32;
+		return j;
+	}
+};
+
 struct State
 {
+	// Absent bands are logically zero. Their storage may still hold
+	// an unrelated path from a previous use of this frontier slot.
+	Bands bands;
 	int row, prev, trail;
 	Shape src, pass;
 };
@@ -63,6 +98,8 @@ __global__ void init(Map m, Wave first, int begin, U ready)
 	int root = m.sorted[begin + i];
 	if (threadIdx.x == 0)
 	{
+		// Root rows are initialized in full, including pitch padding.
+		first.nodes[i].bands = ~Bands(0) >> (BAND_COUNT - m.words / 32);
 		first.nodes[i].row = i;
 		first.nodes[i].prev = -1;
 		first.nodes[i].trail = -1;
@@ -87,13 +124,17 @@ DEV bool sameShape(const Shape &x, const Shape &y)
 	return !__any_sync(ALL, different);
 }
 
+template <bool Wide>
 DEV bool covers(const State &s, const U *mask, int words, const Shape &source, const Shape &pass, const U *other)
 {
 	if (!sameShape(s.src, source) || !sameShape(s.pass, pass))
 		return false;
 	U extra = 0;
-	for (int k = lane(); k < words; k += 32)
+	for (RowScan<Wide> scan(Wide ? s.bands : 0, words); scan.more();)
+	{
+		int k = scan.take();
 		extra |= mask[k] & ~other[k];
+	}
 	return !__any_sync(ALL, extra != 0);
 }
 
@@ -148,13 +189,17 @@ DEV U scoutSlot(Poly pass)
 // expansion in this same traversal. Both inputs are still immutable: the
 // next advance (which can overwrite the old input) has not launched yet.
 // Compare the actual row, entry, polygons and mask, not just the hash.
+template <bool Wide>
 DEV bool represented(Map m, const State &s, const U *mask, Wave wave, int index)
 {
 	const State &a = wave.nodes[index];
-	return a.row == s.row && a.prev == s.prev &&
-		   covers(s, mask, m.words, a.src, a.pass, wave.might + size_t(index) * m.words);
+	// Read only bands present in both. A conservative extra band
+	// may veto this optimization but can never cover a missing bit.
+	return a.row == s.row && a.prev == s.prev && (!Wide || !(s.bands & ~a.bands)) &&
+		   covers<Wide>(s, mask, m.words, a.src, a.pass, wave.might + size_t(index) * m.words);
 }
 
+template <bool Wide>
 DEV bool covered(Map m, Queue q, Wave wave, int i, const U *mask)
 {
 	const State &s = wave.nodes[i];
@@ -180,8 +225,8 @@ DEV bool covered(Map m, Queue q, Wave wave, int i, const U *mask)
 	}
 	same = pick(same, 0);
 	prior = pick(prior, 0);
-	return (same >= 0 && represented(m, s, mask, wave, same)) ||
-		   (prior >= 0 && represented(m, s, mask, q.prior, prior));
+	return (same >= 0 && represented<Wide>(m, s, mask, wave, same)) ||
+		   (prior >= 0 && represented<Wide>(m, s, mask, q.prior, prior));
 }
 
 // The two frontier buffers share one allocation. Offsets count states,
@@ -200,12 +245,13 @@ DEV Wave slice(Wave base, int offset, int pitch)
 	return {base.nodes + offset, base.might + size_t(offset) * pitch};
 }
 
+template <bool Wide>
 DEV void expandOne(Map m, Queue q, Wave wave, int i)
 {
 	const State &s = wave.nodes[i];
 	int leaf = m.portals[s.prev < 0 ? m.sorted[q.begin + s.row] : s.prev].target;
 	const U *mask = wave.might + i * m.words;
-	if (!q.scouts && s.prev >= 0 && covered(m, q, wave, i, mask))
+	if (!q.scouts && s.prev >= 0 && covered<Wide>(m, q, wave, i, mask))
 		return;
 
 	// No kernel writes vis during expand. Share the difference between
@@ -217,8 +263,9 @@ DEV void expandOne(Map m, Queue q, Wave wave, int i)
 	int word = -1;
 	if (!q.scouts)
 	{
-		for (int j = lane(); j < m.words; j += 32)
+		for (RowScan<Wide> scan(Wide ? s.bands : 0, m.words); scan.more();)
 		{
+			int j = scan.take();
 			U live = mask[j] & ~seen[j];
 			if (live)
 				word = pending ? -2 : j;
@@ -232,7 +279,9 @@ DEV void expandOne(Map m, Queue q, Wave wave, int i)
 	for (int start = m.start[leaf]; start < m.start[leaf + 1]; start += 32)
 	{
 		int pos = start + lane(), id = pos < m.start[leaf + 1] ? m.edges[pos] : -1;
-		U todo = ballot(id >= 0 && bit(mask, id));
+		// Check the tag before indexing even one word of a reused row.
+		U todo = ballot(id >= 0 && (!Wide || (s.bands & (Bands(1) << (id / BAND_BITS)))) &&
+						bit(mask, id));
 		if (!todo)
 			continue;
 		bool more = false;
@@ -268,6 +317,7 @@ DEV void expandOne(Map m, Queue q, Wave wave, int i)
 			q.jobs[idx] = {i, more ? ~id : id};
 	}
 }
+template <bool Wide>
 __global__ void expand(Map m, Queue q, Wave base, const Cursor *c)
 {
 	int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
@@ -279,7 +329,7 @@ __global__ void expand(Map m, Queue q, Wave base, const Cursor *c)
 	if (q.epoch != 1 && c->prior >= 0)
 		q.prior = slice(base, c->prior, m.words);
 	for (; i < take; i += gridDim.x * WARPS)
-		expandOne(m, q, in, i);
+		expandOne<Wide>(m, q, in, i);
 }
 
 DEV U visible(U &word)
@@ -290,6 +340,7 @@ DEV U visible(U &word)
 }
 // q.vis is monotone. Reading an older value only causes redundant work.
 // Warp decisions use votes and lane-0 broadcasts, never a racy per-lane exit.
+template <bool Wide>
 DEV void traceJob(Map m, Queue q, Wave in, Wave out, Job job, V *tmp)
 {
 	const State &s = in.nodes[job.node];
@@ -309,8 +360,11 @@ DEV void traceJob(Map m, Queue q, Wave in, Wave out, Job job, V *tmp)
 	if (!more)
 	{
 		U todo = 0;
-		for (int j = lane(); j < m.words; j += 32)
+		for (RowScan<Wide> scan(Wide ? s.bands : 0, m.words); scan.more();)
+		{
+			int j = scan.take();
 			todo |= (incoming[j] & test[j]) & ~visible(vis[j]);
+		}
 		more = __any_sync(ALL, todo != 0);
 	}
 	U mark = 1u << (id & 31);
@@ -370,9 +424,21 @@ DEV void traceJob(Map m, Queue q, Wave in, Wave out, Job job, V *tmp)
 	State &child = out.nodes[next];
 	save(child.src, source);
 	save(child.pass, target);
-	for (int j = lane(); j < m.words; j += 32)
-		out.might[next * m.words + j] = incoming[j] & test[j];
+	// Intersecting cannot revive a zero bit. One warp owns this
+	// child, and expand cannot see it until after the kernel boundary.
+	Bands kept = 0;
+	for (RowScan<Wide> scan(Wide ? s.bands : 0, m.words); scan.more();)
+	{
+		int j = scan.take();
+		U word = incoming[j] & test[j];
+		if (Wide && __any_sync(ALL, word != 0))
+			kept |= Bands(1) << (j / 32);
+		out.might[next * m.words + j] = word;
+	}
+	if (Wide && !lane())
+		child.bands = kept;
 }
+template <bool Wide>
 __global__ void advance(Map m, Queue q, Wave base, const Cursor *c)
 {
 	__shared__ V tmp[WARPS][FIXED];
@@ -386,7 +452,7 @@ __global__ void advance(Map m, Queue q, Wave base, const Cursor *c)
 	Wave out = slice(base, c->dst, m.words);
 	q.stateCap -= c->pending + c->waiting;
 	for (; idx < jobs; idx += gridDim.x * WARPS)
-		traceJob(m, q, in, out, q.jobs[idx], tmp[threadIdx.x / 32]);
+		traceJob<Wide>(m, q, in, out, q.jobs[idx], tmp[threadIdx.x / 32]);
 }
 
 // Equal bounds give scouts a whole wave and single-root retries their
@@ -521,7 +587,13 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	const int n = m.n, w = m.words;
 	// Align device rows to a warp. Padding is always zero, never a
 	// portal, and never part of a host row, proof or cache entry.
+	if (w <= 0 || w > 32 * BAND_COUNT || n <= 0 || n > w * 32)
+		return -2;
 	const int pitch = (w + 31) & ~31;
+	const bool wide = w > DENSE_WORDS;
+	// A map beyond the maximum scout budget cannot use tickets.
+	constexpr int maxStates = 262144;
+	const int scoutSize = n <= maxStates / MIN_SCOUT_PATHS ? SCOUT_WORDS : 0;
 	// One polygon per warp; the bit mask uses one spare lane.
 	for (int i = 0; i < n; ++i)
 		if (m.portals[i].count < 3 || m.portals[i].count > 31)
@@ -537,12 +609,12 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	// Reserve at least the old example-table budget before sizing the
 	// working queues. Spend only spare bytes on additional hint slots.
 	const size_t minimumSlots = size_t(2) * n;
-	const size_t persistent = (size_t(n) * pitch + size_t(width) * ((1 + SCOUT_WORDS) * n + pitch)) * sizeof(U)
+	const size_t persistent = (size_t(n) * pitch + size_t(width) * ((1 + scoutSize) * n + pitch)) * sizeof(U)
 							  + 2 * minimumSlots * sizeof(Stamp);
 	const size_t perState = 2 * (sizeof(State) + pitch * sizeof(U)) + 8 * sizeof(Job) + 16 * sizeof(Link);
 	if (freeBytes / 2 <= persistent)
 		return -1;
-	int cap = int(std::min<size_t>(262144, (freeBytes / 2 - persistent) / perState));
+	int cap = int(std::min<size_t>(maxStates, (freeBytes / 2 - persistent) / perState));
 	if (cap < 4096)
 		return -1;
 	int jobCap = cap * 8, linkCap = cap * 16;
@@ -575,7 +647,7 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 	// state limit is still cap; overflow retries, even during scouting.
 	bool scout = cap / MIN_SCOUT_PATHS >= n;
 	if (scout)
-		GPU(scouts.make(size_t(width) * n * SCOUT_WORDS));
+		GPU(scouts.make(size_t(width) * n * scoutSize));
 	GPU(nodes.make(size_t(2) * cap));
 	GPU(masks.make(size_t(2) * cap * pitch));
 	GPU(jobs.make(jobCap));
@@ -608,7 +680,7 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 		const Wave base = {nodes.p, masks.p};
 		GPU(cudaMemset(output.p, 0, batch * pitch * sizeof(U)));
 		if (q.scouts)
-			GPU(cudaMemset(q.scouts, 0, size_t(batch) * n * SCOUT_WORDS * sizeof(U)));
+			GPU(cudaMemset(q.scouts, 0, size_t(batch) * n * scoutSize * sizeof(U)));
 		GPU(cudaMemset(witness.p, 0x7f, batch * n * sizeof(int)));
 		++stats.batches;
 		Cursor state = {};
@@ -647,9 +719,15 @@ static int run(Map m, U *vis, Stats &stats, Progress progress)
 				for (int j = 0; j < steps; ++j)
 				{
 					q.epoch = ++epoch;
-					expand<<<blocks, BLOCK>>>(d, q, base, cursor.p);
+					if (wide)
+						expand<true><<<blocks, BLOCK>>>(d, q, base, cursor.p);
+					else
+						expand<false><<<blocks, BLOCK>>>(d, q, base, cursor.p);
 					GPU(cudaGetLastError());
-					advance<<<blocks, BLOCK>>>(d, q, base, cursor.p);
+					if (wide)
+						advance<true><<<blocks, BLOCK>>>(d, q, base, cursor.p);
+					else
+						advance<false><<<blocks, BLOCK>>>(d, q, base, cursor.p);
 					GPU(cudaGetLastError());
 					turn<<<1, 1>>>(cursor.p, cap, limit, jobCap, linkCap);
 					GPU(cudaGetLastError());

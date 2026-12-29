@@ -833,8 +833,23 @@ Expect `PortalFlow fork: both orders matched.` and exit code
 The test checks that the solver restarts within the same
 batch and the first root sees both routes' exits but not the
 third exit, in either order.
+The test also spreads these exits across 8,194 directed portals
+and checks every row in both orders. Add `--large` to check the
+last band of a 65,534-portal map. Allow over 1 GiB of free host
+memory and at least 2 GiB of free device memory for that test.
 
 ## How VVIS advances the search
+
+A row lists possible destinations, one bit per directed portal.
+The GPU scans rows of up to 8,192 bits directly. For longer rows
+it tracks which 1,024-bit bands can still contain candidates.
+Each child intersects its parent mask with another mask, so a
+zero band cannot acquire new candidates. Storage for skipped
+bands can contain unrelated old data. Even a single exit lookup
+must check the band first. A coverage test must also reject a
+representative missing any band required by the other path.
+A set band alone never proves coverage or visibility.
+
 
 VVIS works through a group of tiles before the host reads the queue
 state back from the GPU. Each tile runs three kernels in order on the
