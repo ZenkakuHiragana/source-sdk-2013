@@ -968,10 +968,11 @@ Keep loose assets out of the private job directories.
    [early_vis_message](early_vis.py) with the tag,
    those original bytes and the completed VVIS bytes.
    Send the returned bytes once and close stdin.
-4. Accept only the VRAD file, after successful exit, one
-   `Early VIS: joined` line, two completed lighting passes,
-   clean logs and output verification. The driver must bound
-   each child's lifetime, including lighting after the join.
+4. Require successful exit, one `Early VIS: joined` line,
+   two completed lighting passes, clean logs and verified
+   output. Only the VRAD file is the final map.
+   The driver must bound each child's lifetime, including
+   lighting after the join.
    On any failure, close the pipe, stop and reap remaining
    children and discard the job. Retry serially from scratch.
 
@@ -980,11 +981,13 @@ with v1 leaves. It compares all lumps, allowing relocated
 game entries, generated empty ambient samples, VIS, fog
 flags and water distances. The DLL checks the job tag,
 counts, checksums, PVS and PAS rows, fog values and EOF.
-The pipe has one 300-second timeout at the barrier.
+The DLL times out after 300 seconds at the barrier,
+including any wait for the driver to close the pipe.
 The tag and CRCs detect mix-ups and transfer errors.
 Only the driver can ensure VVIS solved this particular map.
 
-To test without a scheduler, run this command here.
+To test without a scheduler, open a Windows prompt in
+`src\utils\hammer_cuda` with Python 3 on PATH.
 Use paths to the new VRAD executable, the game directory,
 a small fresh VBSP file and its Full VVIS result, in order:
 

@@ -3,6 +3,7 @@ import argparse
 import hashlib
 from pathlib import Path
 import secrets
+import struct
 import subprocess
 import tempfile
 import zlib
@@ -12,11 +13,11 @@ from early_vis import HEADER, PAYLOAD_START, TAG_SIZE, early_vis_message
 
 def check(vrad, game, raw, visible, folder):
     geometry = raw.read_bytes()
+    if not geometry or raw.suffix.lower() != ".bsp":
+        raise ValueError("Use a fresh .bsp as RAW_BSP")
     final = visible.read_bytes()
     tag = secrets.token_hex(8)
     message = early_vis_message(tag, geometry, final)
-    if not geometry or raw.suffix.lower() != ".bsp":
-        raise ValueError("Use a fresh .bsp as RAW_BSP")
     bsp = folder / raw.name
     args = [str(vrad), "-both", "-final", "-cuda_auto", "-game", str(game), str(bsp)]
     early = [*args[:1], "-early_vis", tag, *args[1:]]
@@ -42,7 +43,16 @@ def check(vrad, game, raw, visible, folder):
         return bsp.read_bytes()
 
     # The helper must reject non-VIS changes before sending anything.
-    for pos in (1032, 8 + 16 * 10 + 8):
+    # Exercise block equality at the very end of a nonempty lump,
+    # including a later chunk if any unchanged lump exceeds 256 KiB.
+    map_revision = 1032
+    leaf_version = 8 + 16 * 10 + 8
+    unchanged = (struct.unpack_from("<II", final, 8 + 16 * i)
+                 for i in range(64) if i not in (4, 10, 35, 46, 51, 52, 55, 56))
+    off, size = max(unchanged, key=lambda span: span[1])
+    if not size:
+        raise ValueError("Expected nonempty geometry")
+    for pos in (map_revision, leaf_version, off + size - 1):
         changed = bytearray(final)
         changed[pos] ^= 1
         try:
@@ -62,7 +72,7 @@ def check(vrad, game, raw, visible, folder):
     run(early, geometry, damaged, "damaged data")
 
     wrong_leaf_crc = bytearray(message)
-    wrong_leaf_crc[PAYLOAD_START - 8] ^= 1
+    wrong_leaf_crc[PAYLOAD_START - 8] ^= 1  # penultimate uint32
     run(early, geometry, wrong_leaf_crc, "wrong header or geometry")
 
     def mutate(start, value, error):
