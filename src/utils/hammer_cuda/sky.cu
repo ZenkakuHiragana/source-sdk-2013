@@ -360,7 +360,7 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 					count -= __popcll(bits);
 				seen |= bits;
 			}
-			if (Segment && pages && count >= TriangleMailbox::MinLocal)
+			if (pages && count >= TriangleMailbox::MinLocal)
 			{
 				// The prefix and suffix are disjoint. Bits from a
 				// different page never count, even at the same slot.
@@ -514,7 +514,8 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 
 template<bool Vertex=false, bool Bounded=false, bool Ceiling=false, bool Mailbox=false>
 __device__ int trace(unsigned wave, const Data &s, unsigned mask, Vec start, Vec delta, float &invNorm,
-						int skip=-1, const Lengths *disc=nullptr, const float4 *bounds=nullptr)
+						int skip=-1, const Lengths *disc=nullptr, const float4 *bounds=nullptr,
+                        const uint2 *pages=nullptr)
 {
 	const Lengths &lookup=disc ? *disc : s.math->sky;
 	unsigned idx = __float_as_uint(dot(delta,delta)) - lookup.middle + Radius;
@@ -529,7 +530,7 @@ __device__ int trace(unsigned wave, const Data &s, unsigned mask, Vec start, Vec
 	bool bad = signs != first || invalid(dir.x) || invalid(dir.y) || invalid(dir.z);
 	if (!keepPacket<Vertex>(wave, !anyLane<Vertex>(mask, bad)))
 		return Retry;
-	return walk<Vertex,false,Bounded,Ceiling,Mailbox>(s,wave,mask,start,dir,scale.length,signs,s.skyFlag,skip,bounds);
+	return walk<Vertex,false,Bounded,Ceiling,Mailbox>(s,wave,mask,start,dir,scale.length,signs,s.skyFlag,skip,bounds,pages);
 }
 
 // The static-prop caller duplicates one position/normal into all four
@@ -645,8 +646,9 @@ __global__ void faceVisibility(Data s, const FaceRay *input, int count, unsigned
 // accepted the quartet for the entire sun. Only ambient sky tests
 // per-direction normals. Both use the ordinary length for recursion.
 template<bool Sun, bool Bounded=false, bool Ceiling=false, bool Mailbox=false>
-__global__ void visibility(Data s, const Probe *input, int count, int stride, unsigned char *output,
-						   const Solar *disc, const float4 *bounds=nullptr)
+__device__ __forceinline__ void traceProbe(Data s, const Probe *input, int count, int stride,
+                                           unsigned char *output, const Solar *disc,
+                                           const float4 *bounds, const uint2 *pages)
 {
 	const int directions = Sun ? Disc : Directions;
 	int i = blockIdx.x*blockDim.x+threadIdx.x;
@@ -670,7 +672,7 @@ __global__ void visibility(Data s, const Probe *input, int count, int stride, un
 		Vec offset = Sun ? disc[j].delta : mul(s.directions[j],-s.length);
 		Vec delta = sub(add(offset,origin),origin);
 		float invNorm;
-		int sees = trace<false,Bounded,false,Mailbox>(wave, s, mask, origin, delta, invNorm, -1, Sun ? &disc[j].samples : nullptr,bounds);
+		int sees = trace<false,Bounded,false,Mailbox>(wave, s, mask, origin, delta, invNorm, -1, Sun ? &disc[j].samples : nullptr,bounds,pages);
 		bool follow = sees != Retry && p.recurse && __any_sync(mask, sees);
 		if (keepPacket<false>(wave, follow))
 		{
@@ -684,6 +686,22 @@ __global__ void visibility(Data s, const Probe *input, int count, int stride, un
 	}
 	if (lane == 0)
 		output[k*directions+j] = static_cast<unsigned char>(result);
+}
+
+template<bool Sun, bool Bounded=false, bool Ceiling=false, bool Mailbox=false>
+__global__ void visibility(Data s, const Probe *input, int count, int stride, unsigned char *output,
+                           const Solar *disc, const float4 *bounds=nullptr)
+{
+	traceProbe<Sun,Bounded,Ceiling,Mailbox>(s,input,count,stride,output,disc,bounds,nullptr);
+}
+
+// Keep page state out of existing sky kernels. Only the primary
+// trace uses pages; sky-camera recursion starts an independent ray.
+template<bool Ceiling>
+__global__ void localSky(Data s, const Probe *input, int count, int stride, unsigned char *output,
+                         const float4 *bounds, const uint2 *pages)
+{
+	traceProbe<false,true,Ceiling,true>(s,input,count,stride,output,nullptr,bounds,pages);
 }
 
 // The probe length is fixed; float roundoff changes its squared length by
@@ -822,7 +840,7 @@ struct Context
 		pages = device;
 		return cudaMemcpy(device, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
 	}
-	// The context owns optional boxes and transfer pages. A null
+	// The context owns optional boxes and local pages. A null
 	// output list (indices) keeps SDK order. Return false only if
 	// setup must stop. Allocate after the required buffers.
 	bool prepareTraversal(const Scene &s, const Vec *origins, int count, std::unique_ptr<int[]> &indices)
@@ -918,8 +936,9 @@ struct Context
 		if (!vertices)
 			std::fprintf(stderr,"CUDA triangle reuse: %s %s.\n", origins ? "transfers" : "ambient sky",
 			             mailbox ? "enabled" : "disabled");
-		if (origins)
-			std::fprintf(stderr,"CUDA local transfer groups: %s.\n", pages ? "enabled" : "disabled");
+		if (!vertices)
+			std::fprintf(stderr,"CUDA local %s groups: %s.\n", origins ? "transfer" : "sky",
+			             pages ? "enabled" : "disabled");
 		return true;
 	}
 	bool borrow(const Data &scene, const Vec *delta)
@@ -1064,7 +1083,11 @@ struct Context
 			int stride = (count+7)&~7;
 			auto probes = reinterpret_cast<const Probe *>(lane.in);
 			int blocks = (Directions*stride*4+127)/128;
-			if (mailbox && hasCeiling)
+			if (pages && hasCeiling)
+				localSky<true><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,bounds,pages);
+			else if (pages)
+				localSky<false><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,bounds,pages);
+			else if (mailbox && hasCeiling)
 				visibility<false,true,true,true><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,nullptr,bounds);
 			else if (mailbox)
 				visibility<false,true,false,true><<<blocks,128,0,lane.stream>>>(data,probes,count,stride,lane.out,nullptr,bounds);

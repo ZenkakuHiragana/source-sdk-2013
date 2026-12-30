@@ -6,6 +6,71 @@
 
 namespace
 {
+// Directions and FP mode are fixed for this Final pass. Remember one
+// complete normal basis per worker, never positions or visibility.
+// A changing displacement need not stream thousands of weights to RAM:
+// learn the basis on first use, fill on the second, replay thereafter.
+struct SkyWeights
+{
+	int count, used;
+	bool complete;
+	byte basis[sizeof(FourVectors)*(NUM_BUMP_VECTS+1)];
+	unsigned short direction[sky::Directions];
+	fltx4 dots[sky::Directions*(NUM_BUMP_VECTS+1)], scale[NUM_BUMP_VECTS+1];
+
+	void Add(int j, const fltx4 *values)
+	{
+		direction[used] = static_cast<unsigned short>(j);
+		for (int i=0; i<count; ++i)
+			dots[used*count+i] = values[i];
+		++used;
+	}
+
+	// Publish only after the SDK loop has written every scale.
+	// An empty set of valid directions can also be complete.
+	void SetScale(int i, fltx4 value)
+	{
+		scale[i] = value;
+		complete = (i + 1 == count);
+	}
+
+	template<int N>
+	bool Apply(const byte *masks, fltx4 *result) const
+	{
+		fltx4 sum[N] = {};
+		for (int k=0; k<used; ++k)
+		{
+			int mask = masks[direction[k]];
+			if (mask >= sky::Retry)
+				return false; // No output committed. Replay the SDK loop including retries.
+			fltx4 fraction = SkyFraction(mask);
+			for (int i=0; i<N; ++i)
+				sum[i] = AddSIMD(sum[i],MulSIMD(fraction,dots[k*N+i]));
+		}
+		for (int i=0; i<N; ++i)
+			result[i] = MulSIMD(sum[i],scale[i]);
+		return true;
+	}
+
+	bool Lookup(const FourVectors *normals, int n, const byte *masks, fltx4 *out, SkyWeights *&record)
+	{
+		if (count != n || memcmp(basis,normals,n*sizeof(*normals)))
+		{
+			memcpy(basis,normals,n*sizeof(*normals));
+			count = n;
+			complete = false;
+			return false;
+		}
+		if (!complete)
+		{
+			used = 0;
+			record = this;
+			return false;
+		}
+		return n == 1 ? Apply<1>(masks,out) : Apply<NUM_BUMP_VECTS+1>(masks,out);
+	}
+};
+
 struct FinalSky
 {
 	HMODULE module;
@@ -13,12 +78,27 @@ struct FinalSky
 	sky::Trace trace;
 	sky::Destroy destroy;
 	bool check;
-	volatile LONG failed, retried, checked;
+	volatile LONG failed, retried, checked, checkedWeights;
 	Vector normals[sky::Directions];
 	// RunThreadsOnIndividual assigns a unique index to each live
 	// worker. These rows are borrowed only until that worker finishes
 	// a face; EndFinalSky runs after all workers have joined.
 	byte *wideMasks[MAX_TOOL_THREADS+1];
+	SkyWeights *weights[MAX_TOOL_THREADS+1];
+
+	SkyWeights *Weights(int thread)
+	{
+		if (thread < 0 || thread > MAX_TOOL_THREADS)
+			return NULL;
+		SkyWeights *&slot = weights[thread];
+		if (!slot)
+		{
+			slot = static_cast<SkyWeights *>(MemAlloc_AllocAligned(sizeof(SkyWeights),alignof(SkyWeights)));
+			if (slot)
+				slot->count = 0;
+		}
+		return slot;
+	}
 };
 FinalSky skyGPU = {};
 #include "direct_pass.inc"
@@ -137,7 +217,7 @@ void BeginFinalSky(bool check, bool reuse, bool direct, bool verifyDirect)
 {
 	const char *why = NULL;
 	skyGPU.check = check;
-	skyGPU.retried = skyGPU.failed = skyGPU.checked = 0;
+	skyGPU.retried = skyGPU.failed = skyGPU.checked = skyGPU.checkedWeights = 0;
 	if (g_pIncremental || do_fast || g_flSkySampleScale != 16.0f)
 		why = "requires a full -final pass";
 	else if (!gAmbient)
@@ -170,6 +250,12 @@ void EndFinalSky()
 		sky::Stats stats = {};
 		bool verifyDirect=directGPU.check;
 		directGPU.End();
+		for (SkyWeights *&slot : skyGPU.weights)
+		{
+			if (slot)
+				MemAlloc_FreeAligned(slot);
+			slot = NULL;
+		}
 		for (byte *&masks : skyGPU.wideMasks)
 		{
 			free(masks);
@@ -189,6 +275,8 @@ void EndFinalSky()
 		}
 		else
 		{
+			if (skyGPU.check)
+				Msg("CUDA sky weights verified: %ld packets.\n",skyGPU.checkedWeights);
 			Msg("CUDA sky %s: %llu packets, %llu batches, %ld CPU retries.\n",
 				skyGPU.check ? "verified" : "complete", stats.packets, stats.batches, skyGPU.retried);
 		}

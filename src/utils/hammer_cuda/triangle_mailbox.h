@@ -15,8 +15,8 @@ struct TriangleMailbox
 {
 	static constexpr int Slots = 64;
 	static constexpr int MinRun = 3;
-	// A group type needs 1/4 of all entries alone. For transfers
-	// the other type can contribute as little as 1/8 alongside it.
+	// One group type must cover 1/4 of all entries. A strong local
+	// prefix can supplement global tails covering as little as 1/8.
 	static constexpr int MajorDivisor = 4;
 	static constexpr int MinorDivisor = 8;
 	using Mask = unsigned long long;
@@ -39,8 +39,8 @@ struct TriangleMailbox
 private:
 	// Convert frequencies to ranks in place. The old sort workspace
 	// becomes the per-page counts for prefix() when pages are present.
-	static std::unique_ptr<Page[]> assignRanks(const Scene &s, int slots, bool transfers,
-	                                           int *rank, int *order)
+	static std::unique_ptr<Page[]> assignRanks(const Scene &s, int slots, bool allowLocal,
+	                                           int *rank, int *order, int divisor)
 	{
 		// Exclude the global set before counting local candidates.
 		// Final ranks: negative = untracked, [0,Slots) = global,
@@ -51,7 +51,7 @@ private:
 		int potential = 0, candidates = 0;
 		for (int i = 0; i < s.nTriangles; ++i)
 		{
-			if (transfers && rank[i] >= MinReferences)
+			if (allowLocal && rank[i] >= MinReferences)
 			{
 				++candidates;
 				potential += rank[i];
@@ -64,7 +64,7 @@ private:
 			rank[order[i]] = i;
 
 		// Even perfect grouping must meet the local cost threshold.
-		if (candidates < MinLocal || MinorDivisor * potential < s.nIndices)
+		if (candidates < MinLocal || divisor * potential < s.nIndices)
 			return {};
 		std::unique_ptr<Page[]> local(new(std::nothrow) Page[s.nNodes]());
 		if (!local)
@@ -133,7 +133,7 @@ public:
 
 		// Host scratch: two ints per triangle and one per index, at most
 		// 24 MiB under the box budget, plus up to 8 MiB for optional
-		// transfer pages. No per-ray allocation.
+		// local pages. No per-ray allocation.
 		std::unique_ptr<int[]> frequency(new(std::nothrow) int[s.nTriangles]());
 		std::unique_ptr<int[]> order(new(std::nothrow) int[s.nTriangles]);
 		if (!frequency || !order)
@@ -157,16 +157,24 @@ public:
 		while (slots < Slots && frequency[order[slots]] >= 2)
 			refs += frequency[order[slots++]];
 		// Frequency bounds the possible global suffixes from above.
-		// Only transfers can make up for short tails with local pages.
-		if ((transfers ? MinorDivisor : MajorDivisor) * refs < s.nIndices)
+		if (MinorDivisor * refs < s.nIndices)
 			return {};
+		// Preserve the global-only sky path whenever it could qualify.
+		// Only try pages for sky when the old frequency gate rejected
+		// this scene. The actual groups must still qualify below.
+		bool allowLocal = transfers || MajorDivisor * refs < s.nIndices;
+		// Reserve the shared list first. If optional pages do not fit,
+		// a qualifying global suffix must still be usable on its own.
 		std::unique_ptr<int[]> list(new(std::nothrow) int[s.nIndices]);
 		if (!list)
 			return {};
 		int *rank = frequency.get();
 		// After this call order no longer holds the sorted indices.
 		// If local is non-null, prefix() can use order as zeroed scratch.
-		auto local = assignRanks(s, slots, transfers, rank, order.get());
+		// Below the global floor, even perfect local grouping needs
+		// a quarter of the references. Reject before allocating pages.
+		int divisor = MajorDivisor * refs < s.nIndices ? MajorDivisor : MinorDivisor;
+		auto local = assignRanks(s, slots, allowLocal, rank, order.get(), divisor);
 		// No local pages: even putting every global reference into
 		// a suffix could not make up the shortfall.
 		if (!local && MajorDivisor * refs < s.nIndices)

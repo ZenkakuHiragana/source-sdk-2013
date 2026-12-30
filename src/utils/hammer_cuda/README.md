@@ -386,6 +386,23 @@ are counted separately. A mismatch or incomplete check fails the run.
 Use only a **copy**: the launcher can write LDR before an HDR failure.
 Do not combine this check with `-no_sky_reuse` or `-cuda_sky_check`.
 
+## Reusing Final sky weights within a pass
+
+On x64, VRAD reuses weights only when it has a CUDA sky
+mask for a Final ambient sample. CPU-only lighting and
+vertex rays skip this table. Each worker remembers the
+last four-lane normal basis. All lanes, including any bump
+bases, must match bit for bit. The first group records the
+basis. The next matching group records the direction weights
+and normalization. Later matches still use their **own**
+visibility masks, in the original direction order.
+
+The table uses less than 170 KiB per worker. VRAD releases
+it after each pass. Allocation failure or a ray that needs
+a CPU retry leaves the ordinary calculation available.
+There is no new flag or file. This is separate from sharing
+a completed coefficient between LDR and HDR.
+
 ## Reusing Final sky samples across -both
 
 Regular and adaptive samples share one scratch buffer per worker.
@@ -411,7 +428,7 @@ initial grid estimate is too small, it commits additional pages within
 that budget. Groups that do not fit are traced again as usual. As for
 transfers, no cache is shared through a file or with an alternate DLL.
 Use `-no_sky_reuse` to trace all groups independently. `-cuda_sky_check`
-always checks both passes without sky reuse.
+always checks both passes without sharing results between them.
 
 The same budget can hold the visibility sums of the 30 shadow tests
 for the primary soft sun. Look for `Sun visibility saved:` (LDR) and
@@ -581,8 +598,8 @@ an interrupted batch is recomputed there as well. Remove just
   their original order and never changes the CPU tree.
 
   On their own these global groups must cover at least a
-  quarter of all list entries. Transfers can also qualify
-  with local groups, as described below.
+  quarter of all list entries. Primary ambient rays and transfers
+  can also qualify with local groups, as described below.
 
   Each primary ambient ray and each transfer ray starts
   with an empty 64-bit mask. A ray skips a group only if
@@ -592,7 +609,7 @@ an interrupted batch is recomputed there as well. Remove just
   as nonempty for the packet's stop test. Other rays sharing
   the lists still test them without the mask.
 
-  **Local transfer groups.** A transfer ray can
+  **Local groups.** A transfer or primary ambient ray can
   also remember one page of up to 32 other triangles. Each
   page has a number. On changing pages, the ray forgets the
   previous page: bit 5 on two pages means two different
@@ -617,13 +634,18 @@ an interrupted batch is recomputed there as well. Remove just
   - At 25% global coverage or above, VRAD can use global groups
     alone. It adds local groups for transfers if they
     cover at least 12.5% of all entries.
-  - Below 25% global coverage, transfers need at least
-    12.5% global **and** 25% local to use either group.
-    Ambient rays still need 25% global coverage.
+  - Below 25% global coverage, using either group requires
+    at least 12.5% global **and** 25% local coverage.
+
+  Primary ambient rays keep the original global-only policy
+  if the top 64 candidates account for at least 25% of entries
+  **before** leaf eligibility checks. Only when that initial
+  count falls short does VRAD try the combined rule for sky.
+  A sky-camera ray never uses either mask.
 
   Global groups use spare words in the branch index and
   up to 24 MiB of host scratch after VRAD frees the
-  per-triangle boxes. For one transfer context, all local
+  per-triangle boxes. For one sky or transfer context, local
   groups together need at most 8 MiB of host scratch and
   8 MiB on the GPU. Without host space for pages, the
   25% global requirement applies. If only the GPU page
@@ -636,13 +658,14 @@ an interrupted batch is recomputed there as well. Remove just
 
   ```text
   CUDA triangle reuse: ambient sky enabled.
+  CUDA local sky groups: enabled.
   CUDA triangle reuse: transfers enabled.
   CUDA local transfer groups: enabled.
   ```
 
   These lines do not go through VRAD's map log. They do not
-  count skipped tests. The first two lines report global
-  groups. The third reports local groups. Each line can
+  count skipped tests. The first line of each pair reports
+  global groups and the second reports local groups. Each can
   say `disabled`; it does not distinguish an ineligible
   scene from insufficient memory for the optional data.
 
@@ -657,7 +680,8 @@ an interrupted batch is recomputed there as well. Remove just
   Each ray needs an origin within ±32768 on every axis
   and a length of at most 131072. Each sky context owns
   a separate branch index: up to 32 MiB on the GPU and up to
-  64 MiB on the host during setup. An oversized branch index
+  64 MiB on the host during setup. Local pages can add up to
+  8 MiB on the GPU. An oversized branch index
   or insufficient memory for it leaves the ordinary GPU walk
   in place. An upload or synchronization error instead
   triggers CPU fallback or stops a strict check. The batch
@@ -681,8 +705,7 @@ an interrupted batch is recomputed there as well. Remove just
   transfer branch index covers whole triangles, including
   parts outside a leaf. Blocked rays still vote in every
   visited branch. As with ambient sky, a ray can skip groups
-  of repeated triangles. Transfers can also skip local
-  groups (see **Local transfer groups** above).
+  of repeated triangles (see **Local groups** above).
 
   Per transfer context, the optional GPU branch index uses
   32 bytes per node. Local groups can add 8 bytes per node.
@@ -741,7 +764,10 @@ Check the exit code and log; do not accept a fallback as a GPU measurement.
 For sky visibility, replace `-cuda_sky` with `-cuda_sky_check`. This
 repeats the SDK sky tests for the same four positions, including adaptive
 supersamples, and compares the four visibility bits or the all-skipped
-decision for every direction. An unsupported pass, no packets, a mismatch
+decision for every direction. On a weight-table hit it also compares
+the uncolored coefficients bit for bit with the SDK loop. Look for
+`CUDA sky weights verified:` per pass. A zero count means no replays
+were checked. An unsupported pass, no packets, a mismatch
 or a CPU retry fails this check. It tests neither unrelated lighting stages
 nor compatibility with another game's VRAD. To check an existing VIS
 result on a **new copy**, without re-running VVIS or checking bounces:
@@ -880,7 +906,12 @@ overlapping lists and the contents of all three test leaves.
 
 `LocalLimits` checks the one-eighth and 32-reference thresholds.
 `LocalMajority` checks both coverage floors when local groups
-cover more entries and verifies that sky eligibility is unchanged.
+cover more entries, for both ambient and transfer rays.
+`LocalSky` places a wall in a different page, a partly
+known group or an untracked middle, plus an open control.
+`LocalCeiling` pairs a primary page with three sky-camera
+probes: clear, partly blocked and blocked. `LocalMajority`
+also checks the initial 25% sky gate with one mixed leaf.
 `LocalGroups` checks two pages with identical bit positions,
 a partially seen group, and leaves where the ray must still
 test the end or the middle after skipping the start. It
@@ -916,7 +947,7 @@ compute-sanitizer --tool synccheck --error-exitcode 31 "%BIN%\check_packets.exe"
 
 Verify dispatch separately with a CUDA profiler. Matching
 masks cannot distinguish the optimized and fallback kernels.
-Count only `segments` and `visibility` launches across one
+Count `segments`, `visibility` and `localSky` launches across one
 complete, successful run of `check_packets.exe`. With enough
 memory for the optional data, expect these totals:
 
@@ -928,8 +959,12 @@ memory for the optional data, expect these totals:
 - 4 `visibility<false,true,false,true>`
 - 1 `visibility<false,true,true,false>`
 - 66 `visibility<true,false,false,false>`
+- 4 `localSky<false>`
+- 1 `localSky<true>`
 
-The last template argument turns on global groups.
+For `segments` and `visibility`, the last template argument
+turns on global groups. Both `localSky` variants use both
+groups; the flag selects the sky-camera ceiling shortcut.
 `Mailboxes` accounts for four sky and two transfer launches
 with that argument set to `true`. `LocalGroups` adds four
 transfer launches. Both depth tests use the same sunlight
@@ -937,8 +972,9 @@ kernel (66 launches in total).
 
 The launch counts alone cannot confirm local groups.
 With enough memory, check stderr for exactly four lines
-saying `CUDA local transfer groups: enabled.` in the same
-run. A mask test can pass even if VRAD tests every triangle.
+saying `CUDA local transfer groups: enabled.` and five saying
+`CUDA local sky groups: enabled.` in the same run. A mask
+test can pass even if VRAD tests every triangle.
 
 The following checks both LDR and HDR in a new directory. Add
 `--final-sky` to check sky visibility too on a map with ambient sky light.

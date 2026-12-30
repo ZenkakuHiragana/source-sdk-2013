@@ -1880,6 +1880,23 @@ void GatherSampleAmbientSkySSE( SSE_sampleLightOutput_t &out, directlight_t *dl,
 			masks = single;
 	}
 	const bool useSky = masks != NULL;
+	SkyWeights *record = NULL;
+	fltx4 replay[NUM_BUMP_VECTS+1];
+	bool compareWeights = false;
+	if (useSky && !vertexVisibility && (normalCount == 1 || normalCount == NUM_BUMP_VECTS+1))
+	{
+		SkyWeights *weights = skyGPU.Weights(iThread);
+		fltx4 *result = skyGPU.check ? replay : out.m_flDot;
+		if (weights && weights->Lookup(pNormals,normalCount,masks,result,record))
+		{
+			if (!skyGPU.check)
+			{
+				out.m_flFalloff = Four_Ones;
+				return;
+			}
+			compareWeights = true; // Still run every SDK visibility and coefficient check.
+		}
+	}
 #endif
 
 	for (int j = 0; j < nsky_samples; j++)
@@ -1926,6 +1943,8 @@ void GatherSampleAmbientSkySSE( SSE_sampleLightOutput_t &out, directlight_t *dl,
 
 		fltx4 fractionVisible = Four_Ones;
 #ifdef _WIN64
+		if (record)
+			record->Add(j,dots);
 		if (vertexVisibility)
 			fractionVisible=vertexVisibility[j] ? Four_Ones : Four_Zeros;
 		else if (useSky && masks[j] < sky::Retry && !skyGPU.check)
@@ -1973,8 +1992,20 @@ void GatherSampleAmbientSkySSE( SSE_sampleLightOutput_t &out, directlight_t *dl,
 		factor = MulSIMD( factor, possibleHitCount[i] );
 		out.m_flDot[i] = MulSIMD( factor, sumdot );
 		out.m_flDot[i] = ReciprocalSIMD( out.m_flDot[i] );
+#ifdef _WIN64
+		if (record)
+			record->SetScale(i, out.m_flDot[i]);
+#endif
 		out.m_flDot[i] = MulSIMD( ambient_intensity[i], out.m_flDot[i] );
 	}
+#ifdef _WIN64
+	if (compareWeights)
+	{
+		if (memcmp(replay,out.m_flDot,normalCount*sizeof(fltx4)))
+			Error("CUDA sky weights mismatch at face %d.\n",facenum);
+		InterlockedIncrement(&skyGPU.checkedWeights);
+	}
+#endif
 
 }
 

@@ -775,12 +775,12 @@ bool LocalLimits()
 	return false;
 }
 
-// A transfer scene on both boundaries: the global suffixes
-// cover 1/8 and the local prefixes cover 1/4. Ties at 32
-// references put indices [0,64) in the global set.
-bool LocalMajority()
+// At stride 512, global and local coverage are exactly 1/8
+// and 1/4. At 256 they double. Ties at 32 references put
+// indices [0,64) in the global set.
+bool LocalMajority(int stride)
 {
-	constexpr int repeats = 32, stride = 512;
+	constexpr int repeats = 32;
 	std::vector<Triangle> triangles(repeats*stride);
 	std::vector<int> indices;
 	std::vector<Node> leaves;
@@ -813,20 +813,34 @@ bool LocalMajority()
 		return groups.indices && groups.pages && boxes[0].mailLow == ~0u &&
 		       boxes[0].mailHigh == ~0u && groups.pages[1].bits == ~0u;
 	};
-	if (!check(true,true) || !check(false,false))
-		return MailFailure("local majority","transfer thresholds or ambient isolation");
+	auto both = [&](bool enabled) { return check(true,enabled) && check(false,enabled); };
 	// Changing a pad's hit ID excludes one leaf without changing
 	// any tracked frequency. First drop below each individual floor.
 	auto exclude = [&](int i, bool mixed) {
 		const Node &leaf = leaves[i];
 		triangles[indices[(leaf.children >> 2) + leaf.count - 1]].id = mixed ? 1 : 0;
 	};
+	if (stride == 256)
+	{
+		// The top 64 occupy exactly 1/4 before eligibility checks.
+		// Sky must keep the old global-only policy even if one
+		// mixed leaf puts actual coverage just below that mark.
+		std::vector<SegmentBox> boxes(leaves.size());
+		auto sky = TriangleMailbox::prepare(scene,boxes.data(),false);
+		if (!sky.indices || sky.pages || !check(true,true))
+			return MailFailure("frequency gate","expected global sky and both transfer groups");
+		exclude(5,true); // Keep leaf zero intact for the positive control.
+		return (check(false,false) && check(true,true)) ||
+			MailFailure("frequency gate","mixed leaf changed the initial sky gate");
+	}
+	if (!both(true))
+		return MailFailure("local majority","expected both paths on the boundaries");
 	exclude(0,true);
-	if (!check(true,false))
+	if (!both(false))
 		return MailFailure("local majority","insufficient global coverage");
 	exclude(0,false);
 	exclude(1,true);
-	if (!check(true,false))
+	if (!both(false))
 		return MailFailure("local majority","insufficient local coverage");
 	exclude(1,false);
 
@@ -835,15 +849,117 @@ bool LocalMajority()
 	// the sum alone would incorrectly accept them.
 	leaves.back().count -= 256;
 	scene.nIndices -= 256;
-	if (!check(true,true))
+	if (!both(true))
 		return MailFailure("local majority","rejected shorter lists");
 	exclude(0,true); // 1984 global + 4096 local
-	if (!check(true,false))
+	if (!both(false))
 		return MailFailure("local majority","local surplus hid a global shortfall");
 	exclude(0,false);
 	for (int i = 1; i <= 3; ++i)
 		exclude(i,true); // 2048 global + 4000 local
-	return check(true,false) || MailFailure("local majority","global surplus hid a local shortfall");
+	return both(false) || MailFailure("local majority","global surplus hid a local shortfall");
+}
+
+// Three test leaves and a distant subtree supplying 32 repetitions
+// of one 64-index global list and seven 32-index pages.
+struct SkyPageTree
+{
+	static constexpr int farRoot = 6, farLeaves = 256;
+	static constexpr int firstLeaf = farRoot + farLeaves - 1, total = firstLeaf + farLeaves;
+	Node nodes[total] = {};
+	std::vector<int> ids;
+
+	SkyPageTree(float root, float left, float right)
+	{
+		nodes[0].children = 1 << 2; nodes[0].split = root;
+		nodes[1].children = 3 << 2; nodes[1].split = left;
+		nodes[2].children = 5 << 2; nodes[2].split = right;
+		for (int i = 0; i < farLeaves-1; ++i)
+		{
+			nodes[farRoot+i].children = (farRoot + 2*i + 1) << 2;
+			nodes[farRoot+i].split = 55;
+		}
+	}
+
+	void Leaf(int index, const std::vector<int> &items)
+	{
+		nodes[index].children = (int(ids.size()) << 2) | 3;
+		nodes[index].count = int(items.size());
+		ids.insert(ids.end(),items.begin(),items.end());
+	}
+
+	void Finish(Scene &scene)
+	{
+		// Global singletons outrank local indices seen twice on the path.
+		for (int i = 0; i < farLeaves; ++i)
+		{
+			int page = i % 8;
+			std::vector<int> pad;
+			if (page)
+				pad.push_back(((i/8)*7 + page - 1) % 64);
+			for (int j = page ? 31 : 63; j >= 0; --j)
+				pad.push_back(page ? 64 + (page-1)*32 + j : j);
+			Leaf(firstLeaf+i,pad);
+		}
+		scene.nNodes = total;
+		scene.nodes = nodes;
+		scene.nIndices = int(ids.size());
+		scene.indices = ids.data();
+	}
+};
+
+// Two leaves, then a sky at x=45.
+bool LocalSky(const SkyAPI &api)
+{
+	Vec dirs[Directions] = {};
+	for (Vec &v : dirs)
+		v.x = -1;
+	Probe probe = {};
+	for (Vec &n : probe.normal)
+		n.x = 1;
+	for (int blocker : {96,65,288,-1})
+	{
+		// Same two bits on another page, a partial match on the
+		// same page, and a cold middle between two known groups.
+		SkyPageTree tree(40,10,50);
+		tree.Leaf(3,{0,1,2,64,95});
+		tree.Leaf(4,{0,1,2,blocker == 96 ? 96 : blocker == 65 ? 65 : 64,blocker == 96 ? 127 : 95,288});
+		tree.Leaf(5,{289});
+		Triangle triangles[290];
+		for (auto &t : triangles)
+			t = {{1,0,0}, 60, 8, {.01f,0,.25f,0,.25f,.25f}, 1,2,0,0};
+		triangles[289].dist = 45;
+		triangles[289].id = 1;
+		if (blocker >= 0)
+			triangles[blocker].dist = 20;
+		Scene scene = {{-2,-2,-2},{65,64,2},64,.001f,1,dirs,0,0,290,nullptr,nullptr,triangles};
+		tree.Finish(scene);
+		SegmentBox boxes[SkyPageTree::total] = {};
+		auto plan = TriangleMailbox::prepare(scene,boxes,false);
+		if (!plan.indices || !plan.pages)
+			return MailFailure("local sky","missing pages");
+		auto a = plan.pages[3], b = plan.pages[4];
+		if (!a.tag || !b.tag || (a.tag != b.tag) != (blocker == 96) || a.bits != 0x80000001u ||
+		    b.bits != (blocker == 65 ? 0x80000002u : a.bits) || boxes[3].mailLow != 7 || boxes[4].mailLow != 7)
+			return MailFailure("local sky","wrong groups");
+
+		void *ctx = api.create(&scene);
+		if (!ctx)
+			return MailFailure("local sky","context creation failed");
+		unsigned char out[Directions+1];
+		std::memset(out,0xff,sizeof(out));
+		int traced = api.trace(ctx,&probe,1,out);
+		Stats stats = {};
+		if (!api.destroy(ctx,&stats) || !traced || stats.packets != 1 || out[Directions] != 0xff)
+			return MailFailure("local sky","submission, teardown, packet count or guard");
+		for (int j = 0; j < Directions; ++j)
+			if (out[j] != (blocker < 0 ? 15 : 0))
+			{
+				std::fprintf(stderr,"Local sky blocker %d direction %d got %d.\n",blocker,j,int(out[j]));
+				return false;
+			}
+	}
+	return true;
 }
 
 // Only the first two leaves are reachable by the test segments.
@@ -910,7 +1026,7 @@ bool LocalGroups(HMODULE dll, const SkyAPI &api)
 			triangles[94].dist = 6;
 		Scene scene = {{-2,-2,-2},{65,64,2},0,0,0,nullptr,131,int(ids.size()),129,nodes,ids.data(),triangles};
 		SegmentBox boxes[131] = {};
-		// The ambient path may still build global tails, but no pages.
+		// High global frequency keeps the old global-only sky path.
 		SegmentBox ambient[131] = {};
 		auto skyOnly = TriangleMailbox::prepare(scene,ambient,false);
 		if (!skyOnly.indices || skyOnly.pages)
@@ -961,7 +1077,7 @@ bool LocalGroups(HMODULE dll, const SkyAPI &api)
 // second leaf. Only the first two leaves can have a marked suffix.
 bool Mailboxes(HMODULE dll, const SkyAPI &api)
 {
-	if (!GlobalQuarter() || !MailboxLimits() || !LocalLimits() || !LocalMajority())
+	if (!GlobalQuarter() || !MailboxLimits() || !LocalLimits() || !LocalMajority(512) || !LocalMajority(256))
 		return false;
 	enum Case { Stop, Prefix, Tie, Partial };
 	for (Case test : {Stop,Prefix,Tie,Partial})
@@ -1053,6 +1169,59 @@ bool Mailboxes(HMODULE dll, const SkyAPI &api)
 	return true;
 }
 
+// Combine pages on the primary path with the camera rays from
+// Ceiling. Only the camera visits the left subtree. On the right,
+// the z=32 wall blocks primary lanes 0 and 1. Lanes 2 and 3
+// start above it and stop before the second wall at z=112.
+bool LocalCeiling(const SkyAPI &api, Scene scene, const Probe (&camera)[3], const int (&expected)[3])
+{
+	SkyPageTree tree(32,.125f,48);
+	tree.Leaf(3,{288});
+	tree.Leaf(4,{289,288});
+	tree.Leaf(5,{64,95});
+	tree.Finish(scene);
+	std::vector<Triangle> triangles(290,scene.triangles[0]);
+	triangles[95].dist = 112;
+	triangles[289] = scene.triangles[1];
+	scene.triangles = triangles.data();
+	scene.nTriangles = int(triangles.size());
+	SegmentBox boxes[SkyPageTree::total] = {};
+	auto groups = TriangleMailbox::prepare(scene,boxes,false);
+	SkyCeiling ceiling = {};
+	if (!ceiling.build(scene) || !groups.indices || !groups.pages ||
+	    !groups.pages[5].tag || groups.pages[5].bits != 0x80000001u)
+		return MailFailure("local ceiling","missing certificate or primary page");
+
+	Probe probes[3];
+	for (int i=0; i<3; ++i)
+	{
+		probes[i] = camera[i];
+		for (int j=0; j<4; ++j)
+			probes[i].position[j] = {40,0,j < 2 ? 1.f : 40.f};
+	}
+	void *ctx = api.create(&scene);
+	if (!ctx)
+		return MailFailure("local ceiling","context creation failed");
+	unsigned char out[3*Directions+1];
+	std::memset(out,0xff,sizeof(out));
+	bool ok = api.trace(ctx,probes,3,out) != 0;
+	Stats stats = {};
+	if (!api.destroy(ctx,&stats) || !ok || stats.packets != 3 || out[3*Directions] != 0xff)
+		return MailFailure("local ceiling","submission, teardown, packet count or guard");
+	const int primary = 0xc;
+	for (int j=0; j<3*Directions; ++j)
+	{
+		int want = primary & expected[j/Directions];
+		if (out[j] != want)
+		{
+			std::fprintf(stderr,"Local ceiling probe %d direction %d expected=%d got=%d.\n",
+			             j/Directions,j%Directions,want,int(out[j]));
+			return false;
+		}
+	}
+	return true;
+}
+
 // The first ray misses the scene. In the sky room, a roof at z=8
 // covers only part of the right leaf; a wall at z=32 sits behind it.
 // The left leaf has no roof but shares one lookup bin with the right.
@@ -1090,11 +1259,14 @@ bool Ceiling(const SkyAPI &api)
 		}
 	}
 
+	const int expected[] = {15, 5, 0};
 	for (int wall : {0,1})
 	{
 		s.nTriangles = 2 + wall;
 		s.nIndices = 3 + wall;
 		nodes[2].count = 2 + wall;
+		if (!wall && !LocalCeiling(api,s,probes,expected))
+			return false;
 		// Output alone cannot tell a correct fallback from a working
 		// shortcut. Check the host certificate as a separate invariant.
 		SkyCeiling table = {};
@@ -1118,7 +1290,6 @@ bool Ceiling(const SkyAPI &api)
 			std::fprintf(stderr, "Ceiling trace or teardown failed (wall=%d).\n", wall);
 			return false;
 		}
-		const int expected[] = {15, 5, 0};
 		for (int i = 0; i < 3*Directions; ++i)
 		{
 			int want = wall ? 0 : expected[i/Directions];
@@ -1264,7 +1435,7 @@ int main()
 	if (!ok)
 		std::fprintf(stderr,"Leaf order test failed.\n");
 	else
-		ok = ParkedSky(api) && PendingSky(api) && Mailboxes(dll,api) && LocalGroups(dll,api) && Ceiling(api) && PendingSegments(dll,api.destroy);
+		ok = ParkedSky(api) && PendingSky(api) && Mailboxes(dll,api) && LocalSky(api) && LocalGroups(dll,api) && Ceiling(api) && PendingSegments(dll,api.destroy);
 	FreeLibrary(dll);
 	if (!ok)
 		return 1;
@@ -1276,6 +1447,7 @@ int main()
 	std::puts("Stopped sky packets stayed at their last leaf: primary and recursive masks passed.");
 	std::puts("Pending sky passed: stop, empty leaf, resume and nearer sky.");
 	std::puts("Mailbox passed: stop, partial mask, bit 63, cold prefix, tie, duplicates and overlap.");
+	std::puts("Local sky passed: page switch, partial mask, cold middle and open sky.");
 	std::puts("Local groups passed: page switch, bit 31, partial, both ends, duplicate and mixed ID.");
 	std::puts("Sky ceiling passed: clear, edge, unvisited leaf and nearer wall.");
 	return 0;
