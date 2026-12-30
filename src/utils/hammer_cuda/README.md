@@ -403,7 +403,7 @@ a CPU retry leaves the ordinary calculation available.
 There is no new flag or file. This is separate from sharing
 a completed coefficient between LDR and HDR.
 
-## Grouping regular sky samples (VRAD, Windows x64)
+## Grouping sky samples (VRAD, Windows x64)
 
 In a local Final LDR pass with CUDA sky visibility, one worker
 can send regular samples from several faces in the same call.
@@ -419,8 +419,20 @@ Each group keeps its face and starting sample index.
 Only groups that pass the sky visibility filter request
 masks. On a GPU failure, VRAD can still trace on the CPU.
 The worker finishes all regular lighting in the batch
-before checking gradients. Adaptive sampling still runs
-separately for each face and gradient pass.
+before checking gradients.
+
+For adaptive sampling, each face still selects its own points
+from its own lightmap. One group tests four positions around
+one selected point. The worker can combine the default style
+across the faces it already holds if all need supersampling,
+the ambient style is zero and the rectangular lightmaps total
+at most 1,024 cells. This bounds the temporary storage. Other
+styles and larger sets run one face at a time.
+
+A group keeps its face and sample index through the sky test
+and the direct lighting calculation. The worker drains the
+last partial batch before recomputing any gradients. Nothing
+from the next pass is selected early.
 
 This also applies to the LDR pass of `-cuda_sky_check`.
 HDR, incremental lighting, MPI, patch dumps, supersampling

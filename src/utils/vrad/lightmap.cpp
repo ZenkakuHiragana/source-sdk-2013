@@ -3254,126 +3254,177 @@ static void ComputeSampleIntensities( SSE_SampleInfo_t& info, LightingValue_t **
 }
 
 //-----------------------------------------------------------------------------
-// Perform supersampling on a particular lightstyle
+// Resolve one selected luxel in the original light and bump order.
+// The gradient for the next pass can only be taken after these writes.
 //-----------------------------------------------------------------------------
-static void BuildSupersampleFaceLights( lightinfo_t& l, SSE_SampleInfo_t& info, int lightstyleIndex
-#ifdef _WIN64
-									 , FaceSkyBatch &batch
-#endif
-									 )
+static void ApplySupersample( lightinfo_t &l, SSE_SampleInfo_t &info, int i,
+							  int lightstyleIndex, float *pSampleIntensity, const AmbientInput *prepared )
 {
 	LightingValue_t pAmbientLight[NUM_BUMP_VECTS+1];
 	LightingValue_t pDirectLight[NUM_BUMP_VECTS+1];
-
-	// This is used to make sure we don't supersample a light sample more than once
-	int processedSampleSize = info.m_LightmapSize * sizeof(bool);
-	bool* pHasProcessedSample = (bool*)stackalloc( processedSampleSize );
-	memset( pHasProcessedSample, 0, processedSampleSize );
-
-	// This is used to compute a simple gradient computation of the light samples
-	// We're going to store the maximum intensity of all bumped samples at each sample location
-	float* pGradient = (float*)stackalloc( info.m_pFaceLight->numsamples * sizeof(float) );
-	const size_t intensityBytes = info.m_NormalCount * info.m_LightmapSize * sizeof(float);
-	float* pSampleIntensity = (float*)stackalloc( intensityBytes );
-	// Clipped faces do not cover every cell of the rectangular lightmap.
-	// The gradient stencil also visits those neighbors. Treat them as
-	// unlit rather than sampling whatever a previous face left on the stack.
-	memset( pSampleIntensity, 0, intensityBytes );
-
-	// Compute the maximum intensity of all lighting associated with this lightstyle
-	// for all bumped lighting
 	LightingValue_t **ppLightSamples = info.m_pFaceLight->light[lightstyleIndex];
-	ComputeSampleIntensities( info, ppLightSamples, pSampleIntensity );
+	int ambientSupersampleCount = SupersampleLightAtPoint( l, info, i, lightstyleIndex, pAmbientLight, AMBIENT_ONLY, prepared );
 
-	Vector *pVisualizePass = NULL;
-	if (debug_extra)
+	// Supersample the non-ambient light for each bump direction vector
+	int directSupersampleCount = SupersampleLightAtPoint( l, info, i, lightstyleIndex, pDirectLight, NON_AMBIENT_ONLY );
+
+	// Because of sampling problems, small area triangles may have no samples.
+	// In this case, just use what we already have
+	if ( ambientSupersampleCount > 0 && directSupersampleCount > 0 )
 	{
-		int visualizationSize = info.m_pFaceLight->numsamples * sizeof(Vector);
-		pVisualizePass = (Vector*)stackalloc( visualizationSize );
-		memset( pVisualizePass, 0, visualizationSize ); 
-	}
-
-	// What's going on here is that we're looking for large lighting discontinuities
-	// (large light intensity gradients) as a clue that we should probably be supersampling
-	// in that area. Because the supersampling operation will cause lighting changes,
-	// we've found that it's good to re-check the gradients again and see if any other
-	// areas should be supersampled as a result of the previous pass. Keep going
-	// until all the gradients are reasonable or until we hit a max number of passes
-	bool do_anotherpass = true;
-	int pass = 1;
-	while (do_anotherpass && pass <= extrapasses)
-	{
-		// Look for lighting discontinuities to see what we should be supersampling
-		ComputeLightmapGradients( info, pHasProcessedSample, pSampleIntensity, pGradient );
-
-		do_anotherpass = false;
-
-#ifdef _WIN64
-		batch.BeginGradientPass();
-#endif
-		// Now check all of the samples and supersample those which we have
-		// marked as having high gradients
-		for (int i=0 ; i<info.m_pFaceLight->numsamples; ++i)
+		// Add the ambient + directional terms together, stick it back into the lightmap
+		for (int n = 0; n < info.m_NormalCount; ++n)
 		{
-			if ( !NeedsSupersample( pHasProcessedSample, pGradient, i ) )
-				continue;
-
-			// Joy! We're supersampling now, and we therefore must do another pass
-			// Also, we need never bother with this sample again
-			pHasProcessedSample[i] = true;
-			do_anotherpass = true;
-
-			if (debug_extra)
-			{
-				// Mark the little visualization bitmap with a color indicating
-				// which pass it was updated on.
-				pVisualizePass[i][0] = (pass & 1) * 255;
-				pVisualizePass[i][1] = (pass & 2) * 128;
-				pVisualizePass[i][2] = (pass & 4) * 64;
-			}
-
-			// Supersample the ambient light for each bump direction vector
-			const AmbientInput *prepared = NULL;
-#ifdef _WIN64
-			if ( skyGPU.context && !(g_bHDR && skyReuse.faces) && gAmbient->light.style == info.m_pFace->styles[lightstyleIndex] )
-				prepared = batch.Next( l, info, i, pHasProcessedSample, pGradient );
-#endif
-			int ambientSupersampleCount = SupersampleLightAtPoint( l, info, i, lightstyleIndex, pAmbientLight, AMBIENT_ONLY, prepared );
-
-			// Supersample the non-ambient light for each bump direction vector
-			int directSupersampleCount = SupersampleLightAtPoint( l, info, i, lightstyleIndex, pDirectLight, NON_AMBIENT_ONLY );
-
-			// Because of sampling problems, small area triangles may have no samples.
-			// In this case, just use what we already have
-			if ( ambientSupersampleCount > 0 && directSupersampleCount > 0 )
-			{
-				// Add the ambient + directional terms together, stick it back into the lightmap
-				for (int n = 0; n < info.m_NormalCount; ++n)
-				{
-					ppLightSamples[n][i].Zero();
-					ppLightSamples[n][i].AddWeighted( pDirectLight[n],1.0f / directSupersampleCount );
-					ppLightSamples[n][i].AddWeighted( pAmbientLight[n], 1.0f / ambientSupersampleCount );
-				}
-
-				// Recompute the luxel intensity based on the supersampling
-				ComputeLuxelIntensity( info, i, ppLightSamples, pSampleIntensity );
-			}
-
+			ppLightSamples[n][i].Zero();
+			ppLightSamples[n][i].AddWeighted( pDirectLight[n],1.0f / directSupersampleCount );
+			ppLightSamples[n][i].AddWeighted( pAmbientLight[n], 1.0f / ambientSupersampleCount );
 		}
 
-		// We've finished another pass
-		pass++;
+		// Recompute the luxel intensity based on the supersampling
+		ComputeLuxelIntensity( info, i, ppLightSamples, pSampleIntensity );
+	}
+}
+
+// Each face owns the intensity grid read by its next gradient pass.
+// The sky batch only borrows these records until it drains this pass.
+struct GradientFace
+{
+	lightinfo_t *light;
+	SSE_SampleInfo_t *info;
+	int style;
+	bool *processed;
+	float *intensity;
+	bool active;
+};
+
+#ifdef _WIN64
+void FaceSkyBatch::AddGradient(GradientFace &owner, int sample)
+{
+	Group &g = groups[count++];
+	g.gradient = &owner;
+	g.start = sample;
+	g.probe = -1;
+	g.input.invalidBits = PrepareAmbientPoint(*owner.light, *owner.info, sample);
+	if (g.input.invalidBits != 15)
+		Prepare(g, *owner.info, 4, NULL);
+	if (count == Limit())
+		FlushGradient();
+}
+
+void FaceSkyBatch::FlushGradient()
+{
+	if (!count)
+		return;
+	// When direct prefetch is enabled this is always one face.
+	GradientFace &first = *groups[0].gradient;
+	Prefetch(*first.info, first.light);
+	Trace();
+	for (int j = 0; j < count; ++j)
+	{
+		const Group &g = groups[j];
+		GradientFace &owner = *g.gradient;
+		if (g.input.invalidBits != 15)
+			Restore(*owner.info, g);
+		ApplySupersample(*owner.light, *owner.info, g.start, owner.style, owner.intensity, &g.input);
+	}
+	count = numProbes = 0;
+}
+#endif
+
+static void BuildSupersampleFaceLights( GradientFace *faces, int count, int lightstyleIndex
+#ifdef _WIN64
+									  , FaceSkyBatch &batch
+#endif
+									  )
+{
+	// The caller bounds the sum of rectangular lightmap sizes when
+	// grouping. Processed flags track samples, not empty grid cells.
+	int samples = 0, values = 0, longest = 0;
+	for ( int f = 0; f < count; ++f )
+	{
+		const SSE_SampleInfo_t &info = *faces[f].info;
+		samples += info.m_NumSamples;
+		values += info.m_NormalCount * info.m_LightmapSize;
+		longest = max( longest, info.m_NumSamples );
+	}
+	bool *processed = (bool*)stackalloc( samples * sizeof(bool) );
+	float *intensity = (float*)stackalloc( values * sizeof(float) );
+	float *gradient = (float*)stackalloc( longest * sizeof(float) );
+	memset( processed, 0, samples * sizeof(bool) );
+	// A clipped face's stencil can read uncovered neighbors.
+	memset( intensity, 0, values * sizeof(float) );
+	// Supersampling visualization always runs on a single face.
+	Vector *colors = NULL;
+	if ( debug_extra )
+	{
+		colors = (Vector*)stackalloc( longest * sizeof(Vector) );
+		memset( colors, 0, longest * sizeof(Vector) );
 	}
 
-	if (debug_extra)
+	for ( int f = 0; f < count; ++f )
 	{
-		// Copy colors representing which supersample pass the sample was messed with
-		// into the actual lighting values so we can visualize it
-		for (int i=0 ; i<info.m_pFaceLight->numsamples ; ++i)
+		GradientFace &face = faces[f];
+		SSE_SampleInfo_t &info = *face.info;
+		face.style = lightstyleIndex;
+		face.processed = processed;
+		face.intensity = intensity;
+		face.active = true;
+		ComputeSampleIntensities( info, info.m_pFaceLight->light[lightstyleIndex], intensity );
+		processed += info.m_NumSamples;
+		intensity += info.m_NormalCount * info.m_LightmapSize;
+	}
+
+	for ( int pass = 1; pass <= extrapasses; ++pass )
+	{
+		bool again = false;
+		for ( int f = 0; f < count; ++f )
 		{
-			for (int j = 0; j <info.m_NormalCount; ++j)
+			GradientFace &face = faces[f];
+			if ( !face.active )
+				continue;
+			face.active = false;
+			SSE_SampleInfo_t &info = *face.info;
+			ComputeLightmapGradients( info, face.processed, face.intensity, gradient );
+			for ( int i = 0; i < info.m_NumSamples; ++i )
 			{
-				VectorCopy( pVisualizePass[i], ppLightSamples[j][i].m_vecLighting ); 
+				if ( !NeedsSupersample( face.processed, gradient, i ) )
+					continue;
+				face.processed[i] = true;
+				face.active = true;
+				again = true;
+				if ( colors )
+				{
+					colors[i][0] = (pass & 1) * 255;
+					colors[i][1] = (pass & 2) * 128;
+					colors[i][2] = (pass & 4) * 64;
+				}
+#ifdef _WIN64
+				if ( skyGPU.context && !(g_bHDR && skyReuse.faces) && gAmbient->light.style == info.m_pFace->styles[lightstyleIndex] )
+				{
+					batch.AddGradient( face, i );
+					continue;
+				}
+#endif
+				ApplySupersample( *face.light, info, i, lightstyleIndex, face.intensity, NULL );
+			}
+		}
+#ifdef _WIN64
+		// The next pass must see all updates, even from a partial batch.
+		batch.FlushGradient();
+#endif
+		if ( !again )
+			break;
+	}
+
+	if ( colors )
+	{
+		SSE_SampleInfo_t &info = *faces[0].info;
+		LightingValue_t **samples = info.m_pFaceLight->light[lightstyleIndex];
+		for ( int i = 0; i < info.m_NumSamples; ++i )
+		{
+			for ( int n = 0; n < info.m_NormalCount; ++n )
+			{
+				VectorCopy( colors[i], samples[n][i].m_vecLighting );
 			}
 		}
 	}
@@ -3467,9 +3518,13 @@ struct FaceLighting
 	SSE_SampleInfo_t sampleInfo;
 
 	bool Begin( int iThread, int facenum );
+	bool NeedsExtra() const
+	{
+		return do_extra && ( !sampleInfo.m_IsDispFace || ( g_bDispExtra && !do_fast ) );
+	}
 #ifdef _WIN64
 	void Gather( FaceSkyBatch &batch );
-	void Finish( FaceSkyBatch &batch );
+	void Finish( FaceSkyBatch &batch, int firstStyle );
 #else
 	void Gather();
 	void Finish();
@@ -3573,10 +3628,13 @@ void FaceLighting::Gather(
 
 void FaceLighting::Finish(
 #ifdef _WIN64
-	FaceSkyBatch &batch
+	FaceSkyBatch &batch, int firstStyle
 #endif
 	)
 {
+#ifndef _WIN64
+	const int firstStyle = 0;
+#endif
 	int iThread = sampleInfo.m_iThread;
 	int facenum = sampleInfo.m_FaceNum;
 	dface_t *f = sampleInfo.m_pFace;
@@ -3597,16 +3655,19 @@ void FaceLighting::Finish(
 	}
 
 	// Fast displacement samples are grid vertices, not UV cell centers.
-	if ( do_extra && ( !sampleInfo.m_IsDispFace || ( g_bDispExtra && !do_fast ) ) )
+	if ( NeedsExtra() )
 	{
-		// For each lightstyle, perform a supersampling pass
-		for ( int i = 0; i < MAXLIGHTMAPS; ++i )
+		// Finish any styles not already processed with the other faces.
+		GradientFace face;
+		face.light = &l;
+		face.info = &sampleInfo;
+		for ( int i = firstStyle; i < MAXLIGHTMAPS; ++i )
 		{
 			// Stop when we run out of lightstyles
 			if (f->styles[i] == 255)
 				break;
 
-			BuildSupersampleFaceLights( l, sampleInfo, i
+			BuildSupersampleFaceLights( &face, 1, i
 #ifdef _WIN64
 									  , batch
 #endif
@@ -3636,6 +3697,33 @@ void FaceLighting::Finish(
 }
 
 #ifdef _WIN64
+enum { MaxGroupedFaces = 8, MaxGroupedLuxels = 1024 };
+
+// The regular group already owns these faces. Share only their
+// default style, and never multiply the large-face scratch bound.
+static bool GroupGradients( FaceLighting *faces, int count, FaceSkyBatch &batch )
+{
+	if ( count < 2 || count > MaxGroupedFaces || gAmbient->light.style != 0 )
+		return false;
+	GradientFace work[MaxGroupedFaces];
+	int cells = 0, samples = 0;
+	for ( int i = 0; i < count; ++i )
+	{
+		SSE_SampleInfo_t &info = faces[i].sampleInfo;
+		if ( !faces[i].NeedsExtra() || info.m_pFace->styles[0] != 0 )
+			return false;
+		cells += info.m_LightmapSize;
+		if ( cells > MaxGroupedLuxels || info.m_NumSamples > info.m_LightmapSize )
+			return false;
+		samples += info.m_NumSamples;
+		work[i].light = &faces[i].l;
+		work[i].info = &info;
+	}
+	batch.ChooseBuffer( faces[0].sampleInfo.m_iThread, samples );
+	BuildSupersampleFaceLights( work, count, 0, batch );
+	return true;
+}
+
 static bool CanGroupFaces()
 {
 #ifdef MPI
@@ -3654,7 +3742,7 @@ void BuildFacelights (int iThread, int facenum)
 	// RunThreadsOnIndividual already gave us the first face. Claim
 	// more from that same queue only while the regular batch is small.
 	// Bound both the lookahead and the lifetime of sample windings.
-	FaceLighting faces[8];
+	FaceLighting faces[MaxGroupedFaces];
 	int count = 0;
 	int groups = 0;
 	while ( faces[count].Begin( iThread, facenum ) )
@@ -3676,12 +3764,13 @@ void BuildFacelights (int iThread, int facenum)
 	for ( int i = 0; i < count; ++i )
 		faces[i].Gather( batch );
 	batch.FlushRegular();
+	const int firstStyle = GroupGradients( faces, count, batch ) ? 1 : 0;
 
 	for ( int i = 0; i < count; ++i )
 	{
 		if ( count > 1 )
 			batch.ChooseBuffer( iThread, faces[i].sampleInfo.m_NumSampleGroups );
-		faces[i].Finish( batch );
+		faces[i].Finish( batch, firstStyle );
 	}
 #else
 	FaceLighting face;

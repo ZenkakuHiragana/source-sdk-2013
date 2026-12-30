@@ -1,6 +1,7 @@
 // Included by lightmap.cpp on Win64. A worker can collect regular
-// samples from several faces. Drain them before reusing this storage
-// for any gradient pass. Lighting is still accumulated in sample order.
+// samples or one pass of adaptive samples from several faces. Drain
+// before changing the buffer, pass or owner lifetime.
+struct GradientFace;
 struct FaceSkyBatch
 {
 	struct Group
@@ -9,7 +10,11 @@ struct FaceSkyBatch
 		int start, clusters[4], probe;
 		SkyTerm *term;
 		AmbientInput input;
-		SSE_SampleInfo_t *receiver; // regular groups only
+		union
+		{
+			SSE_SampleInfo_t *receiver; // regular
+			GradientFace *gradient;     // adaptive
+		};
 	};
 	// One TraceSkyV2 request. DirectBatch still stages at most
 	// 4*sky::Chunk direct rows, independent of the receiver capacity.
@@ -38,7 +43,7 @@ struct FaceSkyBatch
 	}
 
 	int Limit() const { return masks==localMasks ? int(sky::Chunk) : int(Wide); }
-	int count, numProbes, next;
+	int count, numProbes;
 
 	void Prepare(Group &group, const SSE_SampleInfo_t &info, int numSamples, SkyTerm *entry)
 	{
@@ -151,39 +156,7 @@ struct FaceSkyBatch
 		count = numProbes = 0;
 	}
 
-	void BeginGradientPass()
-	{
-		next = count = numProbes = 0;
-	}
-
-	// Gradient decisions are fixed for one pass. Refill lazily so no
-	// future lightstyle, face or pass can be sampled prematurely.
-	const AmbientInput *Next(lightinfo_t &l, SSE_SampleInfo_t &info, int i,
-							 const bool *processed, const float *gradient)
-	{
-		if (next == count)
-		{
-			next = count = numProbes = 0;
-			for (int j = i; j < info.m_pFaceLight->numsamples && count < Limit(); ++j)
-			{
-				// The caller just marked the first selected sample.
-				if (j != i && !NeedsSupersample(processed, gradient, j))
-					continue;
-				Group &g = groups[count++];
-				g.start = j;
-				g.probe = -1;
-				g.input.invalidBits = PrepareAmbientPoint(l, info, j);
-				if (g.input.invalidBits != 15)
-					Prepare(g, info, 4, NULL);
-			}
-			Prefetch(info,&l);
-			Trace();
-		}
-		Group &g = groups[next++];
-		if (g.start != i)
-			Error("Adaptive sky queue out of order at sample %d.\n", i);
-		if (g.input.invalidBits != 15)
-			Restore(info, g);
-		return &g.input;
-	}
+	// A pass may span faces, but a group belongs to exactly one.
+	void AddGradient(GradientFace &owner, int sample);
+	void FlushGradient();
 };
