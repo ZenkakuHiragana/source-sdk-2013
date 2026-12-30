@@ -1,6 +1,6 @@
-// Included by lightmap.cpp on Win64. Regular samples finish before the
-// first gradient pass. Use the same storage for both: prepare points and
-// sky queries ahead, but evaluate lights in the original order.
+// Included by lightmap.cpp on Win64. A worker can collect regular
+// samples from several faces. Drain them before reusing this storage
+// for any gradient pass. Lighting is still accumulated in sample order.
 struct FaceSkyBatch
 {
 	struct Group
@@ -9,6 +9,7 @@ struct FaceSkyBatch
 		int start, clusters[4], probe;
 		SkyTerm *term;
 		AmbientInput input;
+		SSE_SampleInfo_t *receiver; // regular groups only
 	};
 	// One TraceSkyV2 request. DirectBatch still stages at most
 	// 4*sky::Chunk direct rows, independent of the receiver capacity.
@@ -20,10 +21,13 @@ struct FaceSkyBatch
 	byte localMasks[sky::Chunk * sky::Directions];
 	byte *masks;
 
+	// DirectBatch uses one face number for the entire request.
+	static bool PrefetchesDirect() { return directGPU.local || directGPU.sun; }
+
 	void ChooseBuffer(int thread, int groupsOnFace)
 	{
 		masks=localMasks;
-		if (!skyGPU.context || skyGPU.check || directGPU.local || directGPU.sun ||
+		if (!skyGPU.context || skyGPU.check || PrefetchesDirect() ||
 			groupsOnFace<=sky::Chunk || thread<0 || thread>MAX_TOOL_THREADS)
 			return;
 		byte *&rows=skyGPU.wideMasks[thread];
@@ -72,7 +76,7 @@ struct FaceSkyBatch
 	// and accumulation below still run in the original SDK order.
 	void Prefetch(SSE_SampleInfo_t &info, lightinfo_t *l)
 	{
-		if ((!directGPU.local && !directGPU.sun) || InterlockedCompareExchange(&directGPU.failed,0,0))
+		if (!PrefetchesDirect() || InterlockedCompareExchange(&directGPU.failed,0,0))
 			return;
 		DirectBatch batch;
 		batch.n=0;
@@ -120,20 +124,29 @@ struct FaceSkyBatch
 		memcpy(info.m_Clusters, g.clusters, sizeof(g.clusters));
 	}
 
-	void Add(SSE_SampleInfo_t &info, int start, int numSamples, bool last)
+	void Add(SSE_SampleInfo_t &info, int start, int numSamples)
 	{
 		Group &group = groups[count++];
 		group.start = start;
+		group.receiver = &info;
 		Prepare(group, info, numSamples, entries ? entries + start / 4 : NULL);
-		if (count < Limit() && !last)
+		if (count == Limit())
+			FlushRegular();
+	}
+
+	void FlushRegular()
+	{
+		if (!count)
 			return;
-		Prefetch(info,NULL);
+		// Direct-light prefetch is only enabled for single-face work.
+		Prefetch(*groups[0].receiver,NULL);
 		Trace();
 		for (int j = 0; j < count; ++j)
 		{
 			const Group &g = groups[j];
-			Restore(info, g);
-			GatherSampleLightAt4Points(info, g.start, min(4, info.m_NumSamples - g.start), g.input.masks, g.term);
+			SSE_SampleInfo_t &owner = *g.receiver;
+			Restore(owner, g);
+			GatherSampleLightAt4Points(owner, g.start, min(4, owner.m_NumSamples - g.start), g.input.masks, g.term);
 		}
 		count = numProbes = 0;
 	}

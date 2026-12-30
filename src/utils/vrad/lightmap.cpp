@@ -3459,20 +3459,27 @@ static void InitSampleInfo( lightinfo_t const& l, int iThread, SSE_SampleInfo_t&
 	}
 }
 
-void BuildFacelights (int iThread, int facenum)
+namespace
 {
-	int	i, j;
-
-	lightinfo_t	l;
-	dface_t *f;
-	facelight_t	*fl;
+struct FaceLighting
+{
+	lightinfo_t l;
 	SSE_SampleInfo_t sampleInfo;
-	directlight_t *dl;
-	Vector spot;
-	Vector v[4], n[4];
 
+	bool Begin( int iThread, int facenum );
+#ifdef _WIN64
+	void Gather( FaceSkyBatch &batch );
+	void Finish( FaceSkyBatch &batch );
+#else
+	void Gather();
+	void Finish();
+#endif
+};
+
+bool FaceLighting::Begin( int iThread, int facenum )
+{
 	if( g_bInterrupt )
-		return;
+		return false;
 
 	// FIXME: Is there a better way to do this? Like, in RunThreadsOn, for instance?
 	// Don't pay this cost unless we have to; this is super perf-critical code.
@@ -3487,40 +3494,44 @@ void BuildFacelights (int iThread, int facenum)
 	}
 
 	// some surfaces don't need lightmaps
-	f = &g_pFaces[facenum];
+	dface_t *f = &g_pFaces[facenum];
 	f->lightofs = -1;
-	for (j=0 ; j<MAXLIGHTMAPS ; j++)
+	for (int j=0 ; j<MAXLIGHTMAPS ; j++)
 		f->styles[j] = 255;
 
 	// Trivial-reject the whole face?	
 	if( !( g_FacesVisibleToLights[facenum>>3] & (1 << (facenum & 7)) ) )
-		return;
+		return false;
 
 	if ( texinfo[f->texinfo].flags & TEX_SPECIAL)
-		return;		// non-lit texture
+		return false;		// non-lit texture
 
 	// check for patches for this face.  If none it must be degenerate.  Ignore.
 	if( g_FacePatches.Element( facenum ) == g_FacePatches.InvalidIndex() )
-		return;
+		return false;
 
-	fl = &facelight[facenum];
+	facelight_t *fl = &facelight[facenum];
 
 	InitLightinfo( &l, facenum );
 	CalcPoints( &l, fl, facenum );
 	InitSampleInfo( l, iThread, sampleInfo );
 
-	// Allocate sample positions/normals to SSE
-	int numGroups = ( fl->numsamples & 0x3) ? ( fl->numsamples / 4 ) + 1 : ( fl->numsamples / 4 );
-
 	// always allocate style 0 lightmap
 	f->styles[0] = 0;
 	AllocateLightstyleSamples( fl, 0, sampleInfo.m_NormalCount );
+	return true;
+}
 
+void FaceLighting::Gather(
 #ifdef _WIN64
-	FaceSkyBatch batch;
-	batch.ChooseBuffer(iThread,numGroups);
-	batch.count = batch.numProbes = 0;
-	batch.entries=skyReuse.ForFace(facenum,numGroups);
+	FaceSkyBatch &batch
+#endif
+	)
+{
+	const int numGroups = sampleInfo.m_NumSampleGroups;
+	Vector v[4], n[4];
+#ifdef _WIN64
+	batch.entries = skyReuse.ForFace( sampleInfo.m_FaceNum, numGroups );
 #endif
 	// sample the lights at each sample location
 	for ( int grp = 0; grp < numGroups; ++grp )
@@ -3553,16 +3564,27 @@ void BuildFacelights (int iThread, int facenum)
 		// Iterate over all the lights and add their contribution to this group of spots
 #ifdef _WIN64
 		if (skyGPU.context)
-			batch.Add(sampleInfo, nSample, numSamples, grp + 1 == numGroups);
+			batch.Add(sampleInfo, nSample, numSamples);
 		else
 #endif
 			GatherSampleLightAt4Points( sampleInfo, nSample, numSamples );
 	}
-	
+}
+
+void FaceLighting::Finish(
+#ifdef _WIN64
+	FaceSkyBatch &batch
+#endif
+	)
+{
+	int iThread = sampleInfo.m_iThread;
+	int facenum = sampleInfo.m_FaceNum;
+	dface_t *f = sampleInfo.m_pFace;
+	facelight_t *fl = sampleInfo.m_pFaceLight;
 	// Tell the incremental light manager that we're done with this face.
 	if( g_pIncremental )
 	{
-		for (dl = activelights; dl != NULL; dl = dl->next)
+		for (directlight_t *dl = activelights; dl != NULL; dl = dl->next)
 		{
 			// Only deal with lightstyle 0 for incremental lighting
 			if (dl->light.style == 0)
@@ -3578,7 +3600,7 @@ void BuildFacelights (int iThread, int facenum)
 	if ( do_extra && ( !sampleInfo.m_IsDispFace || ( g_bDispExtra && !do_fast ) ) )
 	{
 		// For each lightstyle, perform a supersampling pass
-		for ( i = 0; i < MAXLIGHTMAPS; ++i )
+		for ( int i = 0; i < MAXLIGHTMAPS; ++i )
 		{
 			// Stop when we run out of lightstyles
 			if (f->styles[i] == 255)
@@ -3611,6 +3633,64 @@ void BuildFacelights (int iThread, int facenum)
 		FreeSampleWindings( fl );
 	}
 
+}
+
+#ifdef _WIN64
+static bool CanGroupFaces()
+{
+#ifdef MPI
+	if ( g_bUseMPI )
+		return false;
+#endif
+	return skyGPU.context && !g_bHDR && !FaceSkyBatch::PrefetchesDirect() &&
+		!g_pIncremental && !debug_extra && !g_bDumpPatches;
+}
+#endif
+} // namespace
+
+void BuildFacelights (int iThread, int facenum)
+{
+#ifdef _WIN64
+	// RunThreadsOnIndividual already gave us the first face. Claim
+	// more from that same queue only while the regular batch is small.
+	// Bound both the lookahead and the lifetime of sample windings.
+	FaceLighting faces[8];
+	int count = 0;
+	int groups = 0;
+	while ( faces[count].Begin( iThread, facenum ) )
+	{
+		groups += faces[count].sampleInfo.m_NumSampleGroups;
+		++count;
+		if ( groups >= sky::Chunk || count == ARRAYSIZE(faces) || !CanGroupFaces() || g_bInterrupt )
+			break;
+		facenum = GetThreadWork();
+		if ( facenum < 0 )
+			break;
+	}
+	if ( !count )
+		return;
+
+	FaceSkyBatch batch;
+	batch.ChooseBuffer( iThread, groups );
+	batch.count = batch.numProbes = 0;
+	for ( int i = 0; i < count; ++i )
+		faces[i].Gather( batch );
+	batch.FlushRegular();
+
+	for ( int i = 0; i < count; ++i )
+	{
+		if ( count > 1 )
+			batch.ChooseBuffer( iThread, faces[i].sampleInfo.m_NumSampleGroups );
+		faces[i].Finish( batch );
+	}
+#else
+	FaceLighting face;
+	if ( face.Begin( iThread, facenum ) )
+	{
+		face.Gather();
+		face.Finish();
+	}
+#endif
 }
 
 #ifdef _WIN64

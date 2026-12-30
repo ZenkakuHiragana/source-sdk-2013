@@ -81,8 +81,8 @@ struct FinalSky
 	volatile LONG failed, retried, checked, checkedWeights;
 	Vector normals[sky::Directions];
 	// RunThreadsOnIndividual assigns a unique index to each live
-	// worker. These rows are borrowed only until that worker finishes
-	// a face; EndFinalSky runs after all workers have joined.
+	// worker. Only that worker borrows its rows, for one batch at a
+	// time. EndFinalSky runs after all workers have joined.
 	byte *wideMasks[MAX_TOOL_THREADS+1];
 	SkyWeights *weights[MAX_TOOL_THREADS+1];
 
