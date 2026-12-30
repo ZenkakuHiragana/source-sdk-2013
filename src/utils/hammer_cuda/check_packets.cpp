@@ -620,6 +620,47 @@ bool MailFailure(const char *test, const char *why)
 	return false;
 }
 
+// Unlike the duplicate-leaf case below, exactly 25% of references
+// qualify even before grouping: 32 shared indices and 192 singletons.
+// No local page can help. Both early and final checks must accept ties.
+bool GlobalQuarter()
+{
+	Node leaves[2] = {};
+	Triangle triangles[224] = {};
+	int ids[256];
+	for (int i = 0; i < 2; ++i)
+	{
+		leaves[i].children = ((128*i) << 2) | 3;
+		leaves[i].count = 128;
+		for (int j = 0; j < 128; ++j)
+			ids[128*i+j] = j < 32 ? j : 96*i+j;
+	}
+	Scene scene = {};
+	scene.nodes = leaves; scene.nNodes = 2;
+	scene.triangles = triangles; scene.nTriangles = 224;
+	scene.indices = ids; scene.nIndices = 256;
+	for (bool transfers : {false,true})
+	{
+		SegmentBox boxes[2] = {};
+		auto groups = TriangleMailbox::prepare(scene, boxes, transfers);
+		const char *name = transfers ? "25% transfers" : "25% sky";
+		if (!groups.indices)
+			return MailFailure(name,"rejected exact global coverage");
+		if (groups.pages)
+			return MailFailure(name,"unexpected local pages");
+		for (int i = 0; i < 2; ++i)
+		{
+			if (boxes[i].mailLow != ~0u || boxes[i].mailHigh != 0)
+				return MailFailure(name,"wrong mask for 32 shared indices");
+			const int *src = ids + 128*i, *dst = groups.indices.get() + 128*i;
+			if (!std::is_permutation(src+32,src+128,dst) ||
+			    !std::is_permutation(src,src+32,dst+96))
+				return MailFailure(name,"expected singletons followed by shared indices");
+		}
+	}
+	return true;
+}
+
 bool MailboxLimits()
 {
 	// Exactly 64 grouped entries. The third leaf repeats one index;
@@ -732,6 +773,77 @@ bool LocalLimits()
 		return true;
 	std::fprintf(stderr,"Mailbox local references: expected 000003ff, got %08x.\n",groups.pages[1].bits);
 	return false;
+}
+
+// A transfer scene on both boundaries: the global suffixes
+// cover 1/8 and the local prefixes cover 1/4. Ties at 32
+// references put indices [0,64) in the global set.
+bool LocalMajority()
+{
+	constexpr int repeats = 32, stride = 512;
+	std::vector<Triangle> triangles(repeats*stride);
+	std::vector<int> indices;
+	std::vector<Node> leaves;
+	int next = 192;
+	for (int i = 0; i < repeats; ++i)
+	{
+		// Separate leaves so making one ineligible changes only one
+		// coverage count. The rest of each stride is unique padding.
+		for (int j = 0; j < 5; ++j)
+		{
+			Node leaf = {};
+			leaf.children = (int(indices.size()) << 2) | 3;
+			const int start = j ? 64 + (j-1)*32 : 0;
+			const int count = j ? 32 : 64;
+			leaf.count = j == 4 ? stride - (int(indices.size()) % stride) : count+1;
+			leaves.push_back(leaf);
+			for (int k = 0; k < leaf.count; ++k)
+				indices.push_back(k < count ? start+k : next++);
+		}
+	}
+	Scene scene = {};
+	scene.nodes = leaves.data(); scene.nNodes = int(leaves.size());
+	scene.triangles = triangles.data(); scene.nTriangles = next;
+	scene.indices = indices.data(); scene.nIndices = int(indices.size());
+	auto check = [&](bool transfers, bool enabled) {
+		std::vector<SegmentBox> boxes(leaves.size());
+		auto groups = TriangleMailbox::prepare(scene,boxes.data(),transfers);
+		if (!enabled)
+			return !groups.indices && !groups.pages;
+		return groups.indices && groups.pages && boxes[0].mailLow == ~0u &&
+		       boxes[0].mailHigh == ~0u && groups.pages[1].bits == ~0u;
+	};
+	if (!check(true,true) || !check(false,false))
+		return MailFailure("local majority","transfer thresholds or ambient isolation");
+	// Changing a pad's hit ID excludes one leaf without changing
+	// any tracked frequency. First drop below each individual floor.
+	auto exclude = [&](int i, bool mixed) {
+		const Node &leaf = leaves[i];
+		triangles[indices[(leaf.children >> 2) + leaf.count - 1]].id = mixed ? 1 : 0;
+	};
+	exclude(0,true);
+	if (!check(true,false))
+		return MailFailure("local majority","insufficient global coverage");
+	exclude(0,false);
+	exclude(1,true);
+	if (!check(true,false))
+		return MailFailure("local majority","insufficient local coverage");
+	exclude(1,false);
+
+	// Remove 256 unique pads. One eighth is now 2016, one quarter
+	// 4032. Both counterexamples reach 3/8 in total, so a test of
+	// the sum alone would incorrectly accept them.
+	leaves.back().count -= 256;
+	scene.nIndices -= 256;
+	if (!check(true,true))
+		return MailFailure("local majority","rejected shorter lists");
+	exclude(0,true); // 1984 global + 4096 local
+	if (!check(true,false))
+		return MailFailure("local majority","local surplus hid a global shortfall");
+	exclude(0,false);
+	for (int i = 1; i <= 3; ++i)
+		exclude(i,true); // 2048 global + 4000 local
+	return check(true,false) || MailFailure("local majority","global surplus hid a local shortfall");
 }
 
 // Only the first two leaves are reachable by the test segments.
@@ -849,7 +961,7 @@ bool LocalGroups(HMODULE dll, const SkyAPI &api)
 // second leaf. Only the first two leaves can have a marked suffix.
 bool Mailboxes(HMODULE dll, const SkyAPI &api)
 {
-	if (!MailboxLimits() || !LocalLimits())
+	if (!GlobalQuarter() || !MailboxLimits() || !LocalLimits() || !LocalMajority())
 		return false;
 	enum Case { Stop, Prefix, Tie, Partial };
 	for (Case test : {Stop,Prefix,Tie,Partial})

@@ -229,56 +229,52 @@ void PvsForOrigin (Vector& org, byte *pvs)
 }
 
 
-void TestPatchToPatch( int ndxPatch1, int ndxPatch2, int head, transfer_t *transfers, CTransferMaker &transferMaker, int iThread )
+// The same receiver tests apply to the cached first parent and
+// to the remaining parents and children in the original patch array.
+static void TestPatchToPatch(const CPatch &from, int receiver, CTransferMaker &maker);
+
+template <typename Target>
+static FORCEINLINE void TestReceiver(const CPatch &from, int receiver, const Target &to, CTransferMaker &maker)
 {
-	Vector tmp;
-
-	//
-	// get patches
-	//
-	if( ndxPatch1 == g_Patches.InvalidIndex() || ndxPatch2 == g_Patches.InvalidIndex() )
-		return;
-
-	CPatch *patch = &g_Patches.Element( ndxPatch1 );
-	CPatch *patch2 = &g_Patches.Element( ndxPatch2 );
-
-	if (patch2->child1 != g_Patches.InvalidIndex() )
+	if (to.child1 != g_Patches.InvalidIndex())
 	{
-		// check to see if we should use a child node instead
-
-		VectorSubtract( patch->origin, patch2->origin, tmp );
-		// SQRT( 1/4 )
-		// FIXME: should be based on form-factor (ie. include visible angle, etc)
-		if ( DotProduct(tmp, tmp) * 0.0625 < patch2->area )
+		Vector delta;
+		VectorSubtract(from.origin, to.origin, delta);
+		if (DotProduct(delta, delta) * 0.0625 < to.area)
 		{
-			TestPatchToPatch( ndxPatch1, patch2->child1, head, transfers, transferMaker, iThread );
-			TestPatchToPatch( ndxPatch1, patch2->child2, head, transfers, transferMaker, iThread );
+			TestPatchToPatch(from, to.child1, maker);
+			TestPatchToPatch(from, to.child2, maker);
 			return;
 		}
 	}
 
-	// check vis between patch and patch2
-	// if bit has not already been set
-	//  && v2 is not behind light plane
-	//  && v2 is visible from v1
-	if ( DotProduct( patch2->origin, patch->normal ) > patch->planeDist + PLANE_TEST_EPSILON )
+	if (DotProduct(to.origin, from.normal) > from.planeDist + PLANE_TEST_EPSILON)
 	{
-		// push out origins from face so that don't intersect their owners
-		Vector p1, p2;
-		VectorAdd( patch->origin, patch->normal, p1 );
-		VectorAdd( patch2->origin, patch2->normal, p2 );
-		transferMaker.TestMakeTransfer(p1,p2,ndxPatch2);
+		Vector start, stop;
+		VectorAdd(from.origin, from.normal, start);
+		VectorAdd(to.origin, to.normal, stop);
+		maker.TestMakeTransfer(start, stop, receiver);
 	}
 }
 
+static void TestPatchToPatch(const CPatch &from, int receiver, CTransferMaker &maker)
+{
+	if (receiver != g_Patches.InvalidIndex())
+		TestReceiver(from, receiver, g_Patches[receiver], maker);
+}
 
-// A cluster has a single PVS. Cache the first parent and its plane in
-// scan order; keep the patch-dependent self/plane tests inside the row.
+
+// Scan the first parent's immutable geometry in face order. Thousands
+// of senders can see the same face; avoid a scattered CPatch load on
+// each visit. Never copy a patch's concurrently updated transfer list.
 struct VisibleFace
 {
 	int face, parent;
 	Vector normal;
 	float distance;
+	Vector origin;
+	float area;
+	int child1, child2, nextParent;
 };
 
 static void AddVisibleFace(CUtlVector<VisibleFace> &faces, int index)
@@ -292,10 +288,14 @@ static void AddVisibleFace(CUtlVector<VisibleFace> &faces, int index)
 	f.parent = first;
 	f.normal = p.normal;
 	f.distance = p.planeDist;
+	f.origin = p.origin;
+	f.area = p.area;
+	f.child1 = p.child1;
+	f.child2 = p.child2;
+	f.nextParent = p.ndxNextParent;
 }
 
-static void BuildVisRow(int patchnum, const CUtlVector<VisibleFace> &faces, int head,
-						transfer_t *transfers, CTransferMaker &transferMaker, int iThread)
+static void BuildVisRow(int patchnum, const CUtlVector<VisibleFace> &faces, CTransferMaker &transferMaker)
 {
 	const CPatch &patch = g_Patches[patchnum];
 	for (int i=0; i<faces.Count(); ++i)
@@ -304,21 +304,10 @@ static void BuildVisRow(int patchnum, const CUtlVector<VisibleFace> &faces, int 
 		if (patch.faceNumber == face.face ||
 			!(DotProduct(patch.origin,face.normal) > face.distance + PLANE_TEST_EPSILON))
 			continue;
-		CPatch *patch2 = &g_Patches[face.parent];
-		CPatch *pNextPatch;
-		// we need to do a real test
-		for( ; patch2; patch2 = pNextPatch )
-		{
-			// next patch
-			pNextPatch = NULL;
-			if( patch2->ndxNextParent != g_Patches.InvalidIndex() )
-			{
-				pNextPatch = &g_Patches.Element( patch2->ndxNextParent );
-			}
-
-			int ndxPatch2 = patch2 - g_Patches.Base();
-			TestPatchToPatch( patchnum, ndxPatch2, head, transfers, transferMaker, iThread );
-		}
+		// The face plane gates the whole list, not each parent separately.
+		TestReceiver(patch, face.parent, face, transferMaker);
+		for (int j = face.nextParent; j != g_Patches.InvalidIndex(); j = g_Patches[j].ndxNextParent)
+			TestPatchToPatch(patch, j, transferMaker);
 	}
 }
 
@@ -451,7 +440,7 @@ struct PatchRange
 	int cluster, first, stop; // stop is exclusive; -1 at end of list
 };
 
-static void BuildVisRange(int threadnum, transfer_t *transfers, CTransferMaker &maker,
+static void BuildVisRange(int threadnum, CTransferMaker &maker,
                           const PatchRange &range, void (*PatchCB)(int, int, CPatch *))
 {
 	byte pvs[(MAX_MAP_CLUSTERS+7)/8];
@@ -460,7 +449,7 @@ static void BuildVisRange(int threadnum, transfer_t *transfers, CTransferMaker &
 	CollectVisibleFaces(pvs,faces);
 	for (int index = range.first; index != range.stop; index = g_Patches[index].ndxNextClusterChild)
 	{
-		BuildVisRow(index, faces, 0, transfers, maker, threadnum);
+		BuildVisRow(index, faces, maker);
 		maker.FinishRow(index);
 		if (PatchCB)
 			PatchCB(threadnum, index, &g_Patches[index]);
@@ -476,7 +465,7 @@ void BuildVisLeafs_Cluster(int threadnum, transfer_t *transfers, int iCluster,
 	if (range.first != range.stop)
 	{
 		CTransferMaker maker(transfers);
-		BuildVisRange(threadnum, transfers, maker, range, PatchCB);
+		BuildVisRange(threadnum, maker, range, PatchCB);
 		maker.Flush();
 	}
 }
@@ -502,7 +491,7 @@ void BuildVisLeafs( int threadnum, void *pUserData )
 		CTransferMaker maker(transfers);
 		do
 		{
-			BuildVisRange(threadnum, transfers, maker, work[i], NULL);
+			BuildVisRange(threadnum, maker, work[i], NULL);
 			i = GetThreadWork();
 		} while (i != -1);
 		maker.Flush();

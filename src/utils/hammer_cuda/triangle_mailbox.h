@@ -14,10 +14,11 @@ namespace sky
 struct TriangleMailbox
 {
 	static constexpr int Slots = 64;
-	// Short tails rarely repay the mask lookup. Require at least
-	// one quarter of the references to qualify across the scene.
 	static constexpr int MinRun = 3;
-	static constexpr int CoverageDivisor = 4;
+	// A group type needs 1/4 of all entries alone. For transfers
+	// the other type can contribute as little as 1/8 alongside it.
+	static constexpr int MajorDivisor = 4;
+	static constexpr int MinorDivisor = 8;
 	using Mask = unsigned long long;
 
 	// A second, local group goes at the front. Each page numbers
@@ -31,7 +32,6 @@ struct TriangleMailbox
 	static constexpr int PageSize = 32;
 	static constexpr int MinLocal = 2;
 	static constexpr int MinReferences = 32;
-	static constexpr int LocalCoverageDivisor = 8;
 
 	std::unique_ptr<int[]> indices;
 	std::unique_ptr<Page[]> pages;
@@ -64,7 +64,7 @@ private:
 			rank[order[i]] = i;
 
 		// Even perfect grouping must meet the local cost threshold.
-		if (candidates < MinLocal || LocalCoverageDivisor * potential < s.nIndices)
+		if (candidates < MinLocal || MinorDivisor * potential < s.nIndices)
 			return {};
 		std::unique_ptr<Page[]> local(new(std::nothrow) Page[s.nNodes]());
 		if (!local)
@@ -156,7 +156,9 @@ public:
 		int slots = 0, refs = 0;
 		while (slots < Slots && frequency[order[slots]] >= 2)
 			refs += frequency[order[slots++]];
-		if (CoverageDivisor * refs < s.nIndices)
+		// Frequency bounds the possible global suffixes from above.
+		// Only transfers can make up for short tails with local pages.
+		if ((transfers ? MinorDivisor : MajorDivisor) * refs < s.nIndices)
 			return {};
 		std::unique_ptr<int[]> list(new(std::nothrow) int[s.nIndices]);
 		if (!list)
@@ -165,6 +167,10 @@ public:
 		// After this call order no longer holds the sorted indices.
 		// If local is non-null, prefix() can use order as zeroed scratch.
 		auto local = assignRanks(s, slots, transfers, rank, order.get());
+		// No local pages: even putting every global reference into
+		// a suffix could not make up the shortfall.
+		if (!local && MajorDivisor * refs < s.nIndices)
+			return {};
 		std::fill_n(list.get(), s.nIndices, -1);
 		int covered = 0, grouped = 0;
 		for (int i = 0; i < s.nNodes; ++i)
@@ -231,11 +237,13 @@ public:
 				covered += tail;
 			}
 		}
-		// This is a cost gate, not a validity condition. Count only the
-		// references we could actually put in skippable suffixes.
-		if (CoverageDivisor * covered < s.nIndices)
+		// Cost, not correctness: count only entries actually grouped.
+		// Keep the usual global-only path at 1/4. Below that, require
+		// at least 1/8 global AND 1/4 local, never just a combined sum.
+		if (MajorDivisor * covered < s.nIndices &&
+		    (!local || MinorDivisor * covered < s.nIndices || MajorDivisor * grouped < s.nIndices))
 			return {};
-		if (LocalCoverageDivisor * grouped < s.nIndices)
+		if (MinorDivisor * grouped < s.nIndices)
 			local.reset();
 		return {std::move(list), std::move(local)};
 	}

@@ -580,10 +580,13 @@ an interrupted batch is recomputed there as well. Remove just
   leaf must have the same hit ID. VRAD keeps mixed leaves in
   their original order and never changes the CPU tree.
 
-  VRAD uses the groups only when they cover at least a quarter
-  of all list entries. Each primary ambient ray and each
-  transfer ray starts with an empty 64-bit mask. It skips a
-  group only if that ray has tested every triangle in it.
+  On their own these global groups must cover at least a
+  quarter of all list entries. Transfers can also qualify
+  with local groups, as described below.
+
+  Each primary ambient ray and each transfer ray starts
+  with an empty 64-bit mask. A ray skips a group only if
+  it has tested every triangle in it.
   Retesting a triangle cannot help: its distance is
   unchanged and only a closer hit wins. The leaf still counts
   as nonempty for the packet's stop test. Other rays sharing
@@ -607,16 +610,26 @@ an interrupted batch is recomputed there as well. Remove just
   group. It checks the middle normally even when it skips
   both the start and the end.
 
-  A context must qualify for global groups before it can
-  use local groups. A single leaf may have just a local
-  group. Local groups alone must cover at least one eighth
-  of all list entries.
+  Count entries in eligible groups across the whole tree,
+  not rays or distinct triangles. One leaf can have just
+  a local group. The thresholds are inclusive:
+
+  - At 25% global coverage or above, VRAD can use global groups
+    alone. It adds local groups for transfers if they
+    cover at least 12.5% of all entries.
+  - Below 25% global coverage, transfers need at least
+    12.5% global **and** 25% local to use either group.
+    Ambient rays still need 25% global coverage.
+
   Global groups use spare words in the branch index and
   up to 24 MiB of host scratch after VRAD frees the
   per-triangle boxes. For one transfer context, all local
   groups together need at most 8 MiB of host scratch and
-  8 MiB on the GPU. Without the extra memory VRAD can
-  still use global groups. No extra switch is needed.
+  8 MiB on the GPU. Without host space for pages, the
+  25% global requirement applies. If only the GPU page
+  allocation runs out of memory, VRAD keeps the selected
+  global groups and tests every local entry normally.
+  No extra switch is needed.
 
   Check VRAD's stderr or use `-verbose` with vbuild.
   Example lines from different stages of CUDA setup:
@@ -757,8 +770,8 @@ the end of the output and verifies the total packet count.
 A mismatch, missing DLL or failed trace returns a nonzero
 exit code.
 
-For a nonempty sky queue, look for `CUDA sky queue:` on
-stderr when the context is destroyed. On a successful run,
+If the sky context processed at least one batch, look for
+`CUDA sky queue:` on stderr at destruction. On success,
 the first number counts extra streams created. The next two
 count batches sent to those streams and all batches in the
 context, respectively. A positive extra batch count confirms
@@ -866,6 +879,8 @@ Host checks cover the 25% threshold, duplicate entries,
 overlapping lists and the contents of all three test leaves.
 
 `LocalLimits` checks the one-eighth and 32-reference thresholds.
+`LocalMajority` checks both coverage floors when local groups
+cover more entries and verifies that sky eligibility is unchanged.
 `LocalGroups` checks two pages with identical bit positions,
 a partially seen group, and leaves where the ray must still
 test the end or the middle after skipping the start. It
