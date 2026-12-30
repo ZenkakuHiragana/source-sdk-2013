@@ -2,7 +2,9 @@
 // No BSP, SDK libraries or CUDA headers required. See README.md.
 #include "module.h"
 #include "sky.h"
+#include <atomic>
 #include <cmath>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 
@@ -49,13 +51,13 @@ sky::Probe MakeProbe(int which)
 	return p;
 }
 
-bool Check(void *context, sky::Trace trace, int count)
+bool Check(void *context, sky::Trace trace, int count, int phase = 0)
 {
-	sky::Probe probes[sky::Chunk + 1];
-	unsigned char out[(sky::Chunk + 2) * sky::Directions];
+	sky::Probe probes[sky::MaxBatch];
+	unsigned char out[(sky::MaxBatch + 1) * sky::Directions];
 	std::memset(out, 0xff, sizeof(out));
 	for (int i = 0; i < count; ++i)
-		probes[i] = MakeProbe(i % Cases);
+		probes[i] = MakeProbe((i + phase) % Cases);
 	if (!trace(context, probes, count, out))
 	{
 		std::fprintf(stderr, "TraceSkyV2 failed for %d probes.\n", count);
@@ -75,7 +77,7 @@ bool Check(void *context, sky::Trace trace, int count)
 	{
 		for (int j = 0; j < sky::Directions; ++j)
 		{
-			const unsigned want = Expected[i % Cases][j % Axes];
+			const unsigned want = Expected[(i + phase) % Cases][j % Axes];
 			const unsigned got = out[i * sky::Directions + j];
 			if (got != want)
 			{
@@ -85,6 +87,43 @@ bool Check(void *context, sky::Trace trace, int count)
 			}
 		}
 	}
+	return true;
+}
+
+// Exercise both sides of the small-stream limit, interleaving
+// full calls with short tails. Check the results even on a device
+// that could reserve only one stream. No particular schedule is required.
+bool Concurrent(void *context, sky::Trace trace, unsigned long long &total)
+{
+	constexpr int Workers = 6, Rounds = 4;
+	const int sizes[] = {1, 7, 2, 8, 3, 6, 4, 5, 1, 7, sky::MaxBatch};
+	for (int n : sizes)
+		total += Workers * Rounds * n;
+
+	std::thread workers[Workers];
+	std::atomic<int> ready{0};
+	bool passed[Workers] = {};
+	for (int id = 0; id < Workers; ++id)
+	{
+		workers[id] = std::thread([&,id] {
+			++ready;
+			while (ready.load() < Workers)
+				std::this_thread::yield();
+			for (int r = 0; r < Rounds; ++r)
+			{
+				int phase = id + r;
+				for (int n : sizes)
+					if (!Check(context, trace, n, phase++))
+						return;
+			}
+			passed[id] = true;
+		});
+	}
+	for (auto &worker : workers)
+		worker.join();
+	for (bool ok : passed)
+		if (!ok)
+			return false;
 	return true;
 }
 
@@ -130,9 +169,18 @@ bool Run(HMODULE module)
 		}
 		total += count;
 	}
+	if (ok)
+		ok = Concurrent(context, trace, total);
 	sky::Stats stats = {};
-	if (!destroy(context, &stats) || !ok || !stats.batches || stats.packets != total)
+	const bool closed = destroy(context, &stats) != 0;
+	if (!ok)
 		return false;
+	if (!closed || !stats.batches || stats.packets != total)
+	{
+		std::fprintf(stderr, "Sky queue: %llu batches, %llu of %llu expected packets.\n",
+		             stats.batches, stats.packets, total);
+		return false;
+	}
 	std::printf("Sky contact passed: %llu packets, %llu masks.\n", total, total * sky::Directions);
 	return true;
 }

@@ -441,11 +441,32 @@ styles, cone, distance, normals and color. Static prop lighting and
 texture coverage do not use these face masks. The same
 `-no_sky_reuse` and strict sky controls apply.
 
-Sky, transfer and leaf workers use up to two CUDA streams per context.
-Each batch keeps its own upload and download buffers; four-ray groups
-and CPU accumulation order do not change. If the second stream runs
-out of memory at setup, the first remains usable. This does not relax
-the checks below.
+Sky, transfer and leaf workers use up to two regular CUDA
+streams per context. If the second stream runs out of memory
+at setup, the first remains usable. Each stream has separate
+upload and download buffers. The four-ray groups and CPU
+accumulation order do not change.
+
+Ambient sky can use up to four extra streams. VRAD tries
+to create them at setup, after uploading the scene, only
+if both regular streams have enlarged buffers (256 packets
+each). It skips this step if a regular stream is missing
+or the buffers fell back to 128 packets. If memory runs out
+while adding streams, VRAD keeps those already set up.
+Other errors at this step fail CUDA sky setup. Ordinary
+VRAD falls back to the CPU; strict sky checks fail.
+
+Together the four extra streams use up to 76,720 bytes
+of pinned host buffers and 76,720 bytes of device buffers.
+These totals exclude allocator and stream overhead.
+
+The first request in the queue gets the next free regular
+stream. If both are busy, a request of up to seven packets
+can use a free extra stream. Each such batch holds at most
+seven packets. No request jumps the queue or waits for more
+requests to arrive before launching on an eligible stream.
+Sun, local lights, transfers and vertex rays do not use these
+extra streams.
 
 ## Reusing patch transfers across -both
 
@@ -483,10 +504,11 @@ Different inputs, insufficient memory, an older launcher or a loaded
 `-cuda_transfers_check` mode always traces and checks both passes.
 
 On x64, each worker can now queue up to 128 whole transfer rows,
-flushing after 65,536 tests or a final overshooting row. Sky and
-transfer streams can combine multiple requests up to twice their
-individual limits. If the first enlarged buffer runs out of memory,
-the original limit is tried before abandoning CUDA.
+flushing after 65,536 tests or a final overshooting row.
+Regular sky and transfer streams can combine requests up to
+twice their individual limits. If the first enlarged buffer
+runs out of memory, the original limit is tried before
+abandoning CUDA.
 
 For local automatic transfers with CPU bounces, VRAD prints
 `Reflected light:` when it can reserve 16 bytes per patch. Each bounce
@@ -719,6 +741,8 @@ For a small sky contact test without a BSP, open an x64 MSVC developer
 prompt in `src\utils\hammer_cuda`. Set `BIN` to a writable test directory
 containing a copy of the built `hammer_cuda.dll`. A CUDA GPU is required.
 
+If the command wraps, copy it from the Markdown source.
+
 ```bat
 cl /nologo /std:c++17 /O2 /EHsc check_sky.cpp /Fo"%BIN%\check_sky.obj" /Fe:"%BIN%\check_sky.exe" && "%BIN%\check_sky.exe"
 ```
@@ -726,8 +750,20 @@ cl /nologo /std:c++17 /O2 /EHsc check_sky.cpp /Fo"%BIN%\check_sky.obj" /Fe:"%BIN
 This checks the SDK rule for a ray starting exactly on a triangle versus
 one representable float above or below it. It checks four-lane masks,
 including sky recursion and skipped directions, not GMod's choice of
-lightmap sample positions. A mismatch, missing DLL or failed trace
-returns a nonzero exit code.
+lightmap sample positions. Six callers also share one sky
+context, mixing requests of one to eight packets with
+requests at the 128-packet limit. The test checks every mask, guards
+the end of the output and verifies the total packet count.
+A mismatch, missing DLL or failed trace returns a nonzero
+exit code.
+
+For a nonempty sky queue, look for `CUDA sky queue:` on
+stderr when the context is destroyed. On a successful run,
+the first number counts extra streams created. The next two
+count batches sent to those streams and all batches in the
+context, respectively. A positive extra batch count confirms
+use. A zero count is possible even with four extra streams:
+the test does not force concurrent arrivals.
 
 In the same environment, test single-receiver shadows. This checks
 static prop exclusion, co-located endpoints, recursion through a sky

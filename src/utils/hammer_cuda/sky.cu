@@ -730,6 +730,7 @@ struct Lane
 	unsigned char *in = nullptr, *hostIn = nullptr;
 	unsigned char *out = nullptr, *hostOut = nullptr;
 	cudaStream_t stream = nullptr;
+	int limit = 0; // whole packets, fixed before publishing the context
 	bool busy = false;
 
 	cudaError_t init(int inputBytes, int outputBytes)
@@ -783,7 +784,15 @@ struct Context
 	// A lane can combine several calls. The public per-request limits
 	// are unchanged and a submission never splits an SSE packet.
 	int capacity = 2 * MaxBatch, inSize = sizeof(Probe), outSize = Directions;
-	Lane lanes[2];
+	// Tiny ambient batches often finish before a normal lane can
+	// combine enough queued work to cover its round-trip latency.
+	// Offer a few more concurrent launches, not a wait for more work.
+	static constexpr int Regular = 2;
+	static constexpr int Extra = 4;
+	static constexpr int Small = 7;
+	static_assert(Small < MaxBatch);
+	Lane lanes[Regular + Extra];
+	unsigned long long smallBatches = 0;
 	int slots = 0;
 
 	template<typename T, typename Src>
@@ -904,6 +913,8 @@ struct Context
 		if (cudaMemcpy(indices,list,size_t(s.nIndices)*sizeof(int),cudaMemcpyHostToDevice) != cudaSuccess ||
 		    cudaStreamSynchronize(nullptr) != cudaSuccess)
 			return false;
+		if (!vertices && !origins && !addSkyLanes())
+			return false;
 		if (!vertices)
 			std::fprintf(stderr,"CUDA triangle reuse: %s %s.\n", origins ? "transfers" : "ambient sky",
 			             mailbox ? "enabled" : "disabled");
@@ -950,8 +961,9 @@ struct Context
 	{
 		// A second in-flight batch can overlap a copy or CPU packing
 		// with a launch. The tree and sample directions remain read-only.
-		for (Lane &lane : lanes)
+		for (int i=0; i<Regular; ++i)
 		{
+			Lane &lane = lanes[i];
 			cudaError_t rc = lane.init(capacity*inSize,capacity*outSize);
 			// The larger coalescing buffer is optional. All legal calls
 			// still fit in one lane at the original per-request limit.
@@ -972,10 +984,36 @@ struct Context
 			}
 			if (points && lane.order.init(capacity, lane.stream) != cudaSuccess)
 				return false;
+			lane.limit = capacity;
 			++slots;
 		}
 		return true;
 	}
+
+	// Ambient only, after the scene and both normal lanes. Never take
+	// space for extra streams if we already fell back to smaller buffers.
+	bool addSkyLanes()
+	{
+		if (slots != Regular || capacity < 2 * MaxBatch)
+			return true;
+		while (slots < Regular + Extra)
+		{
+			Lane &lane = lanes[slots];
+			cudaError_t rc = lane.init(Small*inSize,Small*outSize);
+			if (rc == cudaErrorMemoryAllocation)
+			{
+				cudaGetLastError();
+				lane.release();
+				break;
+			}
+			if (rc != cudaSuccess)
+				return false;
+			lane.limit = Small;
+			++slots;
+		}
+		return true;
+	}
+
 	~Context()
 	{
 		for (Lane &lane : lanes)
@@ -1042,10 +1080,12 @@ struct Context
 		    && cudaStreamSynchronize(lane.stream)==cudaSuccess;
 	}
 
-	Lane *available()
+	// Prefer the normal lanes for coalescing. Only the FIFO head
+	// can claim a lane: a later small call never bypasses a large one.
+	Lane *available(int count)
 	{
 		for (int i=0; i<slots; ++i)
-			if (!lanes[i].busy)
+			if (!lanes[i].busy && count <= lanes[i].limit)
 				return &lanes[i];
 		return nullptr;
 	}
@@ -1065,24 +1105,24 @@ struct Context
 		else head = &r;
 		tail = &r;
 		Lane *lane = nullptr;
-		while (!r.done && (head != &r || !(lane = available())))
+		while (!r.done && (head != &r || !(lane = available(r.count))))
 			SleepConditionVariableSRW(&r.ready,&lock,INFINITE,0);
 		if (!r.done)
 		{
 			lane->busy = true;
 			int n=0;
 			Request *last = nullptr;
-			while (head && n+head->count<=capacity)
+			while (head && n+head->count<=lane->limit)
 			{
 				n+=head->count;
 				last=head;
 				head=head->next;
 			}
-			// The exports reject requests larger than the lane, so this
-			// prefix always contains at least the head request.
+			// available() required room for the entire first request.
+			// The exports cap every request at a normal lane's limit.
 			last->next = nullptr;
 			if (!head) tail=nullptr;
-			else if (available()) WakeConditionVariable(&head->ready);
+			else if (available(head->count)) WakeConditionVariable(&head->ready);
 			ReleaseSRWLockExclusive(&lock);
 
 			int i=0;
@@ -1103,6 +1143,8 @@ struct Context
 			}
 			AcquireSRWLockExclusive(&lock);
 			lane->busy = false;
+			if (lane->limit == Small)
+				++smallBatches;
 			++stats.batches;
 			stats.packets += n;
 			if (!ok)
@@ -1148,6 +1190,10 @@ extern "C" __declspec(dllexport) int DestroySkyV1(void *handle, sky::Stats *stat
 {
 	auto *c = static_cast<sky::Context *>(handle);
 	*stats=c->stats;
+	if (!c->direct && !c->vertices && !c->points && stats->batches)
+		std::fprintf(stderr,"CUDA sky queue: %d extra streams; %llu of %llu batches on extra streams.\n",
+		             c->slots > sky::Context::Regular ? c->slots - sky::Context::Regular : 0,
+		             c->smallBatches,stats->batches);
 	bool ok=!c->failed;
 	delete c;
 	return ok;
