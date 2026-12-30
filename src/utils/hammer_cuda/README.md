@@ -544,7 +544,7 @@ an interrupted batch is recomputed there as well. Remove just
   in the original order. Sun, point and spot lights, transfer construction,
   leaf ambient lighting and static props are not accelerated by this option.
 
-  **Repeated triangles (ambient sky and transfers).** A long
+  **Global groups (ambient sky and transfers).** A long
   triangle can appear in thousands of leaves. To avoid
   retesting it, VRAD can track up to 64 triangles that
   appear more than once. This requires at least 64 triangles
@@ -567,23 +567,49 @@ an interrupted batch is recomputed there as well. Remove just
   as nonempty for the packet's stop test. Other rays sharing
   the lists still test them without the mask.
 
-  The groups use spare words in the branch index. After
-  freeing the per-triangle boxes, VRAD needs up to 24 MiB
-  of host scratch to form the groups. If allocation fails,
-  VRAD keeps the original lists. No extra switch is needed.
+  **Local transfer groups.** A transfer ray can
+  also remember one page of up to 32 other triangles. Each
+  page has a number. On changing pages, the ray forgets the
+  previous page: bit 5 on two pages means two different
+  triangles. The global 64 bits stay valid throughout.
+
+  VRAD assigns pages to triangles outside the global set
+  that appear at least 32 times. A leaf can put a group
+  from one page at the **start** of its list. The group
+  needs at least two distinct entries. A repeated index
+  on the chosen page or in the global set rules out the
+  local group, as does a mix of hit IDs in that leaf.
+
+  The ray skips the local group only if its current page
+  mask records every member. Otherwise it tests the whole
+  group. It checks the middle normally even when it skips
+  both the start and the end.
+
+  A context must qualify for global groups before it can
+  use local groups. A single leaf may have just a local
+  group. Local groups alone must cover at least one eighth
+  of all list entries.
+  Global groups use spare words in the branch index and
+  up to 24 MiB of host scratch after VRAD frees the
+  per-triangle boxes. For one transfer context, all local
+  groups together need at most 8 MiB of host scratch and
+  8 MiB on the GPU. Without the extra memory VRAD can
+  still use global groups. No extra switch is needed.
 
   Check VRAD's stderr or use `-verbose` with vbuild.
-  The CUDA DLL reports its choice at setup, for example:
+  Example lines from different stages of CUDA setup:
 
   ```text
   CUDA triangle reuse: ambient sky enabled.
   CUDA triangle reuse: transfers enabled.
+  CUDA local transfer groups: enabled.
   ```
 
   These lines do not go through VRAD's map log. They do not
-  count skipped tests. A context without groups reports
-  `disabled`, whether the scene is ineligible or there was
-  too little memory for the optional data.
+  count skipped tests. The first two lines report global
+  groups. The third reports local groups. Each line can
+  say `disabled`; it does not distinguish an ineligible
+  scene from insufficient memory for the optional data.
 
   **Ambient branch index.** Only the first ambient trace
   uses this index to skip pending subtrees. It covers whole
@@ -620,15 +646,19 @@ an interrupted batch is recomputed there as well. Remove just
   transfer branch index covers whole triangles, including
   parts outside a leaf. Blocked rays still vote in every
   visited branch. As with ambient sky, a ray can skip groups
-  of repeated triangles (see **Repeated triangles** above).
+  of repeated triangles. Transfers can also skip local
+  groups (see **Local transfer groups** above).
 
-  Each transfer context owns a branch index: 32 bytes per
-  node on the GPU (up to 32 MiB). During setup the host
-  needs that amount plus the larger of two scratch buffers:
+  Per transfer context, the optional GPU branch index uses
+  32 bytes per node. Local groups can add 8 bytes per node.
+  Together these arrays use at most 40 MiB on the GPU.
+
+  During setup, the host holds the branch index (up to
+  32 MiB) plus the larger of two scratch requirements:
   32 bytes per triangle for bounds, or 8 bytes per triangle
-  plus 4 bytes per list entry for grouping. The combined
-  peak for the branch index and scratch is at most 64 MiB
-  per context. Oversized trees or lists, endpoints outside
+  plus 4 bytes per list entry and up to 8 bytes per node
+  for grouping. This totals at most 64 MiB on the host.
+  Oversized trees or lists, endpoints outside
   ±32768 on any axis and insufficient memory for the branch
   index leave the ordinary GPU walk in place.
   If branch index upload or synchronization fails, VRAD warns
@@ -765,12 +795,13 @@ cl /nologo /std:c++17 /O2 /EHsc check_segments.cpp /Fo"%BIN%\check_segments.obj"
 "%BIN%\check_segments.exe"
 ```
 
-Use the same prompt and BIN to run `check_packets.exe`. This synthetic
-tree combines 24 successful stack pushes, overflow on the next push,
-a hit in a leaf visited only by a neighboring ray, early exits and sky
-recursion. It checks both direct queues, mixed signs, zero length,
-variable sun offsets, partial warps and the output limit.
-A second tree checks a packet that needs blockers in different leaves.
+Use the same prompt and BIN to run `check_packets.exe`. This
+synthetic tree combines 24 successful stack pushes, overflow
+on the next push, a hit in a leaf visited only by a
+neighboring ray, early exits and sky recursion. It checks
+both direct queues, mixed signs, zero length, variable sun
+offsets, partial warps and the output limit. A second tree
+checks a packet that needs blockers in different leaves.
 In `PendingSegments`, a short ray hits a plane past its end.
 A longer ray, already blocked, leads the group to a leaf
 containing a closer triangle that blocks the short ray.
@@ -797,21 +828,35 @@ untracked triangle in `Prefix` or triangle 63 in `Partial`.
 
 Host checks cover the 25% threshold, duplicate entries,
 overlapping lists and the contents of all three test leaves.
-These tests check masks, not the number of branches skipped.
-A shallow tree also tests all 16 transfer masks in mixed directions
-at 32,767, 32,768, 32,769 and 65,536 packets. This verifies the returned
-masks in either order, not the availability of sort scratch.
+
+`LocalLimits` checks the one-eighth and 32-reference thresholds.
+`LocalGroups` checks two pages with identical bit positions,
+a partially seen group, and leaves where the ray must still
+test the end or the middle after skipping the start. It
+also checks that a mixed hit ID, a repeated global index
+or a repeated index on the chosen page rules out a local
+group. The packet checks compare result masks; they do
+not count skipped triangles.
+
+A shallow tree also tests all 16 transfer masks in mixed
+directions at 32,767, 32,768, 32,769 and 65,536 packets.
+This verifies the returned masks in either order, not the
+availability of sort scratch.
+
+Copy each command from the Markdown source if the terminal
+wraps long lines.
 
 ```bat
 cl /nologo /std:c++17 /O2 /EHsc check_packets.cpp /Fo"%BIN%\check_packets.obj" /Fe:"%BIN%\check_packets.exe" && "%BIN%\check_packets.exe"
 ```
 
-Repeat on a tree that fits exactly 24 levels as well as the one
-that requires a retry at 25. Leaf lengths 0, 1, 2, 3, 17 and 65 test
-the first and last index; equal-distance sky and wall hits check that
-the first hit still wins. The ordinary run checks results, not unused
-reads beyond a leaf. Use both tools below on the same executable to
-check device accesses and warp synchronization (CUDA Toolkit on PATH).
+The test uses trees that require 24 and 25 stack entries.
+The latter must request a retry. Leaf lengths 0, 1, 2, 3, 17
+and 65 test the first and last index; equal-distance sky and
+wall hits check that the first hit still wins. The ordinary
+run checks results, not unused reads beyond a leaf. Use both
+tools below on the same executable to check device accesses
+and warp synchronization (CUDA Toolkit on PATH).
 
 ```bat
 compute-sanitizer --tool memcheck --error-exitcode 31 "%BIN%\check_packets.exe"
@@ -826,19 +871,23 @@ memory for the optional data, expect these totals:
 
 - 65 `segments<false,false>`
 - 93 `segments<true,false>`
-- 2 `segments<true,true>`
+- 6 `segments<true,true>`
 - 8 `visibility<false,false,false,false>`
 - 16 `visibility<false,true,false,false>`
 - 4 `visibility<false,true,false,true>`
 - 1 `visibility<false,true,true,false>`
 - 66 `visibility<true,false,false,false>`
 
-The last template argument turns on triangle reuse. All
-six launches with that argument set to `true` come from
-`Mailboxes`: four sky launches and two transfer launches.
-Both depth tests use the same sunlight kernel (66 launches
-in total). Counts include the other synthetic trees too,
-not just the two depth tests.
+The last template argument turns on global groups.
+`Mailboxes` accounts for four sky and two transfer launches
+with that argument set to `true`. `LocalGroups` adds four
+transfer launches. Both depth tests use the same sunlight
+kernel (66 launches in total).
+
+The launch counts alone cannot confirm local groups.
+With enough memory, check stderr for exactly four lines
+saying `CUDA local transfer groups: enabled.` in the same
+run. A mask test can pass even if VRAD tests every triangle.
 
 The following checks both LDR and HDR in a new directory. Add
 `--final-sky` to check sky visibility too on a map with ambient sky light.

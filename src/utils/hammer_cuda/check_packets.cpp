@@ -639,21 +639,21 @@ bool MailboxLimits()
 	s.triangles = triangles; s.nTriangles = 64;
 	s.indices = ids; s.nIndices = 256;
 	SegmentBox boxes[3] = {};
-	auto list = TriangleMailbox::prepare(s,boxes);
+	auto list = TriangleMailbox::prepare(s,boxes,false).indices;
 	if (!list || boxes[2].mailLow || boxes[2].mailHigh || !std::equal(ids,ids+256,list.get()))
 		return MailFailure("coverage","expected original lists at exactly 25%, duplicate leaf unmarked");
 	++s.nIndices;
 	++nodes[2].count;
-	if (TriangleMailbox::prepare(s,boxes))
+	if (TriangleMailbox::prepare(s,boxes,false).indices)
 		return MailFailure("coverage","selected below 25%");
 	--s.nIndices;
 	--nodes[2].count;
 	s.nTriangles = 63;
-	if (TriangleMailbox::prepare(s,boxes))
+	if (TriangleMailbox::prepare(s,boxes,false).indices)
 		return MailFailure("coverage","selected with fewer than 64 triangles");
 	s.nTriangles = 64;
 	nodes[1].children = (31 << 2) | 3;
-	return !TriangleMailbox::prepare(s,boxes) || MailFailure("coverage","accepted overlapping leaf lists");
+	return !TriangleMailbox::prepare(s,boxes,false).indices || MailFailure("coverage","accepted overlapping leaf lists");
 }
 
 bool MailboxSegments(HMODULE dll, const SkyAPI &api, const Scene &scene, const char *name)
@@ -680,11 +680,176 @@ bool MailboxSegments(HMODULE dll, const SkyAPI &api, const Scene &scene, const c
 	return false;
 }
 
+// With 32 occurrences each, the first 64 indices win the global
+// tie. Ten more qualify for local groups: exactly 10/80 entries.
+bool LocalLimits()
+{
+	Node leaves[32] = {};
+	Triangle triangles[267] = {};
+	int ids[2561];
+	int next = 74;
+	for (int i = 0; i < 32; ++i)
+	{
+		leaves[i].children = ((80*i) << 2) | 3;
+		leaves[i].count = 80;
+		for (int j = 0; j < 80; ++j)
+			ids[80*i+j] = j < 74 ? j : next++;
+	}
+	Scene scene = {};
+	scene.nodes = leaves; scene.nNodes = 32;
+	scene.triangles = triangles; scene.nTriangles = 267;
+	scene.indices = ids; scene.nIndices = 2560;
+	auto check = [&](bool expected) {
+		SegmentBox boxes[32] = {};
+		auto groups = TriangleMailbox::prepare(scene,boxes,true);
+		return groups.indices && bool(groups.pages) == expected;
+	};
+	if (!check(true))
+		return MailFailure("local coverage","rejected exactly one eighth");
+	ids[scene.nIndices++] = next;
+	++leaves[31].count;
+	if (!check(false))
+		return MailFailure("local coverage","selected below one eighth");
+	--leaves[31].count;
+	--scene.nIndices;
+	// Enough potential entries, but one mixed leaf disqualifies
+	// ten of them. Only the final coverage test can reject this.
+	triangles[74].id = 1;
+	if (!check(false))
+		return MailFailure("local coverage","included a mixed leaf");
+	triangles[74].id = 0;
+
+	// Keep ten eligible triangles independent of index 73. It now
+	// occurs 31 times: it must not add an eleventh bit in leaf 1.
+	for (int i = 0; i < 32; ++i)
+		ids[80*i+74] = 74;
+	ids[73] = next;
+	SegmentBox boxes[32] = {};
+	auto groups = TriangleMailbox::prepare(scene,boxes,true);
+	if (!groups.pages)
+		return MailFailure("local references","missing pages at ten eligible entries");
+	if (groups.pages[1].bits == 0x3ffu)
+		return true;
+	std::fprintf(stderr,"Mailbox local references: expected 000003ff, got %08x.\n",groups.pages[1].bits);
+	return false;
+}
+
+// Only the first two leaves are reachable by the test segments.
+// The far subtree establishes two local pages as well as all 64
+// global slots. Each pad uses 64 global and 32 local triangles.
+bool LocalGroups(HMODULE dll, const SkyAPI &api)
+{
+	Node nodes[131] = {};
+	nodes[0].children = 1 << 2;
+	nodes[0].split = 40;
+	nodes[1].children = 3 << 2;
+	nodes[1].split = 10;
+	for (int i = 0; i < 63; ++i)
+	{
+		Node &branch = nodes[i ? i+4 : 2];
+		branch.children = (2*i + 5) << 2;
+		branch.split = 50;
+	}
+
+	enum Case { Switch, Partial, Advance, Both, Duplicate, GlobalDuplicate, Mixed };
+	for (Case test : {Switch, Partial, Advance, Both, Duplicate, GlobalDuplicate, Mixed})
+	{
+		const char *names[] = {"page", "local partial", "advance", "both ends",
+		                       "duplicate", "global duplicate", "mixed"};
+		const char *name = names[test];
+		std::vector<int> ids;
+		auto leaf = [&](int i, const std::vector<int> &indices) {
+			nodes[i].children = (int(ids.size()) << 2) | 3;
+			nodes[i].count = int(indices.size());
+			ids.insert(ids.end(), indices.begin(), indices.end());
+		};
+		leaf(3,{0,1,2,64,95});
+		// A single triangle blocks at x=20. In Advance it is in
+		// the unseen suffix. In Both only the middle must remain.
+		int blocker = 96;
+		switch (test)
+		{
+		case Switch:    leaf(4,{0,1,2,96,127}); break;
+		case Partial:   leaf(4,{0,1,2,65,95}); blocker = 65; break;
+		case Advance:   leaf(4,{3,4,5,64,95}); blocker = 5; break;
+		case Both:      leaf(4,{0,1,2,128,64,95}); blocker = 128; break;
+		case Duplicate: leaf(4,{64,64,95,0,1,2}); break;
+		case GlobalDuplicate: leaf(4,{64,95,0,0,1,2}); break;
+		case Mixed:     leaf(4,{64,128,95}); break;
+		}
+		for (int j = 0; j < 64; ++j)
+		{
+			std::vector<int> pad;
+			for (int i = 0; i < 64; ++i)
+				pad.push_back(i);
+			for (int i = 31; i >= 0; --i)
+				pad.push_back(64 + (j%2)*32 + i);
+			leaf(67+j,pad);
+		}
+		Triangle triangles[129];
+		for (auto &t : triangles)
+			t = {{1,0,0}, 60, 8, {.01f,0,.25f,0,.25f,.25f}, 1,2,0,0};
+		triangles[blocker].dist = 20;
+		if (test == Mixed)
+			triangles[128].id = 7;
+		// After skipping two entries in Advance, failing to shorten
+		// the scan would reach index 94 in the next, unreachable leaf.
+		if (test == Advance)
+			triangles[94].dist = 6;
+		Scene scene = {{-2,-2,-2},{65,64,2},0,0,0,nullptr,131,int(ids.size()),129,nodes,ids.data(),triangles};
+		SegmentBox boxes[131] = {};
+		// The ambient path may still build global tails, but no pages.
+		SegmentBox ambient[131] = {};
+		auto skyOnly = TriangleMailbox::prepare(scene,ambient,false);
+		if (!skyOnly.indices || skyOnly.pages)
+			return MailFailure(name,"unexpected ambient plan");
+		auto groups = TriangleMailbox::prepare(scene,boxes,true);
+		if (!groups.indices || !groups.pages)
+			return MailFailure(name,"missing transfer index");
+		auto a = groups.pages[3], b = groups.pages[4];
+		if (a.bits != 0x80000001u || !a.tag)
+			return MailFailure(name,"missing first page or bit 31");
+		const int *second = groups.indices.get() + (nodes[4].children >> 2);
+		if (test == Duplicate || test == GlobalDuplicate || test == Mixed)
+		{
+			// A duplicate global index invalidates both groups. A
+			// duplicate local index leaves a disjoint global tail valid.
+			if (b.bits || b.tag || boxes[4].mailHigh || (boxes[4].mailLow != 0) != (test == Duplicate))
+			{
+				std::fprintf(stderr,"Mailbox %s: page %u/%08x, tail %08x:%08x.\n",
+				             name,b.tag,b.bits,boxes[4].mailHigh,boxes[4].mailLow);
+				return false;
+			}
+			if (!std::equal(ids.begin()+5,ids.begin()+5+nodes[4].count,second))
+				return MailFailure(name,"unexpected index order");
+			continue;
+		}
+		if (b.bits != (test == Partial ? 0x80000002u : a.bits) || !b.tag ||
+		    (a.tag != b.tag) != (test == Switch) || second[0] < 64 || second[1] < 64 ||
+		    !boxes[3].mailLow || !boxes[4].mailLow ||
+		    !std::is_permutation(ids.begin()+5,ids.begin()+5+nodes[4].count,second))
+		{
+			std::fprintf(stderr,"Mailbox %s: pages %u/%08x %u/%08x, tails %08x %08x, first %d %d.\n",
+			             name,a.tag,a.bits,b.tag,b.bits,boxes[3].mailLow,boxes[4].mailLow,second[0],second[1]);
+			return MailFailure(name,"page, mask or permutation");
+		}
+		if (test == Advance && second[nodes[4].count+1] != 94)
+		{
+			std::fprintf(stderr,"Mailbox %s: expected overrun control 94, got %d.\n",
+			             name,second[nodes[4].count+1]);
+			return false;
+		}
+		if (!MailboxSegments(dll,api,scene,name))
+			return false;
+	}
+	return true;
+}
+
 // The wall at x=5 in the last leaf exposes a missing stop at the
 // second leaf. Only the first two leaves can have a marked suffix.
 bool Mailboxes(HMODULE dll, const SkyAPI &api)
 {
-	if (!MailboxLimits())
+	if (!MailboxLimits() || !LocalLimits())
 		return false;
 	enum Case { Stop, Prefix, Tie, Partial };
 	for (Case test : {Stop,Prefix,Tie,Partial})
@@ -730,7 +895,7 @@ bool Mailboxes(HMODULE dll, const SkyAPI &api)
 		Scene scene = {{-2,-2,-2},{65,64,2},64,.001f,8,dirs,5,used,66,nodes,indices,triangles};
 
 		SegmentBox boxes[5] = {};
-		auto order = TriangleMailbox::prepare(scene,boxes);
+		auto order = TriangleMailbox::prepare(scene,boxes,false).indices;
 		if (!order)
 			return MailFailure(name,"missing host index");
 		for (int node : {3,4,2})
@@ -987,7 +1152,7 @@ int main()
 	if (!ok)
 		std::fprintf(stderr,"Leaf order test failed.\n");
 	else
-		ok = ParkedSky(api) && PendingSky(api) && Mailboxes(dll,api) && Ceiling(api) && PendingSegments(dll,api.destroy);
+		ok = ParkedSky(api) && PendingSky(api) && Mailboxes(dll,api) && LocalGroups(dll,api) && Ceiling(api) && PendingSegments(dll,api.destroy);
 	FreeLibrary(dll);
 	if (!ok)
 		return 1;
@@ -999,6 +1164,7 @@ int main()
 	std::puts("Stopped sky packets stayed at their last leaf: primary and recursive masks passed.");
 	std::puts("Pending sky passed: stop, empty leaf, resume and nearer sky.");
 	std::puts("Mailbox passed: stop, partial mask, bit 63, cold prefix, tie, duplicates and overlap.");
+	std::puts("Local groups passed: page switch, bit 31, partial, both ends, duplicate and mixed ID.");
 	std::puts("Sky ceiling passed: clear, edge, unvisited leaf and nearer wall.");
 	return 0;
 }

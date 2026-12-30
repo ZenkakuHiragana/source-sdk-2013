@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <memory>
 #include <new>
+#include <utility>
 
 namespace sky
 {
@@ -19,17 +20,120 @@ struct TriangleMailbox
 	static constexpr int CoverageDivisor = 4;
 	using Mask = unsigned long long;
 
+	// A second, local group goes at the front. Each page numbers
+	// up to 32 other triangle indices. Page is the entry for ONE
+	// node: the page number (tag) and this leaf's subset (bits).
+	// Tag zero means no group. The array is indexed by node, not tag.
+	struct Page
+	{
+		unsigned bits, tag;
+	};
+	static constexpr int PageSize = 32;
+	static constexpr int MinLocal = 2;
+	static constexpr int MinReferences = 32;
+	static constexpr int LocalCoverageDivisor = 8;
+
+	std::unique_ptr<int[]> indices;
+	std::unique_ptr<Page[]> pages;
+
+private:
+	// Convert frequencies to ranks in place. The old sort workspace
+	// becomes the per-page counts for prefix() when pages are present.
+	static std::unique_ptr<Page[]> assignRanks(const Scene &s, int slots, bool transfers,
+	                                           int *rank, int *order)
+	{
+		// Exclude the global set before counting local candidates.
+		// Final ranks: negative = untracked, [0,Slots) = global,
+		// higher = local (page number, slot) via quotient and remainder.
+		for (int i = 0; i < slots; ++i)
+			rank[order[i]] = 0;
+		constexpr int Candidate = -2;
+		int potential = 0, candidates = 0;
+		for (int i = 0; i < s.nTriangles; ++i)
+		{
+			if (transfers && rank[i] >= MinReferences)
+			{
+				++candidates;
+				potential += rank[i];
+				rank[i] = Candidate;
+			}
+			else
+				rank[i] = -1;
+		}
+		for (int i = 0; i < slots; ++i)
+			rank[order[i]] = i;
+
+		// Even perfect grouping must meet the local cost threshold.
+		if (candidates < MinLocal || LocalCoverageDivisor * potential < s.nIndices)
+			return {};
+		std::unique_ptr<Page[]> local(new(std::nothrow) Page[s.nNodes]());
+		if (!local)
+			return {};
+		// Prefer triangles listed together. Group by last occurrence
+		// (a locality hint, not a constraint on the ray's traversal).
+		int next = Slots;
+		for (int j = s.nIndices - 1; j >= 0; --j)
+		{
+			int &bit = rank[s.indices[j]];
+			if (bit == Candidate)
+				bit = next++;
+		}
+		// Reuse the sort workspace. Ranks are unique and below
+		// nTriangles: local candidates imply all 64 slots filled.
+		std::fill_n(order, s.nTriangles, 0);
+		return local;
+	}
+
+	// Scratch counts start and end at zero. A tie goes to the
+	// first page to reach the winning count. Ignore the global bits.
+	static Page prefix(const int *src, int n, const int *rank, int *counts, int &length)
+	{
+		int best = 0, page = -1;
+		for (int j = 0; j < n; ++j)
+		{
+			int bit = rank[src[j]];
+			if (bit >= Slots && ++counts[bit / PageSize] > best)
+			{
+				page = bit / PageSize;
+				best = counts[page];
+			}
+		}
+		unsigned bits = 0;
+		bool duplicate = false;
+		for (int j = 0; j < n; ++j)
+		{
+			int bit = rank[src[j]];
+			if (bit < Slots)
+				continue;
+			counts[bit / PageSize] = 0;
+			if (bit / PageSize == page)
+			{
+				unsigned flag = 1u << (bit % PageSize);
+				duplicate |= (bits & flag) != 0;
+				bits |= flag;
+			}
+		}
+		// Never use popcount as a list length if an index repeats.
+		if (best < MinLocal || duplicate)
+			return {};
+		length = best;
+		return {bits, unsigned(page)};
+	}
+
+public:
 	// Called after SegmentBox::build. The two spare words in a leaf's box
 	// describe a suffix of its index list, one bit per distinct triangle.
-	// Only a returned list enables those words. Allocation failure, sparse
-	// coverage or non-disjoint lists keep the original indices and kernel.
-	static std::unique_ptr<int[]> prepare(const Scene &s, SegmentBox *boxes)
+	// Only a returned list enables those words. Each optional prefix
+	// is disjoint from the suffix. Without pages the kernel tests
+	// every prefix entry, even if the list was already reordered.
+	static TriangleMailbox prepare(const Scene &s, SegmentBox *boxes, bool transfers)
 	{
 		if (!SegmentBox::fits(s) || s.nTriangles < Slots || s.nIndices <= s.nTriangles)
 			return {};
 
 		// Host scratch: two ints per triangle and one per index, at most
-		// 24 MiB under the existing box budget. No per-ray allocation.
+		// 24 MiB under the box budget, plus up to 8 MiB for optional
+		// transfer pages. No per-ray allocation.
 		std::unique_ptr<int[]> frequency(new(std::nothrow) int[s.nTriangles]());
 		std::unique_ptr<int[]> order(new(std::nothrow) int[s.nTriangles]);
 		if (!frequency || !order)
@@ -54,16 +158,15 @@ struct TriangleMailbox
 			refs += frequency[order[slots++]];
 		if (CoverageDivisor * refs < s.nIndices)
 			return {};
-		int *rank = frequency.get();
-		std::fill_n(rank, s.nTriangles, -1);
-		for (int i = 0; i < slots; ++i)
-			rank[order[i]] = i;
-
 		std::unique_ptr<int[]> list(new(std::nothrow) int[s.nIndices]);
 		if (!list)
 			return {};
+		int *rank = frequency.get();
+		// After this call order no longer holds the sorted indices.
+		// If local is non-null, prefix() can use order as zeroed scratch.
+		auto local = assignRanks(s, slots, transfers, rank, order.get());
 		std::fill_n(list.get(), s.nIndices, -1);
-		int covered = 0;
+		int covered = 0, grouped = 0;
 		for (int i = 0; i < s.nNodes; ++i)
 		{
 			const Node &node = s.nodes[i];
@@ -83,7 +186,7 @@ struct TriangleMailbox
 					return {}; // Another leaf already owns this range.
 				canGroup &= s.triangles[src[j]].id == s.triangles[src[0]].id;
 				int bit = rank[src[j]];
-				if (bit >= 0)
+				if (bit >= 0 && bit < Slots)
 				{
 					Mask tag = Mask(1) << bit;
 					if (bits & tag)
@@ -94,23 +197,47 @@ struct TriangleMailbox
 			}
 			// Only the nearest distance and ID leave a leaf. Equal IDs
 			// make even an exact distance tie independent of list order.
+			int head = 0;
+			Page page = {};
+			if (local && canGroup && n >= MinLocal)
+				page = prefix(src, n, rank, order.get(), head);
 			if (!canGroup || tail < MinRun)
+				tail = 0;
+			if (!head && !tail)
 			{
 				std::copy_n(src, n, dst);
 				continue;
 			}
-			int front = 0, back = n - tail;
+			int front = 0, middle = head, back = n - tail;
 			for (int j = 0; j < n; ++j)
-				dst[rank[src[j]] < 0 ? front++ : back++] = src[j];
-			boxes[i].mailLow = unsigned(bits);
-			boxes[i].mailHigh = unsigned(bits >> 32);
-			covered += tail;
+			{
+				int bit = rank[src[j]];
+				if (head && bit >= Slots && unsigned(bit / PageSize) == page.tag)
+					dst[front++] = src[j];
+				else if (tail && bit >= 0 && bit < Slots)
+					dst[back++] = src[j];
+				else
+					dst[middle++] = src[j];
+			}
+			if (head)
+			{
+				local[i] = page;
+				grouped += head;
+			}
+			if (tail)
+			{
+				boxes[i].mailLow = unsigned(bits);
+				boxes[i].mailHigh = unsigned(bits >> 32);
+				covered += tail;
+			}
 		}
 		// This is a cost gate, not a validity condition. Count only the
 		// references we could actually put in skippable suffixes.
 		if (CoverageDivisor * covered < s.nIndices)
 			return {};
-		return list;
+		if (LocalCoverageDivisor * grouped < s.nIndices)
+			local.reset();
+		return {std::move(list), std::move(local)};
 	}
 };
 } // namespace sky

@@ -269,7 +269,8 @@ __device__ inline bool mayBlock(const float4 *bounds, int node, Vec start, Vec i
 
 template<bool Vertex=false, bool Segment=false, bool Bounded=false, bool Ceiling=false, bool Mailbox=false>
 __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec start, Vec dir,
-                           float length, int signs, int allowFlags, int skip=-1, const float4 *bounds=nullptr)
+                           float length, int signs, int allowFlags, int skip=-1, const float4 *bounds=nullptr,
+                           const uint2 *pages=nullptr)
 {
 	Vec inv = {reciprocal(dir.x,s.math), reciprocal(dir.y,s.math), reciprocal(dir.z,s.math)};
 	float lo = 0, hi = length;
@@ -300,6 +301,7 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 	// mailbox. Each ray starts with an empty mask.
 	static_assert(!Mailbox || (Bounded && !Vertex));
 	[[maybe_unused]] TriangleMailbox::Mask seen = 0;
+	[[maybe_unused]] unsigned page = 0, local = 0;
 	Pending stack[Depth];
 	int top = 0, current = 0, hit = -1;
 	float closest = 1.e23f;
@@ -357,6 +359,24 @@ __device__ inline int walk(const Data &s, unsigned wave, unsigned mask, Vec star
 				if (!(bits & ~seen))
 					count -= __popcll(bits);
 				seen |= bits;
+			}
+			if (Segment && pages && count >= TriangleMailbox::MinLocal)
+			{
+				// The prefix and suffix are disjoint. Bits from a
+				// different page never count, even at the same slot.
+				uint2 group = __ldg(pages + current);
+				unsigned known = page == group.y ? local : 0;
+				if (group.x)
+				{
+					if (!(group.x & ~known))
+					{
+						int skipCount = __popc(group.x);
+						left += skipCount;
+						count -= skipCount;
+					}
+					page = group.y;
+					local = group.x | known;
+				}
 			}
 		}
 		if (Bounded && Segment)
@@ -554,7 +574,8 @@ __global__ void vertexVisibility(Data s, const VertexRay *rays, int count, unsig
 // particular, hitting a sky triangle does *not* pass a transfer ray.
 template<bool Bounded, bool Mailbox=false>
 __global__ void segments(Data s, const Vec *points, const SegmentPacket *packets,
-                         int count, unsigned char *output, const int *order, const float4 *bounds)
+                         int count, unsigned char *output, const int *order, const float4 *bounds,
+                         const uint2 *pages=nullptr)
 {
 	int i = blockIdx.x*blockDim.x + threadIdx.x;
 	int j = i >> 2;
@@ -581,7 +602,7 @@ __global__ void segments(Data s, const Vec *points, const SegmentPacket *packets
 		Vec dir = mul(delta,reciprocal(length,s.math));
 		bool invalidDir = invalid(dir.x) || invalid(dir.y) || invalid(dir.z);
 		if (keepPacket<false>(wave, !__any_sync(mask, invalidDir)))
-			result = walk<false,true,Bounded,false,Mailbox>(s,wave,mask,start,dir,length,signs,0,-1,bounds);
+			result = walk<false,true,Bounded,false,Mailbox>(s,wave,mask,start,dir,length,signs,0,-1,bounds,pages);
 	}
 	unsigned bits = __ballot_sync(mask,result != 0);
 	if ((i & 3)==0)
@@ -758,6 +779,7 @@ struct Context
 	const Solar *disc = nullptr;
 	const Vec *points = nullptr;
 	float4 *bounds = nullptr;
+	uint2 *pages = nullptr;
 	// A lane can combine several calls. The public per-request limits
 	// are unchanged and a submission never splits an SSE packet.
 	int capacity = 2 * MaxBatch, inSize = sizeof(Probe), outSize = Directions;
@@ -774,8 +796,26 @@ struct Context
 		dst = p;
 		return cudaMemcpy(p,src,size_t(count)*sizeof(T),cudaMemcpyHostToDevice)==cudaSuccess;
 	}
-	// Optional branch boxes and corresponding leaf lists. A null output
-	// list keeps the original order. Allocate only after required buffers.
+	bool uploadPages(const TriangleMailbox::Page *src, int n)
+	{
+		static_assert(sizeof(TriangleMailbox::Page) == sizeof(uint2) &&
+		              offsetof(TriangleMailbox::Page,tag) == offsetof(uint2,y), "page layout");
+		uint2 *device = nullptr;
+		size_t bytes = size_t(n) * sizeof(uint2);
+		cudaError_t rc = cudaMalloc(&device, bytes);
+		if (rc == cudaErrorMemoryAllocation)
+		{
+			cudaGetLastError();
+			return true; // The prefix is still a valid list; just test it in full.
+		}
+		if (rc != cudaSuccess)
+			return false;
+		pages = device;
+		return cudaMemcpy(device, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+	}
+	// The context owns optional boxes and transfer pages. A null
+	// output list (indices) keeps SDK order. Return false only if
+	// setup must stop. Allocate after the required buffers.
 	bool prepareTraversal(const Scene &s, const Vec *origins, int count, std::unique_ptr<int[]> &indices)
 	{
 		if (!shortTree)
@@ -802,8 +842,11 @@ struct Context
 			}
 			else if (rc == cudaSuccess)
 			{
-				indices = TriangleMailbox::prepare(s,boxes);
+				auto groups = TriangleMailbox::prepare(s, boxes, origins != nullptr);
+				indices = std::move(groups.indices);
 				ok = cudaMemcpy(bounds,boxes,bytes,cudaMemcpyHostToDevice) == cudaSuccess;
+				if (ok && groups.pages)
+					ok = uploadPages(groups.pages.get(), s.nNodes);
 			}
 			else
 				ok = false;
@@ -864,6 +907,8 @@ struct Context
 		if (!vertices)
 			std::fprintf(stderr,"CUDA triangle reuse: %s %s.\n", origins ? "transfers" : "ambient sky",
 			             mailbox ? "enabled" : "disabled");
+		if (origins)
+			std::fprintf(stderr,"CUDA local transfer groups: %s.\n", pages ? "enabled" : "disabled");
 		return true;
 	}
 	bool borrow(const Data &scene, const Vec *delta)
@@ -937,6 +982,7 @@ struct Context
 			lane.release();
 		if (disc) cudaFree((void *)disc);
 		if (direct) return;
+		if (pages) cudaFree(pages);
 		if (bounds) cudaFree(bounds);
 		if (points) cudaFree((void *)points);
 		if (data.nodes) cudaFree((void *)data.nodes);
@@ -969,7 +1015,7 @@ struct Context
 				return false;
 			int blocks = (count*4+127)/128;
 			if (mailbox)
-				segments<true,true><<<blocks,128,0,lane.stream>>>(data,points,packets,count,lane.out,order,bounds);
+				segments<true,true><<<blocks,128,0,lane.stream>>>(data,points,packets,count,lane.out,order,bounds,pages);
 			else if (shortTree)
 				segments<true><<<blocks,128,0,lane.stream>>>(data,points,packets,count,lane.out,order,bounds);
 			else
