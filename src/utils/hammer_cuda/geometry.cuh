@@ -135,6 +135,38 @@ DEV bool chop(Poly &w, Plane split, V *tmp)
 	__syncwarp();
 	return true;
 }
+// Peel k=0 to avoid loop setup when the first test settles the warp.
+// Keep its index and sign rule in sync with the loop below. Only
+// undecided lanes need a result, but all lanes must shuffle and vote.
+DEV bool oriented(Poly a, int i, int next, bool valid, Plane &p)
+{
+	// The closing edge joins the last vertex to vertex zero.
+	int first = next == 0 ? 1 : (i == 0 ? 2 : 0);
+	float d = dist(pick(a.v, first), p);
+	bool found = negative(d) || positive(d);
+	if (positive(d))
+		p = invert(p);
+
+	if (__any_sync(ALL, valid && !found))
+	{
+		#pragma unroll 2
+		for (int k = 1; k < a.n - 2; ++k)
+		{
+			int index = next == 0 ? k + 1 : (k < i ? k : k + 2);
+			d = dist(pick(a.v, index), p);
+			if (!found && (negative(d) || positive(d)))
+			{
+				if (positive(d))
+					p = invert(p);
+				found = true;
+			}
+			if (!__any_sync(ALL, valid && !found))
+				break;
+		}
+	}
+	return valid && found;
+}
+
 // One lane per (source edge, pass vertex) pair. Chops remain sequential in
 // ascending CPU loop order, even when more than one plane qualifies per edge.
 DEV bool separate(Poly a, Poly b, Poly &w, bool flip, V *tmp)
@@ -143,7 +175,8 @@ DEV bool separate(Poly a, Poly b, Poly &w, bool flip, V *tmp)
 	for (int part = 0; part < a.n * b.n; part += 32)
 	{
 		int ij = part + l;
-		int i = ij / b.n, j = ij - i * b.n, next = (i + 1 == a.n) ? 0 : i + 1;
+		int i = unsigned(ij) / unsigned(b.n); // ij >= 0, b.n > 0: avoid signed division.
+		int j = ij - i * b.n, next = (i + 1 == a.n) ? 0 : i + 1;
 		V start = pick(a.v, i);
 		V through = pick(b.v, j);
 		V normal = cross(sub(pick(a.v, next), start), sub(through, start));
@@ -153,27 +186,7 @@ DEV bool separate(Poly a, Poly b, Poly &w, bool flip, V *tmp)
 		// subnormals reach this correctly rounded reciprocal square root.
 		normal = mul(normal, __frsqrt_rn(ok ? len : 1.f));
 		Plane p = {normal, dot(through, normal)};
-		// Only the vertices other than this edge determine orientation.
-		// Keep the first off-plane vertex in the original order, including
-		// the closing edge (n-1, 0), which skips one endpoint at each end.
-		bool found = false;
-		#pragma unroll 2
-		for (int k = 0; k < a.n - 2; ++k)
-		{
-			int index = next == 0 ? k + 1 : (k < i ? k : k + 2);
-			float d = dist(pick(a.v, index), p);
-			if (!found && (negative(d) || positive(d)))
-			{
-				if (positive(d))
-					p = invert(p);
-				found = true;
-			}
-			// Once an edge has its first off-plane vertex its orientation
-			// is final. Keep even invalid lanes in all warp collectives.
-			if (!__any_sync(ALL, ok && !found))
-				break;
-		}
-		ok &= found;
+		ok = oriented(a, i, next, ok, p);
 		bool ahead = false;
 		#pragma unroll 2
 		for (int k = 0; k < b.n - 1; ++k)

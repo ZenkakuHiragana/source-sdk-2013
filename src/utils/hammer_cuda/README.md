@@ -923,6 +923,31 @@ For this optional test, budget well over 1 GiB of host memory
 and 2 GiB of free device memory. These are planning estimates,
 not measured peaks.
 
+### Test VVIS plane orientation
+
+This test uses `check_flow_geometry.cu`, `geometry.cuh` and
+`flow.h`. It needs no DLL or map. In an x64 developer prompt
+with MSVC v143 (14.44) and CUDA 12.9, go to
+`src\utils\hammer_cuda`. Set `BIN` to the absolute path
+of an existing private output directory. Replace `sm_75`
+with your device target if necessary.
+
+```bat
+nvcc -std=c++17 -arch=sm_75 --fmad=false -O3 ^
+  check_flow_geometry.cu -o "%BIN%\geometry.exe"
+"%BIN%\geometry.exe"
+```
+
+Expect exit code 0 and `PortalFlow orientations matched.`
+The test checks `oriented` in `geometry.cuh` against a scan
+in vertex order for polygons with 3 to 31 vertices. It
+checks both the plane normal's z component and the plane
+offset. Cases include the closing edge, distances at the
+tolerance, conflicting signs and warps where only some
+lanes have a valid edge to test.
+On a mismatch it reports one example and the total count.
+It does not test the complete visibility search.
+
 ### Test VVIS history and slot reuse
 
 This standalone test compiles the solver source, not the DLL.
@@ -986,11 +1011,26 @@ that limit. This changes which paths meet, not the memory
 limit or the overflow checks. The lookup uses both ordered
 polygons, but a matching key is never enough to skip a path.
 
-In `geometry.cuh`, `separate` constructs a plane through an edge of one
-polygon and a vertex of another. When checking the other vertices
-against that plane, it skips the two endpoints of the defining edge
-and the defining vertex. It preserves the original order of the
-remaining vertices and applies the clipping planes in the same order.
+In `geometry.cuh`, each warp in `separate` tests up to 32
+planes at once. Each lane pairs an edge of one polygon
+with a vertex of the other to define a plane. A lane is
+valid if it has a pair and the squared length of the
+cross product exceeds 0.01.
+
+To orient the plane, `oriented` scans the edge polygon in
+vertex order, skipping both endpoints. For edge (0, 1),
+the first test uses vertex 2. For the closing edge, it uses
+vertex 1. The first vertex outside the plane tolerance
+sets the orientation. If none qualifies, the lane rejects
+the plane.
+
+If all valid lanes settle the orientation on the first
+test, the warp skips the loop over the remaining vertices.
+Otherwise, all lanes participate until every valid lane
+has an orientation or the scan ends. Later tests never
+change an orientation. The check on the other polygon
+skips the defining vertex. Clipping still applies the
+surviving planes in their original order.
 
 When proving multiple roots at once, a retry may leave later proofs
 intact. Only already proved rows may be held. Restore those rows in
@@ -1005,10 +1045,10 @@ VVIS can scout before the full search. It groups the clipped
 aperture's corners into grid cells to select a ticket. Short
 rows use 128 tickets per source and entry with 64-unit cells.
 Above 8,192 directed portals the solver uses 512 tickets with
-8-unit cells to prioritize more distinct openings. Repeated
-corners in one cell count only once. The grid favors
-different openings over near-duplicates. It never changes a
-vertex used for clipping. A ticket is not a proof. Only a
+24-unit cells. Only ticket selection uses the grid. Corners in
+one cell count only once, so different openings tend to
+get priority over near-duplicates. Clipping always uses
+the original coordinates. A ticket is not a proof. Only a
 successful clip can set a bit. If even one continuation lost
 its ticket to a collision, restart an exhaustive search from
 all its roots, retaining witnesses and bits but never partial

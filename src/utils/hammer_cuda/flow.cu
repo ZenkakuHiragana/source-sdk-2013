@@ -195,7 +195,7 @@ DEV U windowKey(const State &s)
 // non-finite coordinates before converting to a signed integer.
 DEV U scoutCell(float x, bool wide)
 {
-	return U(__float2int_rn(fmaxf(-32768.f, fminf(x * (wide ? 1.f / 8 : 1.f / 64), 32768.f))));
+	return U(__float2int_rn(fmaxf(-32768.f, fminf(x * (wide ? 1.f / 24 : 1.f / 64), 32768.f))));
 }
 
 // Two bits per cell. Union ignores vertex order and repeated cells.
