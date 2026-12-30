@@ -860,6 +860,106 @@ bool LocalMajority(int stride)
 	return both(false) || MailFailure("local majority","global surplus hid a local shortfall");
 }
 
+// 512 leaves, 64 entries each. The top 64 indices take 32 full
+// leaves; another 256 indices fill half of each of 256 leaves.
+// All occur 32 times; ties put the lowest indices in the global set.
+bool SiblingLimits()
+{
+	constexpr int leaves = 512, first = leaves - 1, local = 64;
+	std::vector<Node> nodes(first + leaves);
+	std::vector<int> ids;
+	std::vector<Triangle> triangles(leaves * 64);
+	for (int i = 0; i < first; ++i)
+		nodes[i].children = (2*i+1) << 2;
+	Node *leaf = nodes.data() + first;
+	int next = 64 + 256;
+	for (int i = 0; i < leaves; ++i)
+	{
+		leaf[i].children = (int(ids.size()) << 2) | 3;
+		leaf[i].count = 64;
+		int k = i - local;
+		// In the first half, siblings share a page. Shift the
+		// second half by one leaf: matching neighbors there are
+		// NOT siblings. Siblings have equal bits but distinct tags.
+		int page = ((k + (k >= 128 ? 1 : 0))/2)%8;
+		for (int j = 0; j < 64; ++j)
+		{
+			if (i < 32)
+				ids.push_back(j);
+			else if (k >= 0 && k < 256 && j < 32)
+				ids.push_back(64 + page*32 + j);
+			else
+				ids.push_back(next++);
+		}
+	}
+	Scene s = {};
+	s.nodes = nodes.data(); s.nNodes = int(nodes.size());
+	s.triangles = triangles.data(); s.nTriangles = next;
+	s.indices = ids.data(); s.nIndices = int(ids.size());
+	auto check = [&](bool enabled, const char *why) {
+		for (bool transfers : {false,true})
+		{
+			std::vector<SegmentBox> boxes(nodes.size());
+			auto groups = TriangleMailbox::prepare(s,boxes.data(),transfers);
+			const char *path = transfers ? "siblings transfer" : "siblings sky";
+			if (bool(groups.indices) != enabled || bool(groups.pages) != enabled)
+				return MailFailure(path,why);
+			if (enabled && (boxes[first].mailHigh != ~0u || boxes[first].mailLow != ~0u ||
+			    groups.pages[first+local+2].bits != ~0u))
+				return MailFailure(path,"unexpected global or local mask");
+		}
+		return true;
+	};
+	// Global 2048, local 8192, shareable 4096: all exactly at the floors.
+	if (!check(true,"thresholds must include equality"))
+		return false;
+	std::swap(leaf[local+1],leaf[local+2]);
+	if (!check(false,"expected groups off with only 3968 sibling-shareable entries"))
+		return false;
+	std::swap(leaf[local+1],leaf[local+2]);
+
+	// Exclude a non-shared prefix by mixing hit IDs in that leaf.
+	Triangle &pad = triangles[ids[(local+128)*64+32]];
+	pad.id = 1;
+	if (!check(false,"short local coverage"))
+		return false;
+	pad.id = 0;
+	// Extend the last global leaf into the first unique pad and mix IDs.
+	++leaf[31].count; leaf[32].children += 4; --leaf[32].count;
+	triangles[ids[32*64]].id = 1;
+	if (!check(false,"short global coverage"))
+		return false;
+	triangles[ids[32*64]].id = 0;
+	--leaf[31].count; leaf[32].children -= 4; ++leaf[32].count;
+
+	// Move half of one prefix to an unpaired leaf. Only 16 of its
+	// pair's former 64 entries can now be skipped, in one direction.
+	for (int j = 0; j < 16; ++j)
+		std::swap(ids[local*64+j],ids[32*64+j]);
+	// Drop six leaves of unique padding: 4048 is exactly 1/8.
+	for (int i = leaves-6; i < leaves; ++i)
+	{
+		leaf[i].count = 0;
+		leaf[i].children = (((leaves-6)*64) << 2) | 3;
+	}
+	s.nIndices -= 384;
+	for (int i = 0; i < 2; ++i)
+	{
+		if (!check(true,"one-way subset missed"))
+			return false;
+		++s.nIndices; ++leaf[leaves-1].count;
+		if (!check(false,"one-way subset overcounted"))
+			return false;
+		--s.nIndices; --leaf[leaves-1].count;
+		std::swap(leaf[local],leaf[local+1]);
+	}
+	// The two masks now cover slots 16..31 and 0..31 (up to
+	// relabeling). Move slot 31 out of the second: they overlap,
+	// but neither includes the other, so neither may count.
+	std::swap(ids[(local+1)*64+31],ids[32*64+16]);
+	return check(false,"partial overlap counted as a subset");
+}
+
 // Three test leaves and a distant subtree supplying 32 repetitions
 // of one 64-index global list and seven 32-index pages.
 struct SkyPageTree
@@ -1077,7 +1177,8 @@ bool LocalGroups(HMODULE dll, const SkyAPI &api)
 // second leaf. Only the first two leaves can have a marked suffix.
 bool Mailboxes(HMODULE dll, const SkyAPI &api)
 {
-	if (!GlobalQuarter() || !MailboxLimits() || !LocalLimits() || !LocalMajority(512) || !LocalMajority(256))
+	if (!GlobalQuarter() || !MailboxLimits() || !LocalLimits() || !LocalMajority(512) || !LocalMajority(256) ||
+	    !SiblingLimits())
 		return false;
 	enum Case { Stop, Prefix, Tie, Partial };
 	for (Case test : {Stop,Prefix,Tie,Partial})

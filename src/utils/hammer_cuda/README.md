@@ -634,8 +634,21 @@ an interrupted batch is recomputed there as well. Remove just
   - At 25% global coverage or above, VRAD can use global groups
     alone. It adds local groups for transfers if they
     cover at least 12.5% of all entries.
-  - Below 25% global coverage, using either group requires
-    at least 12.5% global **and** 25% local coverage.
+  - Below 25% global coverage, VRAD needs at least 25% local
+    coverage to enable both groups. It also needs either:
+    - at least 12.5% global coverage, or
+    - at least 6.25% global coverage and at least 12.5% of
+      all entries in local prefixes covered by a sibling.
+
+  Two leaves are siblings if the same split leads directly to
+  both. Count a leaf's entire local prefix if its sibling's
+  prefix includes all the same triangles on the same page.
+  For example, if one prefix contains A and B and its sibling
+  contains A, B and C, only the two entries in the smaller
+  prefix count. Equal prefixes count on both sides. This
+  estimates reuse at setup. At run time the ray must have
+  recorded every bit of the prefix on the same page.
+  Other bits on that page are irrelevant.
 
   Primary ambient rays keep the original global-only policy
   if the top 64 candidates account for at least 25% of entries

@@ -2,6 +2,7 @@
 
 #include "segment_bounds.h"
 #include <algorithm>
+#include <bitset>
 #include <memory>
 #include <new>
 #include <utility>
@@ -15,10 +16,11 @@ struct TriangleMailbox
 {
 	static constexpr int Slots = 64;
 	static constexpr int MinRun = 3;
-	// One group type must cover 1/4 of all entries. A strong local
-	// prefix can supplement global tails covering as little as 1/8.
+	// One group type must cover 1/4 of all entries. Sibling overlap
+	// can lower the global floor only when local groups qualify.
 	static constexpr int MajorDivisor = 4;
 	static constexpr int MinorDivisor = 8;
+	static constexpr int SiblingDivisor = 16;
 	using Mask = unsigned long long;
 
 	// A second, local group goes at the front. Each page numbers
@@ -120,6 +122,34 @@ private:
 		return {bits, unsigned(page)};
 	}
 
+	// Estimate the opportunity to skip entire local prefixes. Score
+	// each possible direction across a split independently. A ray
+	// might visit only one child; this never authorizes a skip.
+	static bool sharedPrefixes(const Scene &s, const Page *pages)
+	{
+		int shared = 0;
+		for (int i = 0; i < s.nNodes; ++i)
+		{
+			int children = s.nodes[i].children;
+			if ((children & 3) == 3)
+				continue;
+			int first = children >> 2;
+			if (first < 0 || first >= s.nNodes - 1)
+				return false;
+			// Internal nodes and ungrouped leaves have empty pages.
+			Page a = pages[first], b = pages[first + 1];
+			if (!a.bits || !b.bits || a.tag != b.tag)
+				continue;
+			if (!(a.bits & ~b.bits))
+				shared += int(std::bitset<PageSize>(a.bits).count());
+			if (!(b.bits & ~a.bits))
+				shared += int(std::bitset<PageSize>(b.bits).count());
+			if (MinorDivisor * shared >= s.nIndices)
+				return true;
+		}
+		return false;
+	}
+
 public:
 	// Called after SegmentBox::build. The two spare words in a leaf's box
 	// describe a suffix of its index list, one bit per distinct triangle.
@@ -157,7 +187,7 @@ public:
 		while (slots < Slots && frequency[order[slots]] >= 2)
 			refs += frequency[order[slots++]];
 		// Frequency bounds the possible global suffixes from above.
-		if (MinorDivisor * refs < s.nIndices)
+		if (SiblingDivisor * refs < s.nIndices)
 			return {};
 		// Preserve the global-only sky path whenever it could qualify.
 		// Only try pages for sky when the old frequency gate rejected
@@ -246,11 +276,16 @@ public:
 			}
 		}
 		// Cost, not correctness: count only entries actually grouped.
-		// Keep the usual global-only path at 1/4. Below that, require
-		// at least 1/8 global AND 1/4 local, never just a combined sum.
-		if (MajorDivisor * covered < s.nIndices &&
-		    (!local || MinorDivisor * covered < s.nIndices || MajorDivisor * grouped < s.nIndices))
-			return {};
+		// Keep the usual global-only path at 1/4. Below that we need
+		// 1/4 local AND either 1/8 global, or 1/16 global with at
+		// least 1/8 of all entries in sibling-shareable prefixes.
+		if (MajorDivisor * covered < s.nIndices)
+		{
+			if (!local || MajorDivisor * grouped < s.nIndices || SiblingDivisor * covered < s.nIndices)
+				return {};
+			if (MinorDivisor * covered < s.nIndices && !sharedPrefixes(s, local.get()))
+				return {};
+		}
 		if (MinorDivisor * grouped < s.nIndices)
 			local.reset();
 		return {std::move(list), std::move(local)};
