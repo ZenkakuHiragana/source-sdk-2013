@@ -1,5 +1,8 @@
 #include "analysis.h"
 #include "parallel.h"
+#include "visibility.h"
+
+#include <chrono>
 
 #include <cstdio>
 #include <numeric>
@@ -118,6 +121,14 @@ void encounters(const PathQueries& rays, const Mesh& mesh, Area& area, std::span
     const auto box = area.bounds.expand(2001,2001);
     for (const auto& t : targets)
         if (box.contains({t.eye.x,t.eye.y})) local.push_back(t);
+    // Every sampled path is a segment between two exits. A solid
+    // across the entire bundle of rays from those exits can hide this
+    // spot on every route, not just on the one that found the solid.
+    Bounds routes{exits[0].eye,exits[0].eye};
+    for (auto& e : exits) routes.include(e.eye);
+    routes.lo = routes.lo-Vec{1,1,1};
+    routes.hi = routes.hi+Vec{1,1,1};
+    std::vector<Byte> hidden(local.size());
     std::vector<Start> atEntrance(local.size());
     std::vector<Collision::BrushHint> hints(local.size());
     std::vector<Sample> path;
@@ -136,8 +147,21 @@ void encounters(const PathQueries& rays, const Mesh& mesh, Area& area, std::span
             // Use the same arithmetic as the SDK, not the stored endpoint.
             path.push_back(rays.sample(from.eye+dir*length,length));
             events.clear();
+            // For non-negative t the coordinates are monotone, even
+            // after rounding. Verify the computed endpoint lies inside.
+            // A solid containing a sample could be exited, so use the
+            // ordinary per-sample tests on these routes.
+            auto end = path.back().pos;
+            bool shared = end.x>=routes.lo.x && end.x<=routes.hi.x &&
+                          end.y>=routes.lo.y && end.y<=routes.hi.y &&
+                          end.z>=routes.lo.z && end.z<=routes.hi.z &&
+                          std::none_of(path.begin(),path.end(),[](auto& p){ return p.embedded; });
             for (std::size_t k=0; k<local.size(); ++k) {
+                if (shared && hidden[k]) continue;
                 auto i = firstEvent(rays,local[k],dir,entrance,atEntrance[k],path,hints[k]);
+                if (shared && !hidden[k] && hints[k].known() && atEntrance[k]==Start::Hidden) {
+                    hidden[k] = rays.scene.shields(hints[k],routes,local[k].aim,Query::Movement);
+                }
                 if (i<path.size()) events.push_back({i,local[k].id});
             }
             // The original loop is sample-major, then creation order.
@@ -168,7 +192,7 @@ struct Walkable {
     std::vector<Vec> points;
     std::vector<AimRun> runs;
 
-    explicit Walkable(const Mesh& mesh) {
+    explicit Walkable(std::span<const Area> mesh) {
         for (const auto& area : mesh) {
             Rect r = area.bounds;
             std::size_t start = points.size();
@@ -233,18 +257,22 @@ Byte classify(const Collision& scene, const Walkable& floors, const Spot& spot, 
     }
     return farthest ? goodSniper : 0;
 }
-} // namespace
 
-std::uint64_t analyzeEncounters(const Collision& scene,Mesh& mesh,unsigned threads) {
+// Preserve creation order. Take this snapshot before any classifier
+// writes a flag, even when a CUDA job finishes very early.
+std::vector<Target> coveredTargets(const Mesh& mesh) {
     std::vector<Target> targets;
     for (const auto& a : mesh) {
         if (!a.encounters.empty()) throw std::logic_error("encounters already computed");
-        for (const auto& spot : a.spots) {
+        for (const auto& spot : a.spots)
             if (spot.flags & covered)
                 targets.push_back({spot.id,atHeight(spot.pos,spot.z+standingEye),
                                            atHeight(spot.pos,spot.z+halfHeight)});
-        }
     }
+    return targets;
+}
+
+std::uint64_t scanRoutes(const Collision& scene,Mesh& mesh,unsigned threads,std::span<const Target> targets) {
     std::vector<std::uint64_t> queries(mesh.size());
     parallelFor(mesh.size(),threads,[&](std::size_t i) {
         encounters({scene,queries[i]},mesh,mesh[i],targets);
@@ -252,19 +280,101 @@ std::uint64_t analyzeEncounters(const Collision& scene,Mesh& mesh,unsigned threa
     return std::accumulate(queries.begin(),queries.end(),std::uint64_t{0});
 }
 
-std::uint64_t analyzeSnipers(const Collision& scene,Mesh& mesh,unsigned threads) {
+struct Snipers {
+    const Collision& scene;
     std::vector<Spot*> spots;
-    for (auto& a : mesh) {
-        if (a.has(0x400)) throw std::logic_error("STAND needs an edited-mesh area lookup");
-        for (auto& spot : a.spots) spots.push_back(&spot);
+    std::atomic<std::size_t> next{0};
+
+    Snipers(const Collision& scene,Mesh& mesh) : scene(scene) {
+        for (auto& a : mesh) {
+            if (a.has(0x400)) throw std::logic_error("STAND needs an edited-mesh area lookup");
+            for (auto& spot : a.spots) spots.push_back(&spot);
+        }
     }
-    if (spots.empty()) return 0;
-    const Walkable floors(mesh);
-    std::vector<std::uint64_t> queries(spots.size());
-    parallelFor(spots.size(),threads,[&](std::size_t i) {
-        auto& spot = *spots[i];
-        spot.flags |= classify(scene,floors,spot,queries[i]);
+
+    // May be called by both teams. Each spot has just one owner, and
+    // the scan of walkable points within that spot is still serial.
+    std::uint64_t run(const Walkable& floors,unsigned workers) {
+        if (next.load(std::memory_order_relaxed)>=spots.size()) return 0;
+        std::vector<std::uint64_t> counts(workers);
+        parallelFor(workers,workers,[&](std::size_t k) {
+            std::uint64_t queries = 0;
+            for (;;) {
+                auto i = next.fetch_add(1,std::memory_order_relaxed);
+                if (i>=spots.size()) break;
+                auto& spot = *spots[i];
+                spot.flags |= classify(scene,floors,spot,queries);
+            }
+            counts[k] = queries;
+        });
+        return std::accumulate(counts.begin(),counts.end(),std::uint64_t{0});
+    }
+};
+} // namespace
+
+std::uint64_t analyzeEncounters(const Collision& scene,Mesh& mesh,unsigned threads) {
+    return scanRoutes(scene,mesh,threads,coveredTargets(mesh));
+}
+
+std::uint64_t analyzeSnipers(const Collision& scene,Mesh& mesh,unsigned threads) {
+    Snipers jobs(scene,mesh);
+    return jobs.spots.empty() ? 0 : jobs.run(Walkable(mesh),threads);
+}
+
+Visibility analyzeFull(const World& world,Mesh& mesh,unsigned threads,bool cuda,FullStats& stats) {
+    using namespace std::chrono;
+    auto elapsed = [](steady_clock::time_point start) {
+        return duration<double,std::milli>(steady_clock::now()-start).count();
+    };
+    auto sight = [&](unsigned workers) {
+        auto start = steady_clock::now();
+        auto out = analyzeVisibility(world,mesh,workers,cuda);
+        stats.visibilityMs = elapsed(start);
+        return out;
+    };
+    if (!cuda || threads<4 || mesh.size()<1024) {
+        stats.sightThreads = 0;
+        auto run = [&](StageStats& stage, auto analyze) {
+            auto start = steady_clock::now();
+            stage.traces = analyze(world.collision,mesh,threads);
+            stage.ms = elapsed(start);
+        };
+        run(stats.encounters,analyzeEncounters);
+        run(stats.sniper,analyzeSnipers);
+        return sight(threads);
+    }
+
+    // Sight reads geometry, IDs and adjacency only. Routes write
+    // encounters and read a private snapshot of the target positions.
+    // Do not copy whole Area objects on either path. The first team
+    // to finish starts sniping; the other joins it with the remaining
+    // thread budget. All local storage outlives the async job.
+    const auto targets = coveredTargets(mesh);
+    Snipers jobs(world.collision,mesh);
+    const Walkable floors(jobs.spots.empty() ? std::span<const Area>{} : std::span<const Area>{mesh});
+    stats.sightThreads = threads/2;
+    const auto routeThreads = threads-stats.sightThreads;
+    const auto epoch = steady_clock::now();
+    struct Shift { double start, end; std::uint64_t traces; };
+    auto assist = [&](unsigned workers) {
+        double start = elapsed(epoch);
+        auto count = jobs.run(floors,workers);
+        return Shift{start,elapsed(epoch),count};
+    };
+    auto routes = std::async(std::launch::async,[&] {
+        stats.encounters.traces = scanRoutes(world.collision,mesh,routeThreads,targets);
+        stats.encounters.ms = elapsed(epoch);
+        return assist(routeThreads);
     });
-    return std::accumulate(queries.begin(),queries.end(),std::uint64_t{0});
+    auto out = sight(stats.sightThreads);
+    auto a = assist(stats.sightThreads);
+    auto b = routes.get();
+    stats.sniper.traces = a.traces+b.traces;
+    // An idle team's join may be much later than the final shot.
+    if (a.traces && b.traces)
+        stats.sniper.ms = std::max(a.end,b.end)-std::min(a.start,b.start);
+    else
+        stats.sniper.ms = a.traces ? a.end-a.start : b.traces ? b.end-b.start : 0;
+    return out;
 }
 }

@@ -9,7 +9,7 @@
 namespace vnav {
 namespace {
 using namespace detail;
-constexpr Byte pending = 4; // grid left for one warp
+constexpr Byte pending = 8; // grid left for one warp
 constexpr unsigned blockSize = 128;
 struct SurfaceView {
     EyeGrid grid;
@@ -17,8 +17,18 @@ struct SurfaceView {
     Vec center, corners[4];
     float invX,invY;
 };
+// A pair of aligned loads per node. A leaf skips only itself,
+// leaving room for both its range and the escape index in 32 bytes.
+struct alignas(16) DeviceNode {
+    Vec lo;
+    int begin;
+    Vec hi;
+    int endOrSkip; // leaf: exclusive end; branch: negative escape
+};
+static_assert(sizeof(DeviceNode)==32);
+
 struct Scene {
-    const Collision::Node* nodes;
+    const DeviceNode* nodes;
     int count;
     const Collision::Primitive* items;
     const Collision::Triangle* triangles;
@@ -28,18 +38,28 @@ struct Scene {
 };
 
 template<bool line>
-__device__ bool blocked(const Scene& scene, Vec p, Vec to, Vec half = {}) {
+__device__ bool blocked(const Scene& scene, int& hint, Vec p, Vec to, Vec half = {}) {
     Vec d = to-p;
+    // A hit in the hull pass is not evidence that a point ray is
+    // blocked. It only suggests which opaque primitive to test first.
+    if (line && hint>=0 && obstructs<true>(p,d,{},scene.items[hint],
+                                           scene.planes,scene.triangles)) return true;
     const Sweep sweep(p,d,half);
     for (int i=0; i<scene.count;) {
-        const auto& n = scene.nodes[i];
-        if (!sweep.mayHit(n.box,1)) { i=n.skip; continue; }
-        for (int j=n.begin; j<n.end; ++j) {
-            const auto& item = scene.items[j];
-            if ((item.mask & unsigned(Query::Vision)) &&
-                obstructs<line>(p,d,half,item,scene.planes,scene.triangles)) return true;
+        const auto n = scene.nodes[i++];
+        bool hit = sweep.mayHit({n.lo,n.hi},1);
+        if (n.endOrSkip<0) {
+            if (!hit) i = -n.endOrSkip;
+        } else if (hit) {
+            for (int j=n.begin; j<n.endOrSkip; ++j) {
+                const auto& item = scene.items[j];
+                if ((item.mask & unsigned(Query::Vision)) && sweep.mayHit(item.box,1) &&
+                    obstructs<line>(p,d,half,item,scene.planes,scene.triangles)) {
+                    hint = j;
+                    return true;
+                }
+            }
         }
-        ++i;
     }
     return false;
 }
@@ -49,14 +69,14 @@ __device__ bool collinear(Vec a,Vec b) {
     return t>0 && t>=.98f*sqrtf(a.lengthSq()*b.lengthSq());
 }
 
-__device__ bool visible(const Scene& scene,Vec p,const SurfaceView& viewer) {
+__device__ bool visible(const Scene& scene,int& hint,Vec p,const SurfaceView& viewer) {
     Vec center = viewer.grid.center;
-    if (!blocked<true>(scene,p,center)) return true;
+    if (!blocked<true>(scene,hint,p,center)) return true;
     for (Vec c : viewer.corners) {
         c.z += eye;
         if (collinear(center-p,c-p)) continue;
         c.z += eye; // SDK uses the offset twice for corner rays only
-        if (!blocked<true>(scene,p,c)) return true;
+        if (!blocked<true>(scene,hint,p,c)) return true;
     }
     return false;
 }
@@ -64,9 +84,9 @@ __device__ bool visible(const Scene& scene,Vec p,const SurfaceView& viewer) {
 __device__ float clampCoord(float x,float lo,float hi) {
     return x<lo ? lo : x>hi ? hi : x;
 }
-__device__ Byte classify(const Scene& scene,const SurfaceView& a,const SurfaceView& b) {
+__device__ Byte classify(const Scene& scene,int& hint,const SurfaceView& a,const SurfaceView& b) {
     auto& g = a.grid;
-    if (!g.eligible) return SightDevice::retry;
+    if (!g.eligible) return SightDevice::unresolved;
     const Vec p = g.center;
     const Rect& r = b.rect;
     auto interior = [&](Vec v) {
@@ -78,34 +98,46 @@ __device__ Byte classify(const Scene& scene,const SurfaceView& a,const SurfaceVi
     const Vec* c = b.corners;
     float north = c[0].z + u*(c[1].z-c[0].z), south = c[3].z + u*(c[2].z-c[3].z);
     Vec target{x,y,north+v*(south-north)+eye};
-    if ((x==p.x && y==p.y) || interior(p+(target-p))) return SightDevice::retry;
-    if (!blocked<false>(scene,p+g.adjust,target+g.adjust,g.half)) return 2;
-    if (g.count>4) return pending;
-    bool first = visible(scene,p,b);
+    // Initial overlap and rounded endpoints require an exact hull,
+    // but the independent point rays can still be finished here.
+    Byte extra = g.exactHull || (x==p.x && y==p.y) || interior(p+(target-p))
+               ? SightDevice::checkHull : 0;
+    if (!extra && !blocked<false>(scene,hint,p+g.adjust,target+g.adjust,g.half)) return 2;
+    if (g.count>4) return pending|extra;
+    bool first = visible(scene,hint,p,b);
     Vec d = a.center-b.center;
     for (unsigned k=0; k<g.count; ++k) {
         Vec q = scene.eyes[g.begin+k];
         if (d.lengthSq()>1000*1000 && collinear(q-p,d)) continue;
-        if (visible(scene,q,b)!=first) return 1;
+        if (visible(scene,hint,q,b)!=first) return extra|1;
     }
-    return first ? 3 : 0;
+    return extra|(first ? 3 : 0);
 }
 
-__global__ void boxes(Scene scene,const SightPair* pairs,Byte* result,unsigned count) {
+__global__ void boxes(Scene scene,const SightPair* pairs,int* hints,Byte* result,unsigned count) {
     unsigned t = blockIdx.x*blockDim.x+threadIdx.x;
     if (t>=2*count) return;
-    auto pair = pairs[t/2];
-    result[t] = classify(scene,scene.areas[t&1 ? pair.i : pair.j],
-                               scene.areas[t&1 ? pair.j : pair.i]);
+    // Keep both directions contiguous so neighbouring lanes share
+    // an endpoint instead of alternating between opposite rays.
+    bool reverse = t>=count;
+    unsigned k = reverse ? t-count : t;
+    auto pair = pairs[k];
+    unsigned index = 2*k+unsigned(reverse);
+    int hint = -1;
+    result[index] = classify(scene,hint,scene.areas[reverse ? pair.i : pair.j],
+                                       scene.areas[reverse ? pair.j : pair.i]);
+    hints[index] = hint;
 }
 
 // One warp handles all samples of a deferred direction. The first point
 // (the centre before snapping) is unconditional. Skipped grid points
 // do not vote for "all" or "none".
-__global__ void grids(Scene scene,const SightPair* pairs,Byte* result,unsigned count) {
+__global__ void grids(Scene scene,const SightPair* pairs,const int* hints,Byte* result,unsigned count) {
     unsigned t = (blockIdx.x*blockDim.x+threadIdx.x)/32;
-    if (t>=2*count || result[t]!=pending) return;
+    if (t>=2*count || !(result[t]&pending)) return;
+    Byte extra = result[t]&SightDevice::checkHull;
     unsigned lane = threadIdx.x%32;
+    int hint = hints[t];
     auto pair = pairs[t/2];
     const auto& a = scene.areas[t&1 ? pair.i : pair.j];
     const auto& b = scene.areas[t&1 ? pair.j : pair.i];
@@ -120,19 +152,19 @@ __global__ void grids(Scene scene,const SightPair* pairs,Byte* result,unsigned c
             p = scene.eyes[a.grid.begin+k-1];
             if (farAway && collinear(p-a.grid.center,d)) valid = false;
         }
-        bool hit = valid && visible(scene,p,b);
+        bool hit = valid && visible(scene,hint,p,b);
         seen |= __any_sync(0xffffffffu,hit);
         hidden |= __any_sync(0xffffffffu,valid && !hit);
         if (seen && hidden) break;
     }
-    if (lane==0) result[t] = seen ? (hidden ? 1 : 3) : 0;
+    if (lane==0) result[t] = extra|(seen ? (hidden ? 1 : 3) : 0);
 }
 
 __global__ void combine(const Byte* directions,Byte* flags,unsigned count) {
     unsigned k = blockIdx.x*blockDim.x+threadIdx.x;
     if (k>=count) return;
     Byte a = directions[2*k], b = directions[2*k+1];
-    flags[k] = a>3 || b>3 ? SightDevice::retry : Byte(a|(b<<2));
+    flags[k] = Byte(a|(b<<3));
 }
 
 void check(cudaError_t e,const char* where) {
@@ -158,7 +190,8 @@ struct Buffer {
 } // namespace
 
 class CudaScene final : public SightDevice {
-    Buffer<Collision::Node> nodes;
+    Buffer<DeviceNode> nodes;
+    Buffer<int> hints;
     Buffer<Collision::Primitive> items;
     Buffer<Collision::Triangle> triangles;
     Buffer<Halfspace> planes;
@@ -170,7 +203,12 @@ class CudaScene final : public SightDevice {
 public:
     CudaScene(const Collision& geometry,const Mesh& mesh,
               std::span<const EyeGrid> gridsIn,std::span<const Vec> samples) {
-        nodes.upload(geometry.nodes);
+        std::vector<DeviceNode> tree;
+        tree.reserve(geometry.nodes.size());
+        for (const auto& n : geometry.nodes)
+            tree.push_back({n.box.lo,n.begin,n.box.hi,n.begin==n.end ? -n.skip : n.end});
+        nodes.upload(tree);
+        hints.allocate(2*capacity);
         items.upload(geometry.items);
         planes.upload(geometry.planes);
         triangles.upload(geometry.triangles);
@@ -199,9 +237,9 @@ public:
         unsigned n = unsigned(work.size());
         check(cudaMemcpy(pairs.ptr,work.data(),work.size_bytes(),cudaMemcpyHostToDevice),"pair upload");
         auto blocks = [](unsigned k){ return (k+blockSize-1)/blockSize; };
-        boxes<<<blocks(2*n),blockSize>>>(scene,pairs.ptr,directions.ptr,n);
+        boxes<<<blocks(2*n),blockSize>>>(scene,pairs.ptr,hints.ptr,directions.ptr,n);
         check(cudaGetLastError(),"hull launch");
-        grids<<<blocks(64*n),blockSize>>>(scene,pairs.ptr,directions.ptr,n);
+        grids<<<blocks(64*n),blockSize>>>(scene,pairs.ptr,hints.ptr,directions.ptr,n);
         check(cudaGetLastError(),"grid launch");
         combine<<<blocks(n),blockSize>>>(directions.ptr,flags.ptr,n);
         check(cudaGetLastError(),"combine launch");

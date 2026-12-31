@@ -10,12 +10,16 @@ struct SightPair { unsigned i,j; };
 struct EyeGrid {
     Vec center,adjust,half;
     unsigned begin,count;
-    bool eligible;
+    bool eligible, exactHull;
 };
 
 class SightDevice {
 public:
-    static constexpr Byte retry = 255;
+    // Device result: two three-bit directions (ab in the low bits).
+    // 0..3 final; 4,5,7 grid result awaiting an exact hull. A grid
+    // never produces 2 (complete alone), so reserve 6 for full retry.
+    static constexpr Byte checkHull = 4, unresolved = 6;
+    static constexpr Byte queued = 255, retryTag = 128; // CPU batch only
     static constexpr std::size_t capacity = 65536;
     virtual void evaluate(std::span<const SightPair>,Byte* flags) = 0;
     virtual ~SightDevice() = default;

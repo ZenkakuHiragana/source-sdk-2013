@@ -158,7 +158,7 @@ bool Collision::anyLeaf(Vec p,Vec d,Vec half,Visit visit) const {
     int id = 0;
     for (;;) {
         if (id<0) {
-            if (visit(nodes[~id])) return true;
+            if (visit(nodes[~id],sweep)) return true;
         } else {
             auto& node = wide[id];
             unsigned hits = test(node);
@@ -179,7 +179,7 @@ bool Collision::anyLeaf(Vec p,Vec d,Vec half,Visit visit) const {
     for (int i=0; i<int(nodes.size());) {
         const auto& node = nodes[i];
         if (!sweep.mayHit(node.box,1)) { i=node.skip; continue; }
-        if (node.begin!=node.end && visit(node)) return true;
+        if (node.begin!=node.end && visit(node,sweep)) return true;
         ++i;
     }
     return false;
@@ -372,10 +372,10 @@ bool Collision::sweepBlocked(Vec from, Vec to, Vec half, BrushHint& hint) const 
         obstructs<false>(from,to-from,half,items[hint.brush],planes.data(),triangles.data())) return true;
     hint.brush = -1;
     Vec d = to-from;
-    return anyLeaf(from,d,half,[&](const Node& node) {
+    return anyLeaf(from,d,half,[&](const Node& node,const Sweep& sweep) {
         for (int i=node.begin; i<node.end; ++i) {
             const auto& item = items[i];
-            if (!(item.mask & unsigned(Query::Vision))) continue;
+            if (!(item.mask & unsigned(Query::Vision)) || !sweep.mayHit(item.box,1)) continue;
             if (obstructs<false>(from,d,half,item,planes.data(),triangles.data())) {
                 if (item.triangle<0) hint.brush = i;
                 return true;
@@ -487,10 +487,10 @@ bool Collision::lineBlocked(Vec p, Vec to, Query query, const Candidates* list, 
             if (hit(items[list->indices[k]])) return true;
         return false;
     }
-    return anyLeaf(p,d,{},[&](const Node& node) {
+    return anyLeaf(p,d,{},[&](const Node& node,const Sweep& sweep) {
         for (int j = node.begin; j < node.end; ++j) {
             const auto& item = items[j];
-            if ((item.mask & unsigned(query)) && hit(item)) {
+            if ((item.mask & unsigned(query)) && sweep.mayHit(item.box,1) && hit(item)) {
                 if (hint && item.triangle<0) hint->brush = j;
                 return true;
             }
@@ -507,19 +507,62 @@ HullHit Collision::traceHull(Vec p,Vec to,Vec half,Query query) const {
     return exact<false>(p,to,half,query,{});
 }
 
-HullHit Collision::MovementWindow::trace(Vec p,Vec to,Vec half) {
-    constexpr float radius = 48, pad = 3*epsilon;
+namespace {
+constexpr float windowRadius = 48;
+}
+
+void Collision::MovementWindow::relocate(Vec p,Bounds footprint) {
     constexpr float limit = std::numeric_limits<float>::max();
+    // A 40-unit tile adds at most 20 units of offset: one 25-unit
+    // step with the SDK's narrow hull still fits the 48-unit radius.
+    constexpr float size = 40;
+    float x = std::round(p.x/size), y = std::round(p.y/size);
+    auto bounds = [&](float a,float b) {
+        return Bounds{{a-windowRadius,b-windowRadius,-limit},
+                      {a+windowRadius,b+windowRadius,limit}};
+    };
+    auto r = bounds(x*size,y*size);
+    if (footprint.lo.x<r.lo.x || footprint.lo.y<r.lo.y ||
+        footprint.hi.x>r.hi.x || footprint.hi.y>r.hi.y ||
+        std::abs(x)>1024 || std::abs(y)>1024) {
+        region = bounds(p.x,p.y);
+        candidates = scene.tile(region);
+        return;
+    }
+    unsigned key = unsigned(int(x))*73856093u ^ unsigned(int(y))*19349663u;
+    auto& slot = cache[key%slots];
+    region = r;
+    if (slot.region.lo.x==r.lo.x && slot.region.lo.y==r.lo.y && slot.region.lo.z==-limit) {
+        candidates = slot.candidates;
+        return;
+    }
+    candidates = scene.tile(region);
+    if (candidates.shapes.size()<=32) {
+        slot.region = region;
+        slot.candidates = candidates;
+    }
+}
+
+HullHit Collision::MovementWindow::trace(Vec p,Vec to,Vec half) {
+    constexpr float radius = windowRadius, pad = 3*epsilon;
     const Vec extent = half+Vec{pad,pad,0};
     Bounds footprint{p-extent,p+extent};
     footprint.include(to-extent);
     footprint.include(to+extent);
     if (footprint.hi.x-footprint.lo.x>radius || footprint.hi.y-footprint.lo.y>radius)
         return scene.traceHull(p,to,half);
+    // A narrow vertical landing is usually followed by all four
+    // standing-space checks. Centre the window before hitting its rim.
+    if (p.x==to.x && p.y==to.y && half.x<1 && half.y<1) {
+        constexpr float r = 16+pad;
+        footprint.lo.x = p.x-r;
+        footprint.lo.y = p.y-r;
+        footprint.hi.x = p.x+r;
+        footprint.hi.y = p.y+r;
+    }
     if (footprint.lo.x<region.lo.x || footprint.lo.y<region.lo.y ||
         footprint.hi.x>region.hi.x || footprint.hi.y>region.hi.y) {
-        region = {{p.x-radius,p.y-radius,-limit},{p.x+radius,p.y+radius,limit}};
-        candidates = scene.tile(region);
+        relocate(p,footprint);
     }
     if (candidates.shapes.size()>32) return scene.traceHull(p,to,half);
     return scene.exact<true>(p,to,half,Query::Movement,candidates.shapes);
@@ -621,7 +664,11 @@ Hit Collision::sweep(Vec p,Vec to,Vec half,Query query,float* exit,std::span<con
         for (int j=begin; j<end; ++j) {
             const int i = local ? shapes[j] : j;
             const Primitive& item = items[i];
-            if (!(item.mask & unsigned(query))) continue;
+            if constexpr (local) {
+                // tile() already filtered by movement. Most local tests
+                // are stationary or horizontal, often above the floor.
+                if (d.z==0 && (p.z>item.box.hi.z+half.z || p.z<item.box.lo.z-half.z)) continue;
+            } else if (!(item.mask & unsigned(query))) continue;
             Span span;
             if (!span.box(p,d,half,item.box,epsilon) || span.enter > hit.fraction) continue;
             span.sky = item.skyTop && span.normal.z == 1;

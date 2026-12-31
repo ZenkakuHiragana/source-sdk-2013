@@ -137,9 +137,16 @@ public:
     class MovementWindow {
         const Collision& scene;
         Bounds region{{1,1,0},{-1,-1,0}};
+        // Nearby SDK steps often return after exhausting a branch.
+        // Cache only short candidate lists. A miss or a collision in
+        // the direct map just runs the usual spatial query.
+        struct Slot { Bounds region; Tile candidates; };
+        static constexpr unsigned slots = 4096;
+        std::vector<Slot> cache;
         Tile candidates;
+        void relocate(Vec p, Bounds footprint);
     public:
-        explicit MovementWindow(const Collision& owner) : scene(owner) {}
+        explicit MovementWindow(const Collision& owner) : scene(owner), cache(slots) {}
         HullHit trace(Vec p,Vec to,Vec half);
         bool standingSpace(Vec feet,float radius,float crouch,float stand) const;
         // Base coordinates are feet; the hull has zero lower Z.

@@ -31,7 +31,7 @@ constexpr auto probeUsage =
     "Emit initial covers as JSON, never a NAV. --stages adds SDK graph snapshots instead of isolated tops.\n"
     "Usage: vnav_ref --compile [--fast-mesh] [--mesh-only | --full-spots | --fast-spots] [--fast-vis | --cuda-vis] [-threads N] [same input options] input.bsp new-output.nav\n"
     "SDK geometry, VNAV save. --fast-mesh: SDK sampling, cover + graph acceleration. --full-spots: SDK encounters + snipers. --fast-spots: use accelerated encounters + snipers instead. --fast-vis: accelerate visibility. --cuda-vis: use CUDA (optional build) with CPU retries for individual pairs. No device is an error. -threads affects only accelerated passes. Output path required. Vertical GMod ladders with a forward exit.\n"
-    "Use --self-test for the bridge checks.\n";
+    "Use --self-test [--cuda-vis] for the bridge checks.\n";
 
 void gameContent(vnav::Input& options, const fs::path& dir) {
     const auto mainPack = dir/"garrysmod_dir.vpk";

@@ -2,6 +2,7 @@
 // entities, engine cvars, or optimized sampler in the reference path.
 #include "bridge.h"
 #include "analysis.h"
+#include <bit>
 #include <chrono>
 #include <optional>
 #include <memory>
@@ -237,6 +238,7 @@ class CNavMesh {
     void MarkPlayerClipAreas();
     void MergeGeneratedAreas();
     void mergeLocal();
+    void compactAreas();
     bool tryMerge(CNavArea*);
     void SplitAreasUnderOverhangs();
     void SquareUpAreas();
@@ -316,6 +318,8 @@ public:
     CNavArea* GetNearestNavArea(const Vector&,bool,float=10000.f,bool=false,bool=true,int=-1) const;
     const vnav::Collision& scene;
     const bool indexed;
+    bool deferSplitRemoval = false;
+    std::optional<float> crouchLift; // reset on entry to each CheckCrouch
     Timings timings;
     std::uint64_t traces = 0;
     std::optional<vnav::Collision::MovementWindow> window;
@@ -462,7 +466,7 @@ void CNavMesh::computeVisibility(const vnav::Pvs& pvs,vnav::Visibility& result) 
 void CNavMesh::DestroyArea(CNavArea* dead) {
     // Spatial and graph side effects of nav_area.cpp:532-551. There are
     // no actors, spot encounters or ladders in this generation phase.
-    if (dead->retired || TheNavAreas.HasElement(dead)) unsupported();
+    if (dead->retired || (!indexed && TheNavAreas.HasElement(dead))) unsupported();
     for (auto* source : dead->referrers())
         if (!source->retired) source->OnDestroyNotify(dead);
     RemoveNavArea(dead);
@@ -716,7 +720,14 @@ Compilation generate(const vnav::World& world, Analysis mode, SightPass sight, u
         }
     }
     // Release all SDK nodes and the area grid before allocating fast rows.
-    if (mode==Analysis::FastSpots) {
+    if (mode==Analysis::FastSpots && sight!=SightPass::SDK) {
+        vnav::FullStats stats;
+        output.visibility = vnav::analyzeFull(world,output.mesh,threads,sight==SightPass::Cuda,stats);
+        output.visibilityMs = stats.visibilityMs;
+        output.timings.parallelSightThreads = stats.sightThreads;
+        output.timings.encounters = stats.encounters;
+        output.timings.sniper = stats.sniper;
+    } else if (mode==Analysis::FastSpots) {
         auto run = [&](StageStats& stage, auto analyze) {
             auto start = steady_clock::now();
             stage.traces = analyze(world.collision,output.mesh,threads);
@@ -724,8 +735,7 @@ Compilation generate(const vnav::World& world, Analysis mode, SightPass sight, u
         };
         run(output.timings.encounters,vnav::analyzeEncounters);
         run(output.timings.sniper,vnav::analyzeSnipers);
-    }
-    if (sight!=SightPass::SDK) {
+    } else if (sight!=SightPass::SDK) {
         auto begin = steady_clock::now();
         output.visibility = vnav::analyzeVisibility(world,output.mesh,threads,sight==SightPass::Cuda);
         output.visibilityMs = duration<double,std::milli>(steady_clock::now()-begin).count();

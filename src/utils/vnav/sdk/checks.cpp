@@ -87,7 +87,7 @@ void pvsCheck() {
     p.boxClusters({{-1,0,0},{0,1,0}},hit);
     require(hit.empty(),"PVS touching back at solid leaf");
 }
-void sightCheck() {
+void sightCheck(bool cuda) {
     using namespace vnav;
     auto flag = [](const Visibility& vis,std::size_t viewer,Id target) {
         Byte answer = 0;
@@ -107,7 +107,33 @@ void sightCheck() {
         w.collision.build();
         auto v = analyzeVisibility(w,mesh,1);
         require(flag(v,1,7)==(wall ? 0 : 2),"visibility sweep exit/next obstruction");
+        if (cuda) {
+            auto same = [&] {
+                auto cpu = analyzeVisibility(w,mesh,1);
+                auto gpu = analyzeVisibility(w,mesh,1,true);
+                require(gpu.cpuRetries==1 && gpu.devicePairs==1,"missing one-way CUDA retry");
+                for (unsigned i=0; i<2; ++i)
+                    require(flag(gpu,i,mesh[1-i].id)==flag(cpu,i,mesh[1-i].id),
+                            "partial CUDA retry changed directional flags");
+            };
+            same(); // hull starts embedded; all point samples are free
+            w.collision.addBrush({{-2,-2,30},{2,2,65}},unsigned(Query::Vision),{});
+            w.collision.build();
+            same(); // embedded centre needs a full CPU retry
+        }
     }
+    // An early out-of-range point inside the same X strip must
+    // not hide a later candidate right on the range boundary.
+    World empty{};
+    auto nearLimit = mesh;
+    nearLimit[1].bounds = {5980,-50,6020,50};
+    auto far = nearLimit[1];
+    far.id = 12;
+    far.bounds = {6075,-125,6125,-75};
+    nearLimit.push_back(far);
+    auto v = analyzeVisibility(empty,nearLimit,2);
+    require(flag(v,0,3)==2 && !flag(v,0,12),"X strip early exit");
+
     World w{};
     w.pvs.nodes = {{{1,0,0},100,0,{-1,-2}}};
     w.pvs.clusters = {0,1};
@@ -140,7 +166,8 @@ void movementWindowCheck() {
                 ref.solid==test.solid && ref.allSolid==test.allSolid && ref.terrain==test.terrain &&
                 ref.sky==test.sky && ref.blocker==test.blocker,"movement window changed hull hit");
     };
-    for (float x : {0.f,5.f,18.f,23.f,47.f,48.f,49.f,90.f,210.f,-200.f,0.f}) {
+    for (float x : {0.f,5.f,18.f,23.f,47.f,48.f,49.f,90.f,210.f,-200.f,0.f,
+                    -20.f,20.f,60.f,-60.f,19.99f,-20.01f,0.f}) {
         for (Vec half : {Vec{},sampleHull,Vec{1,1,2}}) {
             compare({x,0,10},{x+25,0,10},half);
             compare({x,0,10},{x-25,0,10},half);
@@ -173,6 +200,19 @@ void intervalCheck() {
     require(!window.standingSpace({0,0,epsilon},16,55,71),"clipped standing corner");
     require(window.sameClimbThrough({0,0,0},{25,0,0},sampleHull,18,200)==80,"closed slab endpoint");
     require(window.sameClimbThrough({0,0,0},{25,0,0},sampleHull,81,200)==195,"new obstacle enters");
+    for (float x : {10.f,15.f,23.f,61.f,95.f}) {
+        Vec base{x,0,epsilon}, half{8,8,crouchHeight/2};
+        auto solid = [&](int h) {
+            Vec p{x,0,(base.z+h)+half.z};
+            return window.trace(p,p,half).solid;
+        };
+        for (int h=0; h<=64; ++h) {
+            if (!solid(h)) continue;
+            int end = window.sameClimbThrough(base,base,half,h,64);
+            require(h<=end && end<=64,"bad crouch bound");
+            while (h<end) require(solid(++h),"skipped a free crouch step");
+        }
+    }
     for (float z : {0.f,epsilon,-epsilon,-11136.125f}) {
         for (float x : {0.f,25.f,50.f,75.f,100.f}) {
             for (int sign : {-1,1}) {
@@ -281,16 +321,49 @@ void encounterCheck() {
     require(order[0].spot==0 && order[1].spot==1 && order[0].t==63 && order[1].t==63,
             "spot creation order / byte encounter time");
 }
+
+void sharedCoverCheck() {
+    using namespace vnav;
+    Mesh mesh{{7,{0,-25,100,25},{},0,{},{}},{8,{-25,-25,0,25},{},0,{},{}},
+              {9,{100,-25,125,25},{},0,{},{}},{10,{25,25,75,50},{},0,{},{}}};
+    mesh[0].adjacent[East].push_back(2);
+    mesh[0].adjacent[West].push_back(1);
+    Collision scene;
+    scene.addBrush({{-10,20,0},{110,55,80}},unsigned(Query::Movement),{});
+    scene.build();
+
+    // E-W and W-E have identical sample counts. With no spots we
+    // query each sample for embedding. Adding the spot casts rays on
+    // the first route only; every sample there is a lateral sightline.
+    auto control = mesh;
+    auto probes = analyzeEncounters(scene,control,1);
+    mesh[0].spots = {{1,{50,100},0,1}};
+    auto across = mesh;
+    auto queries = analyzeEncounters(scene,across,1);
+    const auto& paths = across[0].encounters;
+    require(paths.size()==2 && paths[0].order.empty() && paths[1].order.empty() &&
+            probes>2 && queries==probes+probes/2,"occlusion shared across reverse routes");
+
+    // On W-S the second step starts in the brush. Its ray can exit
+    // and see the spot. Don't reuse the earlier E-W occlusion here.
+    mesh[0].adjacent[South].push_back(3);
+    analyzeEncounters(scene,mesh,1);
+    const auto& routes = mesh[0].encounters;
+    require(routes.size()==6 && routes[5].from==8 && routes[5].to==10 &&
+            routes[5].order.size()==1 && routes[5].order[0].spot==1 &&
+            routes[5].order[0].t==228,"embedded exit from cover");
+}
 } // namespace
 
-void selfTest() {
+void selfTest(bool cuda) {
     movementWindowCheck();
     intervalCheck();
     simdCheck();
     sniperCheck();
     encounterCheck();
+    sharedCoverCheck();
     pvsCheck();
-    sightCheck();
+    sightCheck(cuda);
     exitCheck(false);
     exitCheck(true);
     slopeEndpointCheck();

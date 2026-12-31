@@ -13,6 +13,18 @@ std::span<CNavArea* const> CNavArea::referrers() const {
     return {TheNavAreas.Base(),std::size_t(TheNavAreas.Count())};
 }
 
+// The merge and jump deletion loops do not iterate the master list;
+// the square-up cursor skips tombstones. DestroyArea still retires and
+// updates its contacts and the spatial grid at the original instant.
+void CNavMesh::compactAreas() {
+    int live = 0;
+    FOR_EACH_VEC(TheNavAreas,i) {
+        auto* area = TheNavAreas[i];
+        if (!area->retired) TheNavAreas[live++] = area;
+    }
+    TheNavAreas.RemoveMultipleFromTail(TheNavAreas.Count()-live);
+}
+
 void CNavMesh::mergeLocal() {
     // Same order as TheNavAreas: initial IDs strictly increase, merge
     // erases without reordering and never allocates a new area.
@@ -33,4 +45,5 @@ void CNavMesh::mergeLocal() {
         for (auto* adj : area->contacts)
             if (!adj->retired) pending.insert(adj->GetID());
     }
+    compactAreas();
 }

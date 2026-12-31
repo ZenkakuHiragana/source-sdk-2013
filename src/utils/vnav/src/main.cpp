@@ -50,13 +50,15 @@ try {
         analyzeHiding(world,mesh);
         report("Hiding");
         if (options.fullSpots) {
-            analyzeEncounters(world.collision,mesh,threads);
-            report("Encounters");
-            analyzeSnipers(world.collision,mesh,threads);
-            report("Sniper");
+            FullStats stats;
+            visibility = analyzeFull(world,mesh,threads,request.cudaVis,stats);
+            std::cout << "Encounters: " << stats.encounters.ms << " ms, Sniper: " << stats.sniper.ms
+                      << " ms, Visibility: " << stats.visibilityMs << " ms\n";
+            report(stats.sightThreads ? "Full analysis (overlapped)" : "Full analysis");
+        } else {
+            visibility = analyzeVisibility(world,mesh,threads,request.cudaVis);
+            report("Visibility");
         }
-        visibility = analyzeVisibility(world,mesh,threads,request.cudaVis);
-        report("Visibility");
     }
     if (visibility.devicePairs)
         std::cout << "CUDA: " << visibility.devicePairs << " candidate pairs, " << visibility.cpuRetries

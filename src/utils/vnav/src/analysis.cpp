@@ -62,10 +62,12 @@ bool collinear(Vec a, Vec b) {
 }
 
 constexpr Vec eyeOffset{0,0,eye};
-bool partiallyVisible(const World& world, Vec p, const Area& target, bool exact, const Candidates* list = nullptr) {
+bool partiallyVisible(const World& world, Vec p, const Area& target, bool exact,
+                      Collision::BrushHint& hint, const Candidates* list = nullptr) {
     auto blocked = [&](Vec end,const Candidates* candidates = nullptr) {
         if (exact) return world.collision.traceHull(p,end,{},Query::Vision).blocked();
-        return world.collision.blocked(p,end,candidates);
+        if (candidates && candidates->usable()) return world.collision.blocked(p,end,candidates);
+        return world.collision.blocked(p,end,Query::Vision,hint);
     };
     Vec center = target.center()+eyeOffset;
     if (!blocked(center,list)) return true;
@@ -108,6 +110,7 @@ struct Samples {
     Vec center, d;
     bool far, any, all;
     const std::optional<Rect>& embedded;
+    Collision::BrushHint& hint;
 
     Vec eyeAt(Point p) const { return atHeight(p,ground(subject,p)+eye); }
     bool skip(Vec p) const { return far && collinear(p-center,d); }
@@ -168,7 +171,7 @@ struct Samples {
                 // The exact centre was already evaluated, including the
                 // four corner rays. Do not assume the interpolated Z agrees.
                 if (skip(p) || (p.x==center.x && p.y==center.y && p.z==center.z)) continue;
-                if (partiallyVisible(world,p,viewer,exact,&list)) any = true;
+                if (partiallyVisible(world,p,viewer,exact,hint,&list)) any = true;
                 else all = false;
             }
         }
@@ -219,7 +222,9 @@ struct ViewSource {
 };
 
 Byte visibility(const World& world, const Area& subject, const Area& viewer,
-                const ViewSource& source, Collision::BrushHint& hint) {
+                const ViewSource& source, Collision::BrushHint& hint,
+                Byte provisional = SightDevice::unresolved) {
+    if (provisional<SightDevice::checkHull) return provisional;
     const auto& [center,adjust,half,r,origins,testHull,testCenter,embedded] = source;
     Rect v = viewer.bounds;
     auto interior = [&](Vec p) { return p.x>v.left && p.x<v.right && p.y>v.top && p.y<v.bottom; };
@@ -237,13 +242,14 @@ Byte visibility(const World& world, const Area& subject, const Area& viewer,
     } else if (!world.collision.sweepBlocked(center+adjust,target+adjust,half,hint)) {
         return complete;
     }
+    if (provisional!=SightDevice::unresolved) return provisional&3;
     if (hint.known() && !testCenter && !embedded) {
         auto hidden = [&](Vec to) { return world.collision.shields(hint,origins,to,Query::Vision); };
         if (hidden(viewer.center()+eyeOffset) && cornersHidden(origins,viewer,hidden)) return 0;
     }
-    const bool seen = partiallyVisible(world,center,viewer,testCenter);
+    const bool seen = partiallyVisible(world,center,viewer,testCenter,hint);
     Vec d = subject.center()-viewer.center();
-    Samples samples{world,subject,viewer,center,d,d.lengthSq() > 1000*1000,seen,seen,embedded};
+    Samples samples{world,subject,viewer,center,d,d.lengthSq() > 1000*1000,seen,seen,embedded,hint};
     if (source.hasSamples()) samples.visit(r);
     return samples.any ? (samples.all ? potential | complete : potential) : 0;
 }
@@ -336,7 +342,7 @@ std::unique_ptr<SightDevice> makeDevice(const World& world,const Mesh& mesh,
     for (std::size_t i=0; i<mesh.size(); ++i) {
         const auto& s = sources[i];
         auto& grid = grids.emplace_back(EyeGrid{s.center,s.adjust,s.half,unsigned(eyes.size()),0,
-                                               !s.testHull && !s.testCenter && !s.embedded});
+                                               !s.testCenter && !s.embedded,s.testHull});
         if (!grid.eligible || !s.hasSamples()) continue;
         auto r = s.samples;
         for (float y=r.top; grid.eligible && y<=r.bottom; y+=step) {
@@ -363,9 +369,19 @@ Visibility visiblePairs(const World& world, const Mesh& mesh, unsigned threads,b
     constexpr float range = 6000;
     std::vector<std::size_t> byX(mesh.size());
     std::iota(byX.begin(),byX.end(),0);
+    // Keep endpoints of consecutive rays close in both dimensions.
+    // Sort inside each X strip by Y, and break only after the last
+    // strip that can reach the viewer. The pair test below is exact.
+    constexpr float strip = 512;
+    auto column = [&](auto i) { return std::floor(mesh[i].center().x/strip); };
     std::sort(byX.begin(),byX.end(),[&](auto a, auto b) {
-        return mesh[a].center().x < mesh[b].center().x;
+        if (column(a)!=column(b)) return column(a)<column(b);
+        return mesh[a].center().y < mesh[b].center().y;
     });
+
+    std::vector<Vec> centers;
+    centers.reserve(mesh.size());
+    for (auto i : byX) centers.push_back(mesh[i].center());
 
     std::vector<ViewSource> sources;
     sources.reserve(mesh.size());
@@ -403,8 +419,10 @@ Visibility visiblePairs(const World& world, const Mesh& mesh, unsigned threads,b
         result.batchMs += duration<double,std::milli>(steady_clock::now()-start).count();
         for (std::size_t k=0; k<pairs.size(); ++k) {
             Byte pair = flags[k];
-            if (pair==SightDevice::retry) ++result.cpuRetries;
-            else *locations[k] = packSight(pair&3,pair>>2);
+            if (pair & (SightDevice::checkHull | (SightDevice::checkHull<<3))) {
+                ++result.cpuRetries;
+                *locations[k] = SightDevice::retryTag|pair;
+            } else *locations[k] = packSight(pair&3,pair>>3);
         }
         pairs.clear();
         locations.clear();
@@ -419,15 +437,14 @@ Visibility visiblePairs(const World& world, const Mesh& mesh, unsigned threads,b
         parallelFor(count,workers,[&](std::size_t row) {
             const auto pos = first+row;
             auto i = byX[pos];
-            const auto& a = mesh[i];
+            const Vec origin = centers[pos];
             auto& results = rows[row];
             Collision::BrushHint hint;
             results.clear();
             for (auto k = pos+1; k < byX.size(); ++k) {
                 auto j = byX[k];
-                const auto& b = mesh[j];
-                Vec d = b.center()-a.center();
-                if (d.x > range) break;
+                Vec d = centers[k]-origin;
+                if (d.x > range+strip) break;
                 results.push_back(0);
                 if (d.lengthSq() > range*range) continue;
                 // The SDK marks the pair as processed even when the first
@@ -443,7 +460,7 @@ Visibility visiblePairs(const World& world, const Mesh& mesh, unsigned threads,b
                 if (d.lengthSq()<range*range) {
                     // Within the radius both tests always run. Keep the
                     // previous obstruction near the same endpoint.
-                    if (device) { results.back()=SightDevice::retry; continue; }
+                    if (device) { results.back()=SightDevice::queued; continue; }
                     ab = test(j,i);
                     ba = test(i,j);
                 } else {
@@ -464,7 +481,7 @@ Visibility visiblePairs(const World& world, const Mesh& mesh, unsigned threads,b
             auto i = byX[pos];
             for (Byte& pair : rows[row]) {
                 auto j = byX[++pos];
-                if (pair!=SightDevice::retry) continue;
+                if (pair!=SightDevice::queued) continue;
                 pairs.push_back({unsigned(i),unsigned(j)});
                 locations.push_back(&pair);
                 if (pairs.size()==SightDevice::capacity) flush();
@@ -497,9 +514,9 @@ Visibility visiblePairs(const World& world, const Mesh& mesh, unsigned threads,b
                 auto i = byX[pos];
                 for (Byte& pair : rows[row]) {
                     auto j = byX[++pos];
-                    if (pair!=SightDevice::retry) continue;
-                    Byte ab = visibility(world,mesh[j],mesh[i],sources[j],hint);
-                    Byte ba = visibility(world,mesh[i],mesh[j],sources[i],hint);
+                    if (!(pair&SightDevice::retryTag)) continue;
+                    Byte ab = visibility(world,mesh[j],mesh[i],sources[j],hint,pair&7);
+                    Byte ba = visibility(world,mesh[i],mesh[j],sources[i],hint,(pair>>3)&7);
                     pair = packSight(ab,ba);
                 }
             });

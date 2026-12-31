@@ -1,6 +1,7 @@
 #pragma once
 
 #include "visibility.h"
+#include "analysis.h"
 
 namespace reference {
 // Stage boundary: before ConnectGeneratedAreas, MarkJumpAreas and merging.
@@ -39,12 +40,9 @@ struct Snapshot {
     std::vector<Stage> stages;
     std::vector<vnav::ClimbEnds> ladderEnds; // bottom, forward, left, right, behind
 };
-void selfTest();
+void selfTest(bool cuda);
 enum class Analysis { None, Quick, FullSpots, FastSpots };
-struct StageStats {
-    double ms = 0;
-    std::uint64_t traces = 0;
-};
+using vnav::StageStats;
 struct PassStats {
     const char* name;
     std::size_t areas;
@@ -54,6 +52,7 @@ struct Timings {
     std::vector<PassStats> passes;
     StageStats sampling, cover, graph, hiding, encounters, sniper;
     std::size_t hintsUsed = 0, unexaminedSeeds = 0;
+    unsigned parallelSightThreads = 0;
 };
 struct Compilation {
     Timings timings;

@@ -54,7 +54,7 @@ def check_graph(rows, graph):
 
 def sdk_checks(exe, ref, bsp, with_box, compare_capture, cuda=False):
     check(exe.is_file(), "build vnav_ref with build.cmd sdk first")
-    subprocess.run([exe,"--self-test"],check=True,timeout=20)
+    subprocess.run([exe,"--self-test"]+(["--cuda-vis"] if cuda else []),check=True,timeout=30)
 
     nav = bsp.with_suffix(".nav")
 
@@ -208,6 +208,13 @@ def sdk_checks(exe, ref, bsp, with_box, compare_capture, cuda=False):
         data = run(bsp)
         check(data["sdk"]==data["optimized"] and len(data["sdk"])==1 and data["sdk"][0][8]==flag,
               "SDK crouch threshold")
+
+    # The last step on the west edge belongs to TestArea's plane
+    # test, even if the SW node isn't covered by the rectangle.
+    for height in (5,6,18):
+        for y in (-82,19,91):
+            bsp.write_bytes(with_box(raw,(-128,y,0),(128,128,height)))
+            checked_stages(run(bsp,"--stages","--seed","0","-100","0"))
 
     for axis in (0,1):
         for height in (18,19,48):

@@ -34,7 +34,11 @@ int compileSdk(const Arguments& args) {
     }
     std::cout << "SDK: " << mesh.size() << " areas, " << links << " directed links, "
               << spots << " hiding spots, " << paths << " encounters, "
-              << duration<double,std::milli>(done-start).count()-visibilityMs << " ms excluding visibility\n";
+              << duration<double,std::milli>(done-start).count()
+              << (args.options.meshOnly ? " ms (mesh only)\n" : " ms including analysis\n");
+    auto workers = timings.parallelSightThreads;
+    if (workers)
+        std::cout << "  Encounters (" << args.threads-workers << " threads) overlap visibility; both teams share sniper work; times are not additive\n";
     auto report = [](const char* label,reference::StageStats stage) {
         std::cout << "  " << label << ": " << stage.ms << " ms, " << stage.traces << " traces\n";
     };
@@ -50,7 +54,7 @@ int compileSdk(const Arguments& args) {
             report(args.fastSpots ? "Fast encounters" : "Encounters",timings.encounters);
             report(args.fastSpots ? "Fast sniper" : "Sniper",timings.sniper);
         }
-        std::cout << (args.cudaVis ? "CUDA+CPU" : args.fastVis ? "VNAV" : "SDK") << " visibility (" << (args.fastVis ? args.threads : 1)
+        std::cout << (args.cudaVis ? "CUDA+CPU" : args.fastVis ? "VNAV" : "SDK") << " visibility (" << (workers ? workers : args.fastVis ? args.threads : 1)
                   << " threads): " << visibilityMs << " ms\n";
     }
     if (visibility.devicePairs)

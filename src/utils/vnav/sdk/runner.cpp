@@ -69,8 +69,9 @@ void emit(const reference::Stage& stage) {
 
 int wmain(int argc, wchar_t** argv)
 try {
-    if (argc==2 && std::filesystem::path(argv[1])=="--self-test") {
-        reference::selfTest();
+    if ((argc==2 || (argc==3 && std::filesystem::path(argv[2])=="--cuda-vis")) &&
+        std::filesystem::path(argv[1])=="--self-test") {
+        reference::selfTest(argc==3);
         return 0;
     }
     const bool stages = argc>=2 && std::filesystem::path(argv[1])=="--stages";

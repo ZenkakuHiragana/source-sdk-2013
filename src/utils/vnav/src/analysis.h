@@ -17,4 +17,17 @@ inline float ground(const Area& area,Point p) {
 // Return the number of scene queries actually made (including solid checks).
 std::uint64_t analyzeEncounters(const Collision& scene,Mesh& mesh,unsigned threads);
 std::uint64_t analyzeSnipers(const Collision& scene,Mesh& mesh,unsigned threads);
+
+struct StageStats {
+    double ms = 0;
+    std::uint64_t traces = 0;
+};
+
+// Caller owns the mesh. Return only after both analyses have joined.
+struct FullStats {
+    StageStats encounters, sniper;
+    double visibilityMs = 0;
+    unsigned sightThreads = 0; // zero if the stages were serial
+};
+Visibility analyzeFull(const World&,Mesh&,unsigned threads,bool cuda,FullStats&);
 }

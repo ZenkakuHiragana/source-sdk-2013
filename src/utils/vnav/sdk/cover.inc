@@ -9,7 +9,6 @@ void CNavMesh::filteredCover() {
     // multiple floors. Store its remaining free width, capped at limit.
     std::vector<vnav::Byte> width(CNavNode::GetListLength()+1);
     std::vector<CNavNode*> active;
-    std::vector<unsigned short> possible(width.size(),static_cast<unsigned short>(2*limit));
     for (auto* cell=CNavNode::GetFirst(); cell; cell=cell->GetNext()) {
         if (!cell->IsClosedCell() || cell->IsCovered()) continue;
         width.at(cell->GetID()) = 1;
@@ -43,46 +42,64 @@ void CNavMesh::filteredCover() {
         }
     };
 
-    // 50x50, 49x50, 49x49, ... Preserve the original linked-list
-    // order within each pass, even when a later cell covers an earlier
-    // one. A rejected candidate can still succeed at a smaller size.
-    for (int rank=2*limit; rank>=2 && !active.empty(); --rank) {
-        int w = rank/2, h = rank-w;
-        std::size_t keep = 0;
-        for (auto* cell : active) {
-            unsigned id = cell->GetID();
-            if (!width[id]) continue;
-            if (possible[id]<rank) {
-                active[keep++] = cell;
-                continue;
-            }
-            auto* row = cell;
-            int y = 0;
-            for (; y<h && width[row->GetID()]>=w; ++y)
-                row = row->GetConnectedNode(SOUTH);
-            if (y<h) {
-                // Even later passes cannot occupy this rectangle until
-                // height <= y or width <= this row's remaining run.
-                possible[id] = static_cast<unsigned short>(std::max(2*y,2*width[row->GetID()]+1));
-                active[keep++] = cell;
-                continue;
-            }
-            // If TestArea failed at (x,y) inside the loop then every
-            // smaller candidate retaining x<w-1 AND y<h-1 must also
-            // fail. Corner flags, neighbour pointers, the starting plane
-            // and obstacle tests are the same; coverage can only grow.
-            // Revisit as soon as this cell could touch a rim. Failures
-            // outside that loop make no such inference.
-            nextCoverRank = rank-1;
-            if (!TestArea(cell,w,h)) {
-                possible[id] = static_cast<unsigned short>(std::min(rank-1,nextCoverRank));
-                active[keep++] = cell;
-                continue;
-            }
-            if (BuildArea(cell,w,h)!=w*h)
-                throw std::logic_error("unexpected SDK rectangle size");
-            occupy(cell,w,h);
+    // The SDK tries rank = w+h in descending order: 50x50, 49x50,
+    // 49x49, ... A row y with a free run of n requires h<=y OR w<=n:
+    // rank <= max(2*y,2*n+1). Tighten this bound on the same walk,
+    // without rechecking every row for each intermediate size.
+    auto maxRank = [&](CNavNode* row,int cap) {
+        const Vector normal = *row->GetNormal();
+        const float d = -DotProduct(normal,*row->GetPosition());
+        for (int y=0; 2*y<cap; ++y) {
+            int run = width[row->GetID()];
+            cap = std::min(cap,std::max(2*y,2*run+1));
+            if (!run || cap<=2) break;
+            row = row->GetConnectedNode(SOUTH);
+            // TestArea (nav_generate.cpp:3069-3079) checks the west
+            // edge after each full row, including the final SW point.
+            // A failed step to y+1 forbids h>y except for a 1x1 area.
+            if (std::abs(DotProduct(*row->GetPosition(),normal)+d)>5.f)
+                return std::max(2,2*y);
         }
-        active.resize(keep);
+        return cap;
+    };
+
+    // One bit per closed cell per pass, in SDK list order. A candidate
+    // appears again only at its next possible size. Earlier placements
+    // can still invalidate it, but can never increase a free width.
+    using Word = std::uint64_t;
+    const auto stride = (active.size()+63)/64;
+    std::vector<Word> due((2*limit+1)*stride);
+    auto defer = [&](std::size_t i,int rank) {
+        if (rank>=2) due[rank*stride+i/64] |= Word{1}<<(i%64);
+    };
+    // TestArea rejects a blocked SE corner even for a 1x1 area.
+    for (std::size_t i=0; i<active.size(); ++i)
+        if (!active[i]->m_isBlocked[SOUTH_EAST]) defer(i,2*limit);
+
+    for (int rank=2*limit; rank>=2; --rank) {
+        int w = rank/2, h = rank-w;
+        for (std::size_t k=0; k<stride; ++k) {
+            for (Word bits=due[rank*stride+k]; bits; bits &= bits-1) {
+                auto i = k*64+std::countr_zero(bits);
+                auto* cell = active[i];
+                if (!width[cell->GetID()]) continue;
+                int cap = maxRank(cell,rank);
+                if (cap<rank) {
+                    defer(i,cap);
+                    continue;
+                }
+                // An SDK failure at (x,y) persists while the cell is
+                // interior on its east and south sides. Retry when it
+                // could reach either rim. Other failures skip no sizes.
+                nextCoverRank = rank-1;
+                if (!TestArea(cell,w,h)) {
+                    defer(i,std::min(rank-1,nextCoverRank));
+                    continue;
+                }
+                if (BuildArea(cell,w,h)!=w*h)
+                    throw std::logic_error("unexpected SDK rectangle size");
+                occupy(cell,w,h);
+            }
+        }
     }
 }

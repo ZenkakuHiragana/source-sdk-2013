@@ -71,8 +71,36 @@ def extract(server, dest):
         return;
     }
 """
-    body += select("nav_node.cpp", (94, 133), (136, 143), (259, 336))
-    body += b"""if (TheNavMesh->window &&
+    body += select("nav_node.cpp", (94, 133), (136, 143), (259, 283))
+    # Only the corner checks use mins/maxs. The upward hull uses the
+    # same node and NavTrace bounds in all four calls. Its nonnegative
+    # result is only needed when the height-zero crouch box was solid.
+    body += b"auto measureLift = [&] {\n"
+    body += select("nav_node.cpp", (284, 288))
+    body += b"""return maxHeight;
+    };
+    float maxHeight = TheNavMesh->window ? 0.f : measureLift();
+"""
+    body += select("nav_node.cpp", (289, 325))
+    body += b"""if (TheNavMesh->window && height==0.f) {
+        auto& lift = TheNavMesh->crouchLift;
+        if (!lift) lift = measureLift();
+        maxHeight = *lift;
+    }
+"""
+    # This corner was solid. As with horizontal climb sweeps, repeat
+    # the test only when the set of overlapping prisms could change.
+    body += b"""if (TheNavMesh->window && height+1<=maxHeight) {
+        auto offset = (vec(mins)+vec(realMaxs))*.5f;
+        auto half = (vec(realMaxs)-vec(mins))*.5f;
+        offset.z = 0;
+        auto base = vec(m_pos)+offset;
+        height = float(TheNavMesh->window->sameClimbThrough(base,base,half,int(height),int(maxHeight)));
+    }
+"""
+    body += select("nav_node.cpp", (326, 336))
+    body += b"""TheNavMesh->crouchLift.reset();
+    if (TheNavMesh->window &&
         TheNavMesh->window->standingSpace(vec(m_pos),HalfHumanWidth,HumanCrouchHeight,HumanHeight)) {
         for (float& ground : m_groundHeightAboveNode) ground = 0;
         return;
@@ -104,11 +132,18 @@ def extract(server, dest):
     # Hook successful ConnectTo before creation of a possible one-way
     # entry. Do not change the SDK's incoming/outgoing list semantics.
     body += b"if (TheNavMesh->indexed) { remember(area); area->remember(this); }\n"
-    body += select("nav_area.cpp", (808, 819), (846, 870), (916, 1014))
+    body += select("nav_area.cpp", (808, 819), (846, 870), (916, 945))
+    # Compact after the indexed merge and jump removal batches.
+    # SplitEdit must remove immediately except during SquareUpAreas,
+    # which accounts for the SDK's index shift below.
+    body += b"if (!TheNavMesh->indexed)\n"
+    body += select("nav_area.cpp", (946, 1014))
     # Replace just the enumeration at 1015-17 in MergeAdjacentConnections.
     # referrers() returns TheNavAreas verbatim for the oracle.
     body += b"for (CNavArea* area : adjArea->referrers()) { if (area->retired) continue;\n"
-    body += select("nav_area.cpp", (1018, 1063), (1070, 1083), (1087, 1106), (1115, 1251),
+    body += select("nav_area.cpp", (1018, 1063), (1070, 1083), (1087, 1106), (1115, 1245))
+    body += b"if (!TheNavMesh->deferSplitRemoval)\n"
+    body += select("nav_area.cpp", (1246, 1251),
                    (1279, 1328), (1363, 1373), (1380, 1525), (1790, 1826),
                    (1853, 1889), (1907, 2038), (2045, 2060),
                    (2067, 2086), (2093, 2175), (2183, 2197), (2313, 2389))
@@ -116,8 +151,27 @@ def extract(server, dest):
     # jump/crouch validity, TestArea, CheckObstacles, BuildArea and the
     # full greedy loop. Stop BEFORE grid registration and post-processing.
     body += select("nav_generate.cpp", (34, 49), (52, 53), (104, 139), (370, 492), (496, 1234),
-                   (1249, 1451), (1480, 1513),
-                   (1534, 1618), (1696, 1703), (1740, 1819), (1903, 1933),
+                   (1249, 1451), (1480, 1504))
+    body += b"if (!indexed)\n"
+    body += select("nav_generate.cpp", (1505, 1507))
+    body += b"if (indexed) compactAreas();\n"
+    body += select("nav_generate.cpp", (1508, 1513),
+                   (1534, 1601))
+    # The SDK increments its cursor BEFORE splitting, so deleting the
+    # current area also skips one live successor. Recursion only removes
+    # newly appended children. Retired descendants never count as a skip.
+    body += b"deferSplitRemoval = indexed; bool skipLive = false;\n"
+    body += select("nav_generate.cpp", (1602, 1607))
+    body += b"""if (deferSplitRemoval) {
+        if (area->retired) continue;
+        if (skipLive) { skipLive = false; continue; }
+    }
+"""
+    body += select("nav_generate.cpp", (1608, 1616))
+    body += b"if (deferSplitRemoval) skipLive = area->retired;\n"
+    body += select("nav_generate.cpp", (1617, 1617))
+    body += b"if (deferSplitRemoval) { compactAreas(); deferSplitRemoval = false; }\n"
+    body += select("nav_generate.cpp", (1618, 1618), (1696, 1703), (1740, 1819), (1903, 1933),
                    (1940, 2702),
                    (4092, 4129))
     # Crouch uses the immutable node position, not the arrival direction.
